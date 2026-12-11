@@ -62,7 +62,7 @@ and each can also be run manually for a single role.
 server/               Rust backend crate (axum; create_app factory in src/lib.rs)
 server/tests/         integration tests (cargo test)
 client/               Vite + TypeScript frontend (built to client/dist)
-docs/                 architecture.md, domain.md, workflow.md, adr/
+docs/                 workflow.md, adr/ (decisions only — keep docs lean)
 docs/tasks/           task files (flow state); gate.log is gitignored
 scripts/gate.sh       flow-owned quality gate (runs make check)
 .opencode/            project agents and slash commands for the flow
