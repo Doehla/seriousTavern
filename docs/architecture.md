@@ -16,9 +16,11 @@ Serious Tavern is a single-service web application:
 - **API:** JSON endpoints under `/api` (currently `/api/health`). Route
   modules live in `server/src/` (e.g. `health.rs`) and are wired into
   `create_app`.
-- **Configuration:** hand-rolled settings in `server/src/config.rs`, env
-  prefix `ST_` (`ST_APP_NAME`, `ST_DEBUG`, `ST_SERVER_HOST`,
-  `ST_SERVER_PORT`); no `.env` loading (accepted gap, see ADR-0004).
+- **Configuration:** hand-rolled settings in `server/src/config.rs`,
+  resolving lowest → highest: defaults < `serious-tavern.env` beside the
+  executable < `ST_`-prefixed env vars (`ST_APP_NAME`, `ST_DEBUG`,
+  `ST_SERVER_HOST`, `ST_SERVER_PORT`) < CLI flags (`--host`, `--port`,
+  `--app-name`, `--debug`).
 - **Database:** undecided (SQLite is the leading candidate). When added,
   prefer a thin persistence layer behind domain code rather than ORM-everywhere
   by default — record the choice as an ADR first.

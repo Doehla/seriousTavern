@@ -4,9 +4,6 @@ A text/turn-based RPG engine harness with simulation elements — inspired by
 SillyTavern, built around a better harness for AI agents and tooling that
 supports narrative play (stats, skills, and other tangible elements).
 
-> **Status:** early scaffold. The product itself is intentionally thin right
-> now; the development tooling and harness foundations are the priority.
-
 ## Stack
 
 - **Backend:** Rust (axum + tokio) — crate in `server/`, built with cargo
@@ -24,18 +21,9 @@ make dev-server  # backend on http://localhost:8000
 make dev-client  # frontend dev server on http://localhost:5173
 ```
 
-## Everyday tasks
-
-| Task                  | Command          |
-| --------------------- | ---------------- |
-| All quality gates     | `make check`     |
-| Lint                  | `make lint`      |
-| Format                | `make format`    |
-| Type-check            | `make typecheck` |
-| Tests                 | `make test`      |
-| Build frontend        | `make build`     |
-
-Run `make help` for the full list.
+Settings resolve in this order: built-in defaults < `serious-tavern.env`
+beside the executable < `ST_` environment variables < CLI flags
+(`--host`, `--port`, `--app-name`, `--debug`; see `--help`).
 
 ## Repository layout
 

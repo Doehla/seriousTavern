@@ -32,3 +32,6 @@ endpoint), so switching now is the cheapest it will ever be.
 - The Python toolchain (uv, pyproject.toml, src/ layout) leaves the repo.
 - Accepted parity gaps for now: no `.env` file loading; frontend embedding
   deferred. Both are tracked, not forgotten.
+  (Update 2026-12-11, task 0002: the config-file gap is closed — settings
+  now load from `serious-tavern.env` beside the executable, overridable by
+  `ST_` env vars and CLI flags.)

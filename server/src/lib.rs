@@ -3,6 +3,7 @@
 //! A single backend serves both the JSON API (under `/api`) and the built
 //! static frontend (from `client/dist` when it exists).
 
+pub mod cli;
 pub mod config;
 pub mod health;
 

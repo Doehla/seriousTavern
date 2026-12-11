@@ -1,0 +1,93 @@
+//! Command-line flag parsing — the highest-precedence config layer.
+
+/// Parsed command-line overrides (only flags actually passed).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct CliOverrides {
+    pub app_name: Option<String>,
+    pub debug: Option<bool>,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+}
+
+/// Parse CLI arguments (excluding the program name). `-h`/`--help` is
+/// handled by the caller; here it would surface as an unknown argument.
+pub fn parse_args(args: &[String]) -> Result<CliOverrides, String> {
+    let mut out = CliOverrides::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--app-name" => out.app_name = Some(take_value(args, &mut i, "--app-name")?),
+            "--debug" => out.debug = Some(true),
+            "--host" => out.host = Some(take_value(args, &mut i, "--host")?),
+            "--port" => {
+                let raw = take_value(args, &mut i, "--port")?;
+                out.port = Some(
+                    raw.parse()
+                        .map_err(|_| format!("invalid port {raw:?} for --port"))?,
+                );
+            }
+            other => return Err(format!("unexpected argument {other:?}")),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn take_value(args: &[String], i: &mut usize, name: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_all_flags() {
+        let got = parse_args(&args(&[
+            "--app-name",
+            "X",
+            "--debug",
+            "--host",
+            "h",
+            "--port",
+            "1",
+        ]))
+        .unwrap();
+        assert_eq!(
+            got,
+            CliOverrides {
+                app_name: Some("X".to_string()),
+                debug: Some(true),
+                host: Some("h".to_string()),
+                port: Some(1),
+            }
+        );
+    }
+
+    #[test]
+    fn empty_args_yield_defaults() {
+        assert_eq!(parse_args(&args(&[])).unwrap(), CliOverrides::default());
+    }
+
+    #[test]
+    fn unknown_argument_is_an_error() {
+        assert!(parse_args(&args(&["--nope"])).is_err());
+    }
+
+    #[test]
+    fn missing_value_is_an_error() {
+        assert!(parse_args(&args(&["--port"])).is_err());
+    }
+
+    #[test]
+    fn invalid_port_is_an_error() {
+        assert!(parse_args(&args(&["--port", "abc"])).is_err());
+    }
+}

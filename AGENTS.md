@@ -16,17 +16,17 @@ changes that keep every quality gate green.
 
 Everyday tasks go through the Makefile (`make help` lists them):
 
-| Task             | Command          | Notes                                        |
-| ---------------- | ---------------- | -------------------------------------------- |
-| Install deps     | `make install`   | `cargo fetch` + `npm install` (once after clone) |
-| Quality gates    | `make check`     | lint + format-check + typecheck + tests      |
-| Lint             | `make lint`      | clippy (backend), eslint (frontend)          |
-| Format           | `make format`    | `cargo fmt`, `prettier --write`            |
-| Type-check       | `make typecheck` | cargo check, tsc                             |
-| Tests            | `make test`      | cargo test, vitest                           |
-| Dev backend      | `make dev-server`| cargo run on :8000 (ST_SERVER_PORT overrides)|
-| Dev frontend     | `make dev-client`| vite dev server on :5173                     |
-| Build frontend   | `make build`     | outputs `client/dist`, served by backend     |
+| Task           | Command           | Notes                                            |
+| -------------- | ----------------- | ------------------------------------------------ |
+| Install deps   | `make install`    | `cargo fetch` + `npm install` (once after clone) |
+| Quality gates  | `make check`      | lint + format-check + typecheck + tests          |
+| Lint           | `make lint`       | clippy (backend), eslint (frontend)              |
+| Format         | `make format`     | `cargo fmt`, `prettier --write`                  |
+| Type-check     | `make typecheck`  | cargo check, tsc                                 |
+| Tests          | `make test`       | cargo test, vitest                               |
+| Dev backend    | `make dev-server` | cargo run on :8000 (ST_SERVER_PORT overrides)    |
+| Dev frontend   | `make dev-client` | vite dev server on :5173                         |
+| Build frontend | `make build`      | outputs `client/dist`, served by backend         |
 
 Direct tool invocations (equivalents):
 
@@ -77,8 +77,9 @@ scripts/gate.sh       flow-owned quality gate (runs make check)
   (`make lint`).
 - Rust's type system is the type-checker; `cargo check --all-targets` must
   pass with no warnings.
-- serde for API payload (de)serialization; settings via hand-rolled
-  `ST_`-prefixed env vars in `server/src/config.rs` (no `.env` loading).
+- serde for API payload (de)serialization; settings layer in
+  `server/src/config.rs`: defaults < `serious-tavern.env` beside the
+  executable < `ST_`-prefixed env vars < CLI flags (hand-rolled, no crates).
 - API route modules live in `server/src/` and mount under `/api`.
 - The app is created by the `create_app()` factory in `server/src/lib.rs`;
   keep it side-effect free so tests can build isolated instances.
