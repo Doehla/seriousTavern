@@ -1,0 +1,85 @@
+# Development workflow
+
+The controlled flow for AI-driven development in this repo. Quality gates are
+**owned by the flow**, not by any individual agent: checks are invoked
+deterministically (slash commands + `scripts/gate.sh`) and their recorded
+results are fed to agents. No reliance on GitHub Actions — everything runs
+locally, on whatever branch the team happens to be on.
+
+## Stages
+
+```text
+task ──> plan ──> implement ──> gate ──> review ──(fix loop ≤2)──> ship
+```
+
+| Stage      | Who                        | What happens                                                                 |
+| ---------- | -------------------------- | --------------------------------------------------------------------------- |
+| task       | orchestrator (main session)| Create `docs/tasks/NNNN-slug.md` from the template below; status `planned`.  |
+| plan       | orchestrator + `plan` agent| Break work into steps with acceptance criteria; status `planning`.           |
+| implement  | coder subagents            | Work strictly within the task's scope; status `implementing`.                |
+| gate       | **flow** (`/gate`)         | `scripts/gate.sh` runs `make check` deterministically; result is recorded.   |
+| review     | `reviewer` agent           | Read-only audit of the diff against the task + conventions; verdict recorded.|
+| fix loop   | coder subagents            | Max **2** review-fix rounds per task; beyond that, escalate to the human.    |
+| ship       | orchestrator               | Confirm gate passed + review approved, commit, status `done`. Push only if asked. |
+
+## Commands (`.opencode/commands/`)
+
+- `/task <description>` — start a task: creates the task file, fills in
+  acceptance criteria.
+- `/gate [task-file]` — runs the quality gate. The command mandates
+  `scripts/gate.sh` as the agent's first action; the script itself records
+  the outcome in `docs/tasks/gate.log`, and the flow reads that recorded
+  line — so the verdict is a fact from the log, not an agent's claim.
+- `/review [task-file]` — injects the working-tree diff + last gate result
+  and runs the read-only `reviewer` agent.
+- `/ship [task-file]` — checks gate log + git state, commits, updates task
+  status.
+
+Commands are also runnable role-by-role manually ("both" modes): a human can
+open a session as `reviewer` or run any single command without orchestration.
+
+## The gate
+
+`scripts/gate.sh` runs `make check` (ruff, eslint, prettier, mypy, tsc,
+pytest, vitest) and appends a timestamped result to `docs/tasks/gate.log`
+(gitignored). The last line — `GATE PASS|FAIL <timestamp>` — is the
+authoritative status the flow reads. The pre-commit hook (lint + typecheck)
+remains a fast backstop; the full gate is the flow's job.
+
+## Task files
+
+One file per task: `docs/tasks/NNNN-slug.md` (NNNN zero-padded, next number
+= highest existing + 1). They are the handoff artifact between agents and
+sessions and the durable record of what was decided and verified.
+
+```markdown
+# NNNN: <title>
+
+- Status: planned | planning | implementing | reviewing | done
+- Branch: <branch the task was worked on>
+- Started: <date>
+
+## Scope
+
+<what changes, and explicitly what does not>
+
+## Acceptance criteria
+
+- [ ] <verifiable criterion>
+
+## Gate log
+
+<flow appends: date, GATE PASS/FAIL, summary>
+
+## Review
+
+<reviewer verdicts: date, approve/request-changes, findings>
+```
+
+## Rules
+
+1. A task is not `done` without a recorded gate PASS after the last change.
+2. Reviewers do not edit files (enforced by permissions); they report.
+3. Fix loops are capped at 2 rounds per review; escalate after that.
+4. Significant decisions made during a task get an ADR (see `docs/adr/`).
+5. Keep the working tree committable at every stage boundary.

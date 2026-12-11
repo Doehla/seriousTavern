@@ -44,15 +44,27 @@ Before declaring any change complete:
    `*.test.ts` under `client/src/` (frontend).
 3. Significant architectural choices get an ADR in `docs/adr/`.
 
+## Development flow
+
+Changes go through the structured flow in `docs/workflow.md` (ADR-0003):
+task file → plan → implement → gate → review → ship, on whatever branch is
+currently checked out. Quality gates are **flow-owned**: `scripts/gate.sh`
+runs `make check` and records the verdict in `docs/tasks/gate.log`; agents
+consume that recorded result rather than deciding whether to run checks.
+Slash commands `/task`, `/gate`, `/review`, and `/ship` drive the stages,
+and each can also be run manually for a single role.
+
 ## Repository layout
 
 ```text
 src/serious_tavern/   FastAPI backend (src layout; app factory in main.py)
 tests/                pytest suite (mirrors backend modules)
 client/               Vite + TypeScript frontend (built to client/dist)
-docs/                 architecture.md, domain.md, adr/
+docs/                 architecture.md, domain.md, workflow.md, adr/
+docs/tasks/           task files (flow state); gate.log is gitignored
+scripts/gate.sh       flow-owned quality gate (runs make check)
+.opencode/            project agents and slash commands for the flow
 .githooks/            git hooks; enable with `make hooks`
-.github/workflows/    CI runs the same gates as `make check`
 ```
 
 ## Code style
@@ -98,5 +110,7 @@ docs/                 architecture.md, domain.md, adr/
 - The backend stays the single server: the frontend is served as static
   files (see ADR-0001); don't introduce a second runtime service casually.
 - Never commit secrets; local config belongs in `.env` (gitignored).
-- Run `make check` before committing. The pre-commit hook (enable via
-  `make hooks`) runs lint + type-check on every commit.
+- Follow `docs/workflow.md`: task files live in `docs/tasks/`, and gate
+  results from `scripts/gate.sh` are authoritative. Run `make check` before
+  committing; the pre-commit hook (enable via `make hooks`) runs lint +
+  type-check on every commit.

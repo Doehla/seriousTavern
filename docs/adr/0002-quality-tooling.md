@@ -1,6 +1,6 @@
 # 2. Quality tooling suite
 
-- Status: Accepted
+- Status: Accepted (CI portion superseded by ADR-0003)
 - Date: 2026-12-11
 
 ## Context

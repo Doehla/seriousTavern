@@ -9,6 +9,7 @@ significant technical choices; add one when a decision changes course.
 | ---------------------------------------------------------- | ------------------- | -------- |
 | [0001](0001-stack-and-repo-layout.md)                       | Stack and repo layout | Accepted |
 | [0002](0002-quality-tooling.md)                             | Quality tooling suite | Accepted |
+| [0003](0003-ai-development-flow.md)                         | AI development flow | Accepted |
 
 ## Open decisions
 
