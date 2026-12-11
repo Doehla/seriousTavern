@@ -12,19 +12,19 @@ locally, on whatever branch the team happens to be on.
 task ──> plan ──> implement ──> gate ──> review ──(fix loop ≤2)──> ship
 ```
 
-| Stage      | Who                        | What happens                                                                 |
-| ---------- | -------------------------- | --------------------------------------------------------------------------- |
-| task       | orchestrator (main session)| Create `docs/tasks/NNNN-slug.md` from the template below; status `planned`.  |
-| plan       | orchestrator + `plan` agent| Break work into steps with acceptance criteria; status `planning`.           |
-| implement  | coder subagents            | Work strictly within the task's scope; status `implementing`.                |
-| gate       | **flow** (`/gate`)         | `scripts/gate.sh` runs `make check` deterministically; result is recorded.   |
-| review     | `reviewer` agent           | Read-only audit of the diff against the task + conventions; verdict recorded.|
-| fix loop   | coder subagents            | Max **2** review-fix rounds per task; beyond that, escalate to the human.    |
-| ship       | orchestrator               | Confirm gate passed + review approved, commit, status `done`. Push only if asked. |
+| Stage     | Who                         | What happens                                                                                                                               |
+| --------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| task      | orchestrator (main session) | Create the working doc `docs/tasks/NNNN-slug.md` (gitignored); status `planned`.                                                           |
+| plan      | orchestrator + `plan` agent | Break work into steps with acceptance criteria; status `planning`.                                                                         |
+| implement | coder subagents             | Work strictly within the task's scope; status `implementing`.                                                                              |
+| gate      | **flow** (`/gate`)          | `scripts/gate.sh` runs `make check` deterministically; result is recorded.                                                                 |
+| review    | `reviewer` agent            | Read-only audit of the diff against the task + conventions; verdict recorded.                                                              |
+| fix loop  | coder subagents             | Max **2** review-fix rounds per task; beyond that, escalate to the human.                                                                  |
+| ship      | orchestrator                | Confirm gate passed + review approved, commit; promote lasting decisions into the living docs, then delete the working doc. Push if asked. |
 
 ## Commands (`.opencode/commands/`)
 
-- `/task <description>` — start a task: creates the task file, fills in
+- `/task <description>` — start a task: creates the working doc, fills in
   acceptance criteria.
 - `/gate [task-file]` — runs the quality gate. The command mandates
   `scripts/gate.sh` as the agent's first action; the script itself records
@@ -32,8 +32,9 @@ task ──> plan ──> implement ──> gate ──> review ──(fix loop 
   line — so the verdict is a fact from the log, not an agent's claim.
 - `/review [task-file]` — injects the working-tree diff + last gate result
   and runs the read-only `reviewer` agent.
-- `/ship [task-file]` — checks gate log + git state, commits, updates task
-  status.
+- `/ship [task-file]` — checks gate log + git state, commits, promotes any
+  lasting decisions into the living docs (`docs/architecture.md`,
+  `docs/workflow.md`), then deletes the working doc.
 
 Commands are also runnable role-by-role manually ("both" modes): a human can
 open a session as `reviewer` or run any single command without orchestration.
@@ -46,11 +47,13 @@ prettier, tsc, vitest) and appends a timestamped result to `docs/tasks/gate.log`
 authoritative status the flow reads. The pre-commit hook (lint + typecheck)
 remains a fast backstop; the full gate is the flow's job.
 
-## Task files
+## Working task docs
 
-One file per task: `docs/tasks/NNNN-slug.md` (NNNN zero-padded, next number
-= highest existing + 1). They are the handoff artifact between agents and
-sessions and the durable record of what was decided and verified.
+One file per **active** task: `docs/tasks/NNNN-slug.md` (NNNN zero-padded,
+next number = highest existing + 1). They are the handoff artifact between
+agents and sessions, but they are **ephemeral flow state**: `docs/tasks/` is
+gitignored (kept in git via `.gitkeep`), so working docs are never committed.
+`/ship` promotes anything lasting into the living docs, then deletes them.
 
 ```markdown
 # NNNN: <title>
@@ -81,5 +84,7 @@ sessions and the durable record of what was decided and verified.
 1. A task is not `done` without a recorded gate PASS after the last change.
 2. Reviewers do not edit files (enforced by permissions); they report.
 3. Fix loops are capped at 2 rounds per review; escalate after that.
-4. Significant decisions made during a task get an ADR (see `docs/adr/`).
+4. Significant decisions made during a task are promoted to the Decisions
+   log in `docs/architecture.md` at ship time. `docs/` otherwise holds only
+   living documents — no per-decision or per-task files.
 5. Keep the working tree committable at every stage boundary.

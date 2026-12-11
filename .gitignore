@@ -17,5 +17,6 @@ npm-debug.log*
 data/
 .env
 
-# Flow-owned gate log (task files themselves are committed)
-docs/tasks/gate.log
+# Ephemeral working task docs (flow state; deleted on ship — never committed)
+docs/tasks/*
+!docs/tasks/.gitkeep

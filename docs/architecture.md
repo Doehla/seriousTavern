@@ -1,0 +1,48 @@
+# Architecture
+
+Living document: current state of the system plus the decision log. Updated
+in place as things change — no per-decision files. For the development
+process, see [workflow.md](workflow.md).
+
+## Current state
+
+- **Backend:** Rust (axum + tokio) in `server/`. `create_app()` factory in
+  `src/lib.rs`; `/api/health`; serves `client/dist` when present. Layered
+  settings: defaults < `serious-tavern.env` beside the executable < `ST_`
+  env vars < CLI flags (hand-rolled, no config crates).
+- **Frontend:** Vite + vanilla TypeScript in `client/` (framework choice
+  still open — see Open questions). Built to `client/dist`.
+- **Distribution:** one backend process serves the API and the built static
+  frontend; the end goal is a single bundled executable with no
+  user-facing runtime (embedding the frontend via rust-embed is deferred to
+  the distribution task).
+
+## Decisions
+
+Condensed log of significant, hard-to-reverse choices. When a decision is
+superseded, rewrite the entry in place — decisions are recorded, not essays.
+
+- **2026-12-11 — Backend is Rust** (supersedes FastAPI/uv/Python). The
+  product must ship as a bundled executable with no user runtime, and
+  Python packaging carries real friction (per-OS builds, large outputs,
+  fiddly freezing). Gates swapped backend-side only: cargo fmt/clippy/test
+  replace ruff/mypy/pytest; the `make check` contract is unchanged.
+- **2026-12-11 — Flow-owned quality gates, no CI.** GitHub Actions is not
+  available on the user's plan, so `scripts/gate.sh` runs `make check` and
+  records the verdict in `docs/tasks/gate.log` (gitignored); agents consume
+  the recorded result as fact. Work happens on whatever branch is checked
+  out.
+- **2026-12-11 — Quality suite.** `make check` is the single contract:
+  cargo fmt + clippy (`-D warnings`) + test, eslint + prettier + tsc strict
+    - vitest. Enforced locally and by the pre-commit hook (`.githooks/`,
+      plain scripts via `core.hooksPath` — no hook framework).
+- **2026-12-11 — Repo layout.** A single backend serves the API and the
+  built static frontend from one process (one deployable unit, one set of
+  gates); the Vite dev server is for frontend development only.
+
+## Open questions
+
+- **Database:** leaning SQLite ("local, perhaps sqlite"). Decide before
+  persistence work begins; record the choice in the Decisions log above.
+- **Frontend framework:** scaffold is vanilla TS. Choose before substantial
+  UI work begins.

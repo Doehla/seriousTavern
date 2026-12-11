@@ -44,11 +44,12 @@ Before declaring any change complete:
 1. `make check` passes (or the per-side commands for the area you touched).
 2. New behavior has tests: cargo tests in `server/` (backend), co-located
    `*.test.ts` under `client/src/` (frontend).
-3. Significant architectural choices get an ADR in `docs/adr/`.
+3. Significant architectural choices are recorded in the Decisions log in
+   `docs/architecture.md`.
 
 ## Development flow
 
-Changes go through the structured flow in `docs/workflow.md` (ADR-0003):
+Changes go through the structured flow in `docs/workflow.md`:
 task file → plan → implement → gate → review → ship, on whatever branch is
 currently checked out. Quality gates are **flow-owned**: `scripts/gate.sh`
 runs `make check` and records the verdict in `docs/tasks/gate.log`; agents
@@ -62,8 +63,8 @@ and each can also be run manually for a single role.
 server/               Rust backend crate (axum; create_app factory in src/lib.rs)
 server/tests/         integration tests (cargo test)
 client/               Vite + TypeScript frontend (built to client/dist)
-docs/                 workflow.md, adr/ (decisions only — keep docs lean)
-docs/tasks/           task files (flow state); gate.log is gitignored
+docs/                 living docs: architecture.md (state + decisions), workflow.md
+docs/tasks/           ephemeral working task docs (gitignored; deleted on ship)
 scripts/gate.sh       flow-owned quality gate (runs make check)
 .opencode/            project agents and slash commands for the flow
 .githooks/            git hooks; enable with `make hooks`
@@ -87,7 +88,7 @@ scripts/gate.sh       flow-owned quality gate (runs make check)
 ### TypeScript (frontend)
 
 - `client/` is Vite + vanilla TypeScript. No UI framework yet (open decision —
-  see `docs/adr/README.md`).
+  see `docs/architecture.md`).
 - TS strict mode; avoid `any`. Prettier (singleQuote) formats, eslint (flat
   config) lints.
 - Keep pure logic in modules separate from DOM code so vitest can run without
@@ -101,21 +102,27 @@ scripts/gate.sh       flow-owned quality gate (runs make check)
 - Frontend: `client/src/**/*.test.ts`, run with `npm test` (vitest).
 - Tests must be deterministic — no network, no wall-clock dependence.
 
-## Decision records (ADRs)
+## Living docs
 
-- Read `docs/adr/` before making significant technical choices.
-- To record a decision: add `docs/adr/NNNN-title.md` following an existing
-  ADR's shape, index it in `docs/adr/README.md`, status `Accepted`.
-- `docs/adr/README.md` also tracks **open decisions** (e.g., database choice).
+- `docs/` holds only living documents: `architecture.md` (current state,
+  Decisions log, Open questions) and `workflow.md` (the dev flow). They are
+  updated in place — never per-decision or per-task files.
+- Read `docs/architecture.md` before making significant technical choices;
+  record decisions in its Decisions log (rewrite superseded entries in
+  place). Undecided topics are tracked under Open questions.
+- Working task docs in `docs/tasks/` are gitignored flow state; `/ship`
+  promotes anything lasting into the living docs, then deletes them.
 
 ## Ground rules for agents
 
 - Keep changes scoped; don't refactor unrelated code in the same change.
-- Don't add heavy dependencies without an ADR explaining why.
+- Don't add heavy dependencies without recording why in
+  `docs/architecture.md`.
 - The backend stays the single server: the frontend is served as static
-  files (see ADR-0001); don't introduce a second runtime service casually.
+  files (see docs/architecture.md); don't introduce a second runtime service casually.
 - Never commit secrets; local config belongs in `.env` (gitignored).
-- Follow `docs/workflow.md`: task files live in `docs/tasks/`, and gate
-  results from `scripts/gate.sh` are authoritative. Run `make check` before
+- Follow `docs/workflow.md`: working task docs live in `docs/tasks/`
+  (gitignored), and gate results from `scripts/gate.sh` are authoritative.
+  Run `make check` before
   committing; the pre-commit hook (enable via `make hooks`) runs lint +
   type-check on every commit.

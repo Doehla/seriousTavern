@@ -10,12 +10,12 @@ details: [`docs/workflow.md`](docs/workflow.md).
 
 ```mermaid
 flowchart TD
-    task["/task — orchestrator creates<br/>docs/tasks/NNNN-slug.md"]
+    task["/task — orchestrator creates<br/>working doc docs/tasks/NNNN-slug.md"]
     plan["plan — orchestrator + plan agent<br/>steps + acceptance criteria"]
     implement["implement — coder subagents<br/>strictly within task scope"]
     gate{"/gate — scripts/gate.sh<br/>runs make check,<br/>records verdict"}
     review["/review — read-only reviewer agent<br/>audits diff against task"]
-    ship["/ship — orchestrator commits,<br/>task status done"]
+    ship["/ship — commits, promotes lasting<br/>decisions to living docs,<br/>deletes working doc"]
     escalate(["escalate to human"])
 
     task --> plan --> implement --> gate
@@ -28,8 +28,12 @@ flowchart TD
 
 ## Ground rules
 
-- **Task files** (`docs/tasks/NNNN-slug.md`) are the flow state and the
-  handoff artifact between agents and sessions.
+- **Working task docs** (`docs/tasks/NNNN-slug.md`) are the flow state:
+  gitignored, deleted on ship — never committed.
+- `docs/` holds only **living documents** (`architecture.md`, `workflow.md`):
+  always current, updated in place, no per-decision or per-task files.
+  `/ship` promotes anything lasting from a working doc into them before
+  cleanup.
 - The last `GATE PASS|FAIL` line in `docs/tasks/gate.log` is authoritative —
   a fact from the log, never an agent's claim.
 - A task is not `done` without a gate PASS recorded after the last change.
