@@ -39,6 +39,20 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
 - **2026-12-11 — Repo layout.** A single backend serves the API and the
   built static frontend from one process (one deployable unit, one set of
   gates); the Vite dev server is for frontend development only.
+- **2026-12-11 — Rust style direction: functional, concept modules, Cargo
+  slot discipline.** Prefer functional best practices (immutability, pure
+  functions, iterators); pre-approved crate candidates (`imbl`,
+  `itertools`, `thiserror`, `strum`, `tap`, `frunk`) are adopted as
+  needed, each with a one-line note at first adoption. Organize as
+  tightly scoped concept modules composed into logic pipelines. Use the
+  Cargo layout by role: colocated unit tests, `tests/` integration,
+  `examples/` usage demos, `benches/` (criterion) for measured perf
+  questions. Full detail in [code_rust.md](code_rust.md).
+- **2026-12-11 — UI direction (target state).** Dark-mode-first styling;
+  a sidebar menu for configuration; user-settable image backgrounds to set
+  the mood. These are targets for upcoming UI work, not yet implemented;
+  the frontend framework choice (Open questions below) should be settled
+  before implementation begins.
 
 ## Open questions
 

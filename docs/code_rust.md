@@ -11,19 +11,39 @@ conventions change. For the development process, see [workflow.md](workflow.md).
 - Minimal dependencies. Current footprint: axum, tokio, serde/serde_json,
   tower/tower-http. Config and CLI parsing are deliberately hand-rolled —
   don't add a crate for something a few lines of code does. New dependencies
-  need their rationale recorded in [architecture.md](architecture.md).
+  need their rationale recorded in [architecture.md](architecture.md);
+  the pre-approved candidates below are exempt from debate but still get a
+  one-line note when first adopted.
 
-## Structure
+## Functional style
 
+- Prefer functional best practices: immutable data by default, pure
+  functions, expression-oriented code, iterators over manual indexing
+  loops. Mutation lives at the edges (I/O, process env); keep core logic
+  pure so it is trivially testable.
+- Pre-approved crate candidates — adopt when they genuinely help, not by
+  default: `imbl` (persistent data structures for shared/history state),
+  `itertools` (iterator combinators), `thiserror` (derive-based error
+  types), `strum` (enum ↔ string), `tap` (tap points in pipelines),
+  `frunk` (higher-kinded types / lenses — heavy; only when the HKT need is
+  real).
+- Model states as enums with exhaustive `match`; avoid boolean-flag
+  parameter piles and stringly-typed variants.
+
+## Modules
+
+- Organize by concept, not by technical layer: one tightly scoped module
+  per concept, with a narrow public API (`config`, `cli`, `health`, ...).
+- Compose concept modules into **logic pipelines**: small, explicit steps
+  that act on what they need. Pipelines import concept modules; concept
+  modules do not import each other casually.
 - `src/lib.rs` — `create_app(settings) -> Router` is the single app factory:
   side-effect free, so tests can build isolated instances. Everything hangs
-  off it.
-- `src/main.rs` — a thin binary shell: parse args, load settings, bind,
-  serve. No business logic in `main`.
-- One module per concern (`config.rs`, `cli.rs`, `health.rs`, ...); API
-  route modules mount under `/api`.
-- API payloads are serde structs (`#[derive(Serialize)]` / `Deserialize`);
-  the shapes live in code, not in docs.
+  off it. `src/main.rs` stays a thin binary shell: parse args, load
+  settings, bind, serve. No business logic in `main`.
+- API route modules mount under `/api`; API payloads are serde structs
+  (`#[derive(Serialize)]` / `Deserialize`) — the shapes live in code, not
+  in docs.
 
 ## Established patterns (follow these)
 
@@ -35,10 +55,19 @@ conventions change. For the development process, see [workflow.md](workflow.md).
   env in tests; inject the closure instead (see `config.rs` tests).
 - Invalid CLI input prints the error plus help to stderr and exits `2`.
 
-## Tests
+## Tests, examples, benchmarks
 
-- Integration tests live in `server/tests/`, one file per area, and drive
+Use the standard Cargo layout, each slot for its purpose:
+
+- **Unit tests** — colocated beside the code (`#[cfg(test)] mod tests`);
+  cover pure logic and module internals.
+- **Integration tests** — `server/tests/`, one file per area, driving
   `create_app()` directly via tower's `oneshot` — no separate process, no
-  network, no wall-clock dependence (tests must be deterministic).
-- Pure logic gets unit tests beside the code; anything observable through
-  the API gets an integration test.
+  network, no wall-clock dependence (tests must be deterministic). Anything
+  observable through the API gets an integration test.
+- **Examples** — `server/examples/`, runnable via `cargo run --example
+<name>`: demonstrate how to use the modules from the outside. Keep them
+  compiling (`cargo check --examples`) whenever they exist.
+- **Benchmarks** — `server/benches/` (criterion) for performance questions
+  on hot paths; add one only when there is a measured perf concern to
+  answer, not pre-emptively.
