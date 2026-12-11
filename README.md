@@ -9,18 +9,18 @@ supports narrative play (stats, skills, and other tangible elements).
 
 ## Stack
 
-- **Backend:** Python (3.12+), FastAPI, Pydantic — src layout, managed with [uv](https://docs.astral.sh/uv/)
+- **Backend:** Rust (axum + tokio) — crate in `server/`, built with cargo
 - **Frontend:** TypeScript + Vite (vanilla TS for now), built to static files and served by the backend
 - **Database:** undecided — SQLite is the leading candidate (see `docs/adr/`)
 
 ## Quickstart
 
-Prerequisites: [uv](https://docs.astral.sh/uv/) and Node 22+.
+Prerequisites: [Rust](https://www.rust-lang.org/) (stable toolchain) and Node 22+.
 
 ```sh
-make install     # uv sync + npm install
+make install     # cargo fetch + npm install
 make hooks       # enable git hooks (optional but recommended)
-make dev-server  # backend with reload on http://localhost:8000
+make dev-server  # backend on http://localhost:8000
 make dev-client  # frontend dev server on http://localhost:5173
 ```
 
@@ -41,14 +41,12 @@ Run `make help` for the full list.
 
 ```text
 serious-tavern/
-├── src/serious_tavern/   # FastAPI backend (src layout)
-├── tests/                # pytest suite
+├── server/               # Rust backend crate (axum; app factory in src/lib.rs)
 ├── client/               # Vite + TypeScript frontend
 ├── docs/                 # architecture, domain glossary, ADRs
 ├── .githooks/            # local git hooks (enable with `make hooks`)
-├── .github/workflows/    # CI (lint, format, typecheck, tests, build)
-├── Makefile              # task runner (`make help`)
-└── pyproject.toml        # Python project + tool configuration (uv)
+├── scripts/              # flow-owned quality gate (gate.sh)
+└── Makefile              # task runner (`make help`)
 ```
 
 ## Where to look next

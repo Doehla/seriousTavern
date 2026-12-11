@@ -40,8 +40,8 @@ open a session as `reviewer` or run any single command without orchestration.
 
 ## The gate
 
-`scripts/gate.sh` runs `make check` (ruff, eslint, prettier, mypy, tsc,
-pytest, vitest) and appends a timestamped result to `docs/tasks/gate.log`
+`scripts/gate.sh` runs `make check` (cargo fmt, clippy, cargo test, eslint,
+prettier, tsc, vitest) and appends a timestamped result to `docs/tasks/gate.log`
 (gitignored). The last line — `GATE PASS|FAIL <timestamp>` — is the
 authoritative status the flow reads. The pre-commit hook (lint + typecheck)
 remains a fast backstop; the full gate is the flow's job.

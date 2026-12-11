@@ -1,6 +1,7 @@
 # 1. Stack and repo layout
 
-- Status: Accepted
+- Status: Accepted (backend choice superseded by [0004](0004-backend-rust.md);
+  frontend and single-server layout decisions still stand)
 - Date: 2026-12-11
 
 ## Context
