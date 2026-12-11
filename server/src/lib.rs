@@ -16,7 +16,7 @@ use tower_http::services::ServeDir;
 /// Build the application router.
 ///
 /// Future: database connections and game-state loading attach here, once
-/// the persistence work lands (see docs/adr/README.md).
+/// the persistence work lands (see docs/architecture.md → Open questions).
 pub fn create_app(settings: Settings) -> Router {
     let _ = &settings; // reserved for middleware/logging driven by settings
 

@@ -63,7 +63,7 @@ and each can also be run manually for a single role.
 server/               Rust backend crate (axum; create_app factory in src/lib.rs)
 server/tests/         integration tests (cargo test)
 client/               Vite + TypeScript frontend (built to client/dist)
-docs/                 living docs: architecture.md (state + decisions), workflow.md
+docs/                 living docs: architecture, workflow, code_rust, code_typescript
 docs/tasks/           ephemeral working task docs (gitignored; deleted on ship)
 scripts/gate.sh       flow-owned quality gate (runs make check)
 .opencode/            project agents and slash commands for the flow
@@ -72,27 +72,13 @@ scripts/gate.sh       flow-owned quality gate (runs make check)
 
 ## Code style
 
-### Rust (backend)
+Detailed conventions live in the living docs — follow them:
 
-- Formatting via `cargo fmt`; clippy with `-D warnings` is the lint gate
-  (`make lint`).
-- Rust's type system is the type-checker; `cargo check --all-targets` must
-  pass with no warnings.
-- serde for API payload (de)serialization; settings layer in
-  `server/src/config.rs`: defaults < `serious-tavern.env` beside the
-  executable < `ST_`-prefixed env vars < CLI flags (hand-rolled, no crates).
-- API route modules live in `server/src/` and mount under `/api`.
-- The app is created by the `create_app()` factory in `server/src/lib.rs`;
-  keep it side-effect free so tests can build isolated instances.
-
-### TypeScript (frontend)
-
-- `client/` is Vite + vanilla TypeScript. No UI framework yet (open decision —
-  see `docs/architecture.md`).
-- TS strict mode; avoid `any`. Prettier (singleQuote) formats, eslint (flat
-  config) lints.
-- Keep pure logic in modules separate from DOM code so vitest can run without
-  a DOM environment.
+- Rust (backend): `docs/code_rust.md` — cargo fmt + clippy `-D warnings`,
+  minimal dependencies, `create_app()` factory in `server/src/lib.rs`,
+  hand-rolled config/CLI, deterministic tests.
+- TypeScript (frontend): `docs/code_typescript.md` — strict TS, no `any`,
+  prettier + eslint, pure logic kept DOM-free so vitest needs no DOM.
 
 ## Testing
 
@@ -105,7 +91,8 @@ scripts/gate.sh       flow-owned quality gate (runs make check)
 ## Living docs
 
 - `docs/` holds only living documents: `architecture.md` (current state,
-  Decisions log, Open questions) and `workflow.md` (the dev flow). They are
+  Decisions log, Open questions), `workflow.md` (the dev flow), and
+  `code_rust.md` / `code_typescript.md` (coding conventions). They are
   updated in place — never per-decision or per-task files.
 - Read `docs/architecture.md` before making significant technical choices;
   record decisions in its Decisions log (rewrite superseded entries in
