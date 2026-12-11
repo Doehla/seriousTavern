@@ -53,10 +53,20 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   the mood. These are targets for upcoming UI work, not yet implemented;
   the frontend framework choice (Open questions below) should be settled
   before implementation begins.
+- **2026-12-11 — Styling: hand-rolled CSS + design tokens.** No CSS
+  framework. CSS custom properties carry colors/spacing/typography;
+  themes switch via a root `data-theme` attribute (dark first);
+  components consume tokens, never raw values. Detail in
+  [code_typescript.md](code_typescript.md).
+- **2026-12-11 — Frontend framework: Preact.** Chosen over staying vanilla
+  (a growing UI would force hand-rolled state/DOM sync — the sprawl
+  pattern visible in SillyTavern itself) and over Svelte (a close second;
+  higher risk of stale-syntax mistakes in agent-written code). 5KB gz,
+  zero deps, React-compatible component model — the most documented and
+  auditable option for agent-written UI. Conventions in
+  [code_typescript.md](code_typescript.md).
 
 ## Open questions
 
 - **Database:** leaning SQLite ("local, perhaps sqlite"). Decide before
   persistence work begins; record the choice in the Decisions log above.
-- **Frontend framework:** scaffold is vanilla TS. Choose before substantial
-  UI work begins.
