@@ -16,6 +16,11 @@ process, see [workflow.md](workflow.md).
   frontend; the end goal is a single bundled executable with no
   user-facing runtime (embedding the frontend via rust-embed is deferred to
   the distribution task).
+- **In progress:** design of the game-state & context management tooling
+  system (task 0001): a human player plus an AI/LLM game master, where the
+  AI proposes state changes via tools and deterministic code validates and
+  applies them. Target deliverable is a living design doc at
+  `docs/game_system.md` (placement pending user confirmation).
 
 ## Decisions
 
@@ -70,5 +75,10 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
 
 ## Open questions
 
-- **Database:** leaning SQLite ("local, perhaps sqlite"). Decide before
-  persistence work begins; record the choice in the Decisions log above.
+- **Database:** task 0001 discovery established the direction is
+  multi-store, not a single database: an SQLite-class relational store for
+  authoritative game state, plus a vector/embedding store for semantic recall
+  of large chat histories; store selection made per data type. Persisted
+  records also need schema versioning + migrations — shipped baselines must
+  survive app updates and old campaigns must keep loading. Final decision
+  lands with task 0001's design; record the choice in the Decisions log above.
