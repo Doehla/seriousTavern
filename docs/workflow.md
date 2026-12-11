@@ -8,8 +8,22 @@ locally, on whatever branch the team happens to be on.
 
 ## Stages
 
-```text
-task ──> plan ──> implement ──> gate ──> review ──(fix loop ≤2)──> ship
+```mermaid
+flowchart TD
+    task["/task — orchestrator creates<br/>working doc docs/tasks/NNNN-slug.md"]
+    plan["plan — orchestrator + plan agent<br/>steps + acceptance criteria"]
+    implement["implement — coder subagents<br/>strictly within task scope"]
+    gate{"/gate — scripts/gate.sh<br/>runs make check,<br/>records verdict"}
+    review["/review — read-only reviewer agent<br/>audits diff against task"]
+    ship["/ship — commits, promotes lasting<br/>decisions to living docs,<br/>deletes working doc"]
+    escalate(["escalate to human"])
+
+    task --> plan --> implement --> gate
+    gate -- "GATE FAIL" --> implement
+    gate -- "GATE PASS" --> review
+    review -- approve --> ship
+    review -- "request changes" --> implement
+    implement -. "fix loop capped at 2 rounds" .-> escalate
 ```
 
 | Stage     | Who                         | What happens                                                                                                                               |
