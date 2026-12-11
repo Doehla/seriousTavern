@@ -50,8 +50,11 @@ Before declaring any change complete:
 ## Development flow
 
 Changes go through the structured flow in `docs/workflow.md`:
-task file → plan → implement → gate → review → ship, on whatever branch is
-currently checked out. Quality gates are **flow-owned**: `scripts/gate.sh`
+discover → plan (concepts/deliverables + ticket checklist; living-doc updates
+delegated and verified) → per-ticket pipeline (design → coder → validate →
+review → QA) → full gate once at integration → comprehensive spec check →
+review → ship (commit + push), on whatever branch is currently checked out.
+Quality gates are **flow-owned**: `scripts/gate.sh`
 runs `make check` and records the verdict in `docs/tasks/gate.log`; agents
 consume that recorded result rather than deciding whether to run checks.
 Slash commands `/task`, `/gate`, `/review`, and `/ship` drive the stages,

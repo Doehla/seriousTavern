@@ -12,11 +12,13 @@ Ship the current task: $ARGUMENTS
       `bash scripts/gate.sh`).
     - The task's Review section holds an `approve` verdict, or the user
       explicitly overrides.
+    - The final comprehensive check was done: every acceptance criterion and
+      ticket is actually met, and the living docs match what shipped.
 3. If preconditions fail, stop and report what is missing. Do not commit.
 4. Otherwise: update the working doc (status `done`, tick acceptance criteria
-   only if actually met, append the gate log line), stage all changes, and
-   commit with a message summarizing the task. Working docs are gitignored,
-   so they are not part of the commit. Do not push unless asked.
+   and tickets only if actually met, append the gate log line), stage all
+   changes, and commit with a message summarizing the task. Working docs are
+   gitignored, so they are not part of the commit.
 5. Promote what must stick: re-read the working doc and ask whether it
    contains decisions or changes that affect long-lived documents. If so,
    record them in place — new or superseded entries in
@@ -25,3 +27,4 @@ Ship the current task: $ARGUMENTS
    updates.
 6. Clean up: delete the working doc. docs/tasks/ must be left holding only
    `.gitkeep` and `gate.log`.
+7. Push the branch to the remote (default, not opt-in).
