@@ -51,6 +51,18 @@ Settled direction:
     (provenance for migrations and "what's new" comparisons).
   - Saves/checkpoints = snapshots of the campaign folder + chronicle
     position; chapter boundaries are natural checkpoints.
+- **Campaign creation inputs:** creating a campaign assembles it from
+  baseline + player choices: baseline selection (provenance recorded),
+  scope/setting declarations, player character (persona) setup, avatar
+  assets, rule-set selection, prompt-configuration selection, and the
+  campaign start message (below).
+- **Campaign start message:** the opening message that kicks off the
+  world — sets the initial scene, tone, and narrative voice. Authored by
+  the player/GM or AI-generated from campaign state and player-reviewed
+  before use. Delivered once at campaign start (SillyTavern first-message
+  lesson: the opening defines style/length more than anything else);
+  opening variants may exist as alternatives/branch points. Seeds the
+  initial scene-tracker state and the chronicle's opening event.
 - **Immutable event chronicle (event sourcing):** append-only log of
   events is the audit trail and recall source; campaign files are the
   materialized working state, kept in sync transactionally with event
@@ -75,7 +87,7 @@ materialized campaign folders, chronicle schema, migration mechanics.
     lives in the baseline, materialized into campaigns at creation.
   - *Evolving* — changes through the story (relationships, territories,
     reputations); lives in campaign state.
-  - *Note (confirm at review):* "versioned" lore (content introduced per
+  - *Note (user-confirmed):* "versioned" lore (content introduced per
     app version) is not a runtime tier — it is baseline packaging: an app
     version ships baseline content, new campaigns materialize it at
     creation, in-progress campaigns are unaffected.
@@ -99,6 +111,14 @@ materialized campaign folders, chronicle schema, migration mechanics.
   conditions so the simulation loop can detect when a scheduled event stops
   making sense (e.g., supply line disrupted → construction completion date
   must shift).
+- **Rule system & rule repository:** rules are versioned data modules —
+  check rules (dice rolls, skill checks, opposed rolls), hard-stat trackers
+  that feed checks, and resolution procedures. A **rule repository** ships
+  in the baseline (immutable, like lore); campaigns materialize with a
+  selected rule set and may extend it with campaign-authored rules. Rules
+  are referenced by stable ID; the AI-GM fetches applicable rules via tools
+  and performs checks under them (code owns dice and stat state). Rule
+  modules version with the baseline's migration chain.
 
 ## 4. Entities (T3 — design pending)
 
@@ -114,6 +134,15 @@ materialized campaign folders, chronicle schema, migration mechanics.
   affect how orgs act in simulation and how they respond to player actions.
 - **Inventory:** authored **item catalog** (baseline, immutable) vs
   **owned inventory** (campaign state referencing catalog by stable ID).
+- **Avatars:** characters (and optionally orgs/locations/PC) can carry an
+  avatar image. Avatars are asset files materialized into the campaign
+  folder (snapshotted with saves); assignment is state, pixels are assets.
+  Presentation layer, not authoritative state; kept consistent with the
+  appearance description.
+- **Voice samples:** short authored example dialogue per character
+  (SillyTavern mes_example lesson) conditioning the narration model on
+  each character's speaking style; retrieved on appearance rather than
+  kept hot in context.
 
 ## 5. Narrative state (T4 — design pending)
 
@@ -174,6 +203,22 @@ Design properties:
   topics feed recall salience.
 - **Model roles:** summary and tracker extraction run on configurable
   model profiles (dedicated roles, or shared with the summarization role).
+
+### 6.2 Prompt configurations & inspection
+
+- **Prompt configurations:** named, versioned prompt templates per model
+  role (narration, summarization, scene-tracker extraction, simulation
+  passes, recall queries). Each template declares: slot/variable
+  placeholders (PC state, scene tracker, rules, calendar-rendered date,
+  lore excerpts…), ordered content blocks, injection positions (including
+  a post-history "final instructions" slot — SillyTavern's Post-History
+  Instructions lesson), and per-block token budgets. Prompt
+  configurations bind to model profiles; campaigns select a configuration
+  set at creation and may tune within guardrails.
+- **Prompt inspection:** every assembled prompt is itemizable — the
+  player/GM can view exactly what was sent to a model, per layer/block,
+  with token usage (SillyTavern prompt-itemization lesson). Essential for
+  debugging a multi-layer assembly pipeline.
 
 ## 7. Simulation loop & chapters (T6 — design pending; direction settled)
 
@@ -271,6 +316,8 @@ move events along.
   trackers feeding checks; query events for any day.
 - Per-turn pipeline stages (summary + scene-tracker extraction) wired to
   model profiles; scene-tracker schema versioned with saves.
+- Prompt configuration: inspect assembled prompt itemization (§6.2);
+  select/tune prompt configurations within guardrails.
 
 ## 9. Roadmap & open questions
 
@@ -289,7 +336,10 @@ Open questions (tracked; resolved in tickets):
       materialized campaign folders (T1)
 - [ ] Chronicle schema & derived-state rebuild performance at millions of
       events (T1)
-- [ ] Confirm versioned-lore collapse into baseline packaging (T2)
+- [ ] Campaign variable store for GM bookkeeping (ST getvar/setvar
+      lesson) — in or out? If in: scope & chronicle integration (T5)
+- [ ] Source-document/archive layer for lore provenance (ST Data Bank
+      lesson) — in or out? (T2/T3)
 - [ ] Calendar module handle surface & default implementation (T2)
 - [ ] Graph store needed for relationship queries, or SQL + views enough?
       (T5)
@@ -339,3 +389,62 @@ Patterns gathered during discovery that inform this design:
 - **AI-DM practice:** NarrativeEngine-P detects narrative jumps and runs
   background ticks to advance NPC goals, resolve faction conflicts, and
   update world state so the world believably moves forward.
+
+## Appendix B: input-surface analysis (SillyTavern lessons learned)
+
+Deep analysis (2026-12-11) of what inputs this simulation RPG needs to
+work, grounded in SillyTavern's input surface: character cards, World
+Info/lorebooks, prompt manager/context templates, macros & variables,
+Data Bank, personas. Conclusions folded into the sections above; this
+appendix records the reasoning.
+
+### Input classes
+
+1. **Authoring inputs (baseline, shipped; immutable):** static lore,
+   characters, orgs, locations + scope declarations, item catalog, calendar
+   declarations, rule modules (rule repository, §3), prompt configurations
+   (§6.2).
+2. **Campaign-creation inputs (player choices):** baseline selection,
+   scope/setting declarations, player character/persona, avatar assets,
+   rule-set & prompt-configuration selection, campaign start message +
+   opening variants (§1–2).
+3. **Play-time inputs:** player turn text; meta-commands (calendar/rule/
+   inventory queries); declarations & consents (player-agreed events,
+   chapter closes, protected lists).
+4. **System-internal inputs:** scene tracker (§6.1), authoritative-state
+   injection, recall retrieval results.
+5. **Simulation inputs:** tick budgets, fidelity/LOD tiers, protected
+   lists (§7.1).
+
+### ST feature → our design mapping
+
+| SillyTavern input | Lesson | Where it lands |
+| --- | --- | --- |
+| Character card (desc, personality, scenario) | Always-in-context core definition, token-budget aware | Entity records + context assembly (§6) |
+| First message / alternate greetings | Opening defines style; variants as branch points | Campaign start message (§1–2) |
+| Example dialogue (mes_example) | Voice consistency via samples, evicted when full | Voice samples (§4) |
+| Character's Note / Author's Note | Depth-pinned persistent guidance | Prompt configurations injection positions (§6.2) |
+| Post-History Instructions | Final-instruction slot has high priority | §6.2 post-history slot |
+| World Info (keys, order, position, probability, inclusion groups, recursion) | Conditional, budgeted, ordered lore injection | Recall pipeline + context assembly (§6); activation config is an authoring input |
+| WI sources: global / character / persona / chat | Layered lore scopes | Baseline vs campaign vs per-entity lore |
+| Data Bank (resource docs) | Source documents backing lore | Open question (§9) |
+| Prompt manager + itemization | Configurable prompt building; inspect what was sent | Prompt configurations + inspection (§6.2) |
+| Macros {{char}} {{user}} {{time}} {{date}}, {{roll}} | Template variables incl. calendar-derived | §6.2 slots; calendar module (§3) |
+| Variables getvar/setvar (local/global/character/chat scope) | Lightweight bookkeeping without schema churn | Open question (§9) |
+| Personas (name/desc/avatar/lore) | User-side identity object | PC/persona setup (§1–2) |
+| Avatars (card + persona) | Portrait per entity | Avatar system (§4) |
+| API presets / connection settings | Per-role model + parameter wiring | Model profiles (§6) |
+| Talkativeness / group-chat shaping | N/A — single GM, no multi-char auto-order | Not adopted |
+
+### Gaps this analysis closed
+
+- Rule repository was missing as a dedicated design element → §3.
+- Prompt configurations/inspection were implied by model profiles but
+  unspecified → §6.2.
+- Campaign start message / creation-input assembly was unspecified → §1–2.
+- Avatar system was absent → §4.
+- Voice samples (character speaking-style conditioning) were absent → §4.
+- Deliberately not adopted yet (open questions): variable store, Data-Bank
+  source documents, WI-style keyword-triggered injection mechanics (our
+  recall pipeline uses semantic retrieval instead; revisit if keyword
+  triggers prove necessary).
