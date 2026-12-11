@@ -54,9 +54,11 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   the frontend framework choice (Open questions below) should be settled
   before implementation begins.
 - **2026-12-11 — Styling: hand-rolled CSS + design tokens.** No CSS
-  framework. CSS custom properties carry colors/spacing/typography;
-  themes switch via a root `data-theme` attribute (dark first);
-  components consume tokens, never raw values. Detail in
+  framework. `client/src/theme.css` is the single source of truth for
+  colors: palette primitives feed semantic tokens (`--color-primary`,
+  `--color-accent`, ...) that components consume via `var()` — never raw
+  values, so changing one token updates the whole UI. Themes switch via a
+  root `data-theme` attribute (dark first). Detail in
   [code_typescript.md](code_typescript.md).
 - **2026-12-11 — Frontend framework: Preact.** Chosen over staying vanilla
   (a growing UI would force hand-rolled state/DOM sync — the sprawl

@@ -23,12 +23,18 @@ as conventions change. The UI is built with **Preact** (decision recorded in
 
 ## Styling
 
-- Hand-rolled CSS with design tokens — no CSS framework. Colors, spacing,
-  radii, and typography are exposed as CSS custom properties (tokens);
-  components consume tokens, never raw values.
-- Themes switch via an attribute on the root element (`data-theme`); dark
-  mode is the default theme. New themes add token overrides, never
-  component changes.
+- Hand-rolled CSS with design tokens — no CSS framework.
+- `src/theme.css` is the single source of truth for colors, in two
+  layers: palette primitives (raw values) feed semantic tokens
+  (`--color-primary`, `--color-accent`, `--color-surface`, ...).
+  Components reference semantic tokens via `var(--color-*)` — never
+  hardcoded colors, never raw palette values. Change a value in
+  theme.css and the whole UI updates.
+- theme.css holds tokens only — no element selectors. Base element
+  styles live in `src/style.css` and consume the tokens.
+- Dark mode is the default theme (`:root`). Future themes override
+  semantic tokens in a `[data-theme="name"]` block — never component
+  changes.
 - User-settable background images (mood) are a theme concern: applied via
   the same token/attribute mechanism, never hardcoded per component.
 

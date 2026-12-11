@@ -1,0 +1,52 @@
+/*
+ * theme.css — single source of truth for design tokens.
+ *
+ * Contract:
+ * - Tokens only: no element selectors, no component styles live here.
+ * - Two layers: palette primitives (raw values) feed semantic tokens.
+ *   Components reference SEMANTIC tokens via var(--color-*) and never
+ *   hardcode colors — change a value here and the whole UI updates.
+ * - Dark mode is the default (:root). Future themes override semantic
+ *   tokens in a [data-theme="name"] block — never component changes.
+ */
+
+:root {
+  /* Palette primitives — raw values; referenced only by semantic tokens */
+  --palette-ink: #221a10;
+  --palette-deep: #171310;
+  --palette-surface: #262019;
+  --palette-border: #3d352c;
+  --palette-parchment: #ece5da;
+  --palette-parchment-dim: #a89e92;
+  --palette-candle: #d9a44f;
+  --palette-candle-bright: #e9c078;
+  --palette-wine: #a04c4c;
+  --palette-ember: #d97f2e;
+  --palette-red: #c65f55;
+  --palette-moss: #7ba36f;
+  --palette-steel: #6f94b8;
+
+  /* Semantic tokens — the values components consume */
+  --color-background: var(--palette-deep);
+  --color-surface: var(--palette-surface);
+  --color-border: var(--palette-border);
+  --color-text: var(--palette-parchment);
+  --color-text-muted: var(--palette-parchment-dim);
+
+  --color-primary: var(--palette-candle);
+  --color-primary-hover: var(--palette-candle-bright);
+  --color-on-primary: var(--palette-ink);
+  --color-accent: var(--palette-wine);
+
+  --color-danger: var(--palette-red);
+  --color-warning: var(--palette-ember);
+  --color-success: var(--palette-moss);
+  --color-info: var(--palette-steel);
+}
+
+/* Future themes override semantic tokens here, e.g.:
+ *
+ * [data-theme="light"] {
+ *   --color-background: ...;
+ * }
+ */
