@@ -35,16 +35,28 @@ Settled direction:
 - **Stable namespaced IDs** for every entity (`char.marlow`,
   `item.emberglass_vial`, `event.*`, `org.*` …). References are by ID,
   never array indices or positions. Explicit dangling-ID policy.
-- **Baseline / campaign / delta lifecycle:** the shipped game-state
-  baseline (campaign template) is immutable and read-only; each game is a
-  campaign that starts from the baseline and stores only deltas. "Game A"
-  and "Game B" both start from the same shipped baseline and diverge
-  independently. If a value can differ between two saves, it is not in the
-  baseline catalog.
+- **Materialized campaign lifecycle (replaces delta-only storage):**
+  the shipped baseline (campaign template) is immutable and read-only. At
+  campaign creation its content is **materialized — copied into a per-game
+  campaign folder** — and from then on the campaign's files are the single
+  canonical, mutable record for that game. This eliminates dual records
+  ("baseline's Amelia" vs "the campaign's Amelia") that could feed
+  conflicting inputs to the AI: after materialization there is exactly one
+  canonical record per entity.
+  - "Game A" and "Game B" materialize from the same shipped baseline and
+    diverge independently; a newer app version ships a newer baseline that
+    only *new* campaigns materialize from — existing campaigns are never
+    retroactively changed.
+  - Each campaign records the baseline version it was created from
+    (provenance for migrations and "what's new" comparisons).
+  - Saves/checkpoints = snapshots of the campaign folder + chronicle
+    position; chapter boundaries are natural checkpoints.
 - **Immutable event chronicle (event sourcing):** append-only log of
-  events is the source of truth; world state is derived by applying events;
-  a cheap runtime store holds turn state. Every write carries provenance
-  (observed / simulated / authored).
+  events is the audit trail and recall source; campaign files are the
+  materialized working state, kept in sync transactionally with event
+  application (`request → validate → apply` appends the event *and* updates
+  the files). A cheap runtime store holds turn state. Every write carries
+  provenance (observed / simulated / authored).
 - **Visibility layer:** cross-cutting on every entity — GM-only vs
   player-facing. Drives hidden events, secret lore, belief disclosure, and
   the post-tick report filtering.
@@ -53,22 +65,36 @@ Settled direction:
   content; tagged formats skip unknown fields; refuse too-new saves
   cleanly.
 
-Open for T1: concrete ID grammar, delta storage format, chronicle schema,
-migration mechanics.
+Open for T1: concrete ID grammar, checkpoint/snapshot mechanics for
+materialized campaign folders, chronicle schema, migration mechanics.
 
 ## 3. World & lore (T2 — design pending)
 
-- **Three-tier lore:**
-  - *Static* — present with every story of the game (part of the universe).
-  - *Versioned* — introduced/shipped per game version; part of the shipped
-    baseline, still immutable during play.
+- **Two-tier lore (runtime):**
+  - *Static* — present with every story of the game (part of the universe);
+    lives in the baseline, materialized into campaigns at creation.
   - *Evolving* — changes through the story (relationships, territories,
     reputations); lives in campaign state.
-- **Locations/places:** anchors for characters, orgs, events; hierarchy
-  (region → place → scene?) TBD in T2.
-- **Calendar:** custom calendar structures (fantasy months/weekdays/years);
-  day-scoped events; querying other days. Event flags: **player-agreed,
-  undecided, world event, hidden (storyteller-only)**.
+  - *Note (confirm at review):* "versioned" lore (content introduced per
+    app version) is not a runtime tier — it is baseline packaging: an app
+    version ships baseline content, new campaigns materialize it at
+    creation, in-progress campaigns are unaffected.
+- **Locations/places — layered, campaign-defined scope:** a generic scope
+  hierarchy is *data, not schema*. Campaigns declare their own scope kinds
+  and labels (fantasy: plane → world → region → settlement → site; sci-fi:
+  sector → planet → settlement → …). Locations anchor to scopes;
+  characters/orgs/events anchor to locations. Cross-scope travel (planes,
+  planets) is governed by rules.
+- **Calendar — pluggable module:** the calendar system is a module with a
+  standard handle surface that all functionality depends on: date-structure
+  declaration (epochs, weeks, months, years, day length), date arithmetic,
+  day-rollover detection (the tick trigger), formatting/rendering
+  (in-fiction + player-friendly), festival/hook points. Concrete systems
+  are declared implementations of that surface. **Default: 7-day week,
+  12-month system.** Fantasy calendars are alternative declarations/
+  implementations.
+- **Calendar events:** day-scoped events; querying other days. Event flags:
+  **player-agreed, undecided, world event, hidden (storyteller-only)**.
 - **Event dependencies:** events/tasks carry prerequisites and resource
   conditions so the simulation loop can detect when a scheduled event stops
   making sense (e.g., supply line disrupted → construction completion date
@@ -117,14 +143,47 @@ migration mechanics.
 - **Model profiles:** per-role model wiring (narration / embeddings /
   summarization), self-hosted or web.
 
+### 6.1 Per-turn summary & scene-tracker pipeline
+
+After the GM processes a turn, its output passes through a two-stage
+pipeline before returning control to the player:
+
+1. **Summary model:** produces a user-facing summary of the turn, displayed
+   underneath the GM output in the UI (SillyTavern/QVLink-style).
+2. **Scene-tracker extraction:** a further summarization step produces a
+   structured **scene tracker** (JSON schema; finalized during design),
+   capturing e.g.:
+   - Time (in-fiction timestamp, e.g. `15:18:00; 08/29/2015 (Saturday)`)
+   - Location
+   - Weather
+   - Topics (current discussion threads)
+   - Present characters — per NPC: outfit, position/action (e.g. "heading
+     back downstairs to get his library card")
+
+The tracker is queued as part of the next turn's context (the per-turn
+state layer), ready when the player starts typing — inspired by
+SillyTavern's zTracker, but a distinct mechanism.
+
+Design properties:
+
+- **Derived/ephemeral projection:** rebuildable from chronicle + entity
+  state; authoritative state remains entity records + chronicle.
+- **Feeds the simulation loop:** tracker time drives in-fiction time
+  tracking and day-rollover detection; presence lists feed player
+  anchoring and the tick's "who interacted with the player" tracking;
+  topics feed recall salience.
+- **Model roles:** summary and tracker extraction run on configurable
+  model profiles (dedicated roles, or shared with the summarization role).
+
 ## 7. Simulation loop & chapters (T6 — design pending; direction settled)
 
 ### 7.1 Day-rollover tick (user-confirmed)
 
 In-fiction day/time is tracked as the chat progresses. **When the date rolls
-over, play pauses and the simulation runs**, then a **visibility-filtered
-"what was checked" report** is shown (hiding GM-only details, to show the
-system is working), then normal play resumes. **If a reply was cut off, it
+over, play pauses and the simulation runs**, then a largely-hidden progress
+report is shown (the steps of world-state incrementing, outputs hidden;
+then an awareness check against the PC's knowledge displayed as a short
+digest — see "Post-tick report" below), then normal play resumes. **If a reply was cut off, it
 is completed before returning control to the player** so the story isn't
 broken mid-sentence.
 
@@ -166,6 +225,13 @@ Design requirements:
   events) flagged for GM resolution.
 - **Safety valves:** simulation must not resolve active plot threads or
   drastically alter player-adjacent NPCs without consent (protected list).
+- **Post-tick report (user-confirmed):** largely hidden from the player —
+  show the *steps* being taken to increment world state (feedback that
+  things are happening) while their outputs stay hidden; once outputs are
+  determined, run an **awareness check** against the PC's knowledge/beliefs
+  and display a short "what your character knows/notices" digest. Things
+  the character has declared knowledge of are shown; GM-only outputs are
+  not.
 
 ### 7.2 Schedule adjustments (user-confirmed: propose → GM applies)
 
@@ -203,6 +269,8 @@ move events along.
 - Chapter controls: open/close/distill, list checkpoints.
 - Calendar/rule tools: fetch rules, perform checks under rules, hard-stat
   trackers feeding checks; query events for any day.
+- Per-turn pipeline stages (summary + scene-tracker extraction) wired to
+  model profiles; scene-tracker schema versioned with saves.
 
 ## 9. Roadmap & open questions
 
@@ -217,11 +285,15 @@ Implementation phasing (draft — T7 finalizes):
 
 Open questions (tracked; resolved in tickets):
 
-- [ ] Concrete ID grammar & delta storage format (T1)
+- [ ] Concrete ID grammar & checkpoint/snapshot mechanics for
+      materialized campaign folders (T1)
 - [ ] Chronicle schema & derived-state rebuild performance at millions of
       events (T1)
+- [ ] Confirm versioned-lore collapse into baseline packaging (T2)
+- [ ] Calendar module handle surface & default implementation (T2)
 - [ ] Graph store needed for relationship queries, or SQL + views enough?
       (T5)
+- [ ] Scene-tracker JSON schema finalization (T5)
 - [ ] Exact tick phase ordering & replay mechanics (T6)
 - [ ] Chapter auto-suggest heuristics (T6)
 - [ ] Protected-list semantics for simulation safety valves (T6)
