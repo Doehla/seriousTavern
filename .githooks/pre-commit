@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Pre-commit gate: fast quality checks. Enable once with `make hooks`.
+set -euo pipefail
+
+# Ensure uv is findable even when git runs hooks without a login shell.
+export PATH="$HOME/.local/bin:$PATH"
+
+echo "[pre-commit] running lint + typecheck (make lint typecheck)"
+make lint typecheck
