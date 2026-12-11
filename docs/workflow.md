@@ -42,9 +42,13 @@ flowchart TD
 
 ## Commands (`.opencode/commands/`)
 
-- `/task <description>` — start a task: run discovery if needed, then create
-  the working doc with concepts/deliverables, the ticket checklist, and
-  acceptance criteria.
+The flow is entered through the **develop agent**
+(`.opencode/agents/develop.md`, a primary agent alongside build/plan):
+select it and describe the goal — it runs discovery, then creates the working
+doc with concepts/deliverables, the ticket checklist, and acceptance
+criteria, and reports back before implementation starts. The stage commands
+remain as explicit triggers:
+
 - `/gate [task-file]` — runs the quality gate at integration time. The command
   mandates `scripts/gate.sh` as the agent's first action; the script itself
   records the outcome in `docs/tasks/gate.log`, and the flow reads that

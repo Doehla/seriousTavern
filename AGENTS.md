@@ -57,8 +57,10 @@ review → ship (commit + push), on whatever branch is currently checked out.
 Quality gates are **flow-owned**: `scripts/gate.sh`
 runs `make check` and records the verdict in `docs/tasks/gate.log`; agents
 consume that recorded result rather than deciding whether to run checks.
-Slash commands `/task`, `/gate`, `/review`, and `/ship` drive the stages,
-and each can also be run manually for a single role.
+Work enters the flow through the `develop` agent (a primary mode that
+orchestrates discovery → plan → tickets); the `/gate`, `/review`, and
+`/ship` commands drive the later stages, and each can also be run manually
+for a single role.
 
 ## Repository layout
 
