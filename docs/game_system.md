@@ -23,10 +23,11 @@ checklist T1–T7; gitignored flow state) and the Decisions log in
 - **LLM access:** SillyTavern-style configurable model connections/profiles
   per tooling need (presently separate models for narration, embeddings,
   summarization; self-hosted or web). Tooling is wired to role profiles.
-- **Persistence:** multi-store by design — SQLite-class relational store
-  for authoritative state, vector store for semantic recall of large chat
-  histories, selective per data type. Schema versioning + migrations from
-  day one.
+- **Persistence:** multi-store by design — multiple LOGICAL stores
+  (relational state, chronicle, graph, vector) in ONE physical versioned
+  DoltLite file (§1.7); vec1 replaces a separate vector store. Store
+  selection matrix & rationale: §6.3. Schema versioning + migrations from
+  day one (§1.8).
 
 ## 1–2. Foundations (T1 — complete)
 
@@ -984,22 +985,23 @@ mechanisms:
   detection, revelation pacing, NPC decisions weighing standing, and
   cohesion's consumption of reputation are §7/T6 concerns.
 
-## 6. Runtime & memory (T5 — design pending)
+## 6. Runtime & memory (T5 — complete)
 
-- **Store selection matrix:** per data type — **DoltLite** (adopted
-  2026-12-11 after verification spike): one versioned file holds
-  authoritative state, chronicle, graph tables, and embeddings — single
-  write path, atomic stage-then-commit across all of it; **vec1**
-  (DoltLite's built-in vector index) replaces a separate vector store,
-  so embeddings get versioning/rollback for free (flat index suffices
-  below ~512 vectors); **SqliteGraph** (lightweight SQLite-backed graph
-  layer for relationship traversal — recursive CTEs/views; user-
-  confirmed 2026-12-11; relationship data itself lives in the character
-  records, §4) runs as plain SQL over DoltLite; derived views — each
-  choice justified by T5. Stock-SQLite interop via ATTACH stays
-  read-mostly (one write txn touches one file-backed DB).
+The runtime memory machinery: how millions of chat points (§0 scale
+target) are stored, recalled, compressed, and assembled into GM
+prompts without degrading. Everything below lives as records/tables in
+the ONE versioned campaign store file (§1.7); mutations are chronicle
+events (§1.5); visibility is tagged where applicable (§1.6); every
+multi-step flow is stages on the §9 spine.
+
+- **Subsection map:** §6.1 per-turn summary & scene-tracker pipeline;
+  §6.2 prompt configurations & inspection; §6.3 store selection matrix
+  (authoritative home of the store decision — §0 points here); §6.4
+  recall & embedding pipeline; §6.5 memory compression/summarization
+  tiers; §6.6 layered context assembly; §6.7 model connection profiles
+  & role wiring.
 - **Database-choice note (Data Bank lesson):** when selecting the
-  database/stores (T5), ensure whole-document-style retrieval — what ST's
+  database/stores (§6.3), ensure whole-document-style retrieval — what ST's
   Data Bank offers (querying large reference material on demand) — is
   handled inherently by what we already do (semantic lookup + recall over
   lore/chronicle/state), and packaged up from there. No separate document
@@ -1007,24 +1009,15 @@ mechanisms:
 - **Three-way memory split:** fixed knowledge (rules/lore; semantic lookup),
   episodic history (similarity + recency retrieval), authoritative state
   (exact, injected verbatim every turn, never fuzzy-retrieved).
-- **Recall pipeline:** turn event → salience filter → buckets → compression
-  → scene-aware retrieval. NPC "soul" records (goals, voice, boundaries,
-  relationships, secrets, memory hooks) survive compression.
-- **Retrieval strategy — semantic, not keyword-triggered (reference):**
-  recall uses semantic (embedding-similarity) retrieval over episodic
-  history and fixed knowledge. SillyTavern's World Info instead uses
-  keyword/regex triggers with insertion order, position, probability, and
-  recursion (see Appendix B). We deliberately choose semantic retrieval:
-  authors write lore once and the pipeline decides relevance at runtime,
-  instead of hand-tuning trigger keys. Revisit only if keyword-triggered
-  injection proves necessary (e.g., precise mechanical rules that must
-  fire on exact terms).
-- **Context assembly (layered, budgeted):** stable rules layer → compressed
-  memory snapshot (scenes/NPCs/plot threads/world facts) → per-turn state
-  (active PCs, inventory, time, today's events). Fits configurable token
-  budgets.
-- **Model profiles:** per-role model wiring (narration / embeddings /
-  summarization), self-hosted or web.
+- **One file, many logical stores.** Authoritative state, the chronicle
+  (§1.5), graph edges — separate `rel.edge.*` records (§4.2), never
+  fields embedded in character records — and vec1 embeddings all live in
+  the same versioned file (§6.3); "multi-store" means multiple LOGICAL
+  stores, not multiple engines.
+- **Retrieval is semantic, not keyword-triggered.** The pipeline decides
+  relevance at runtime via embedding similarity rather than hand-tuned
+  trigger keys (recorded decision; ST World Info contrast and revisit
+  conditions: §6.4, Appendix B).
 
 ### 6.1 Per-turn summary & scene-tracker pipeline
 
@@ -1153,6 +1146,198 @@ Design properties:
   player/GM can view exactly what was sent to a model, per layer/block,
   with token usage (SillyTavern prompt-itemization lesson). Essential for
   debugging a multi-layer assembly pipeline.
+
+### 6.3 Store selection matrix
+
+Authoritative home of the store decision (§0 points here): per data
+type, which mechanism in the ONE versioned DoltLite campaign file (§1.7)
+holds it, and why. DoltLite was adopted 2026-12-11 after the verification
+spike (Decisions log, docs/architecture.md); stock-SQLite interop via
+ATTACH stays read-mostly.
+
+- **Authoritative state → versioned SQL tables.** Entity/record tables
+  (§4) are plain versioned tables in the campaign store: exact queries,
+  referential integrity, native stage-then-commit. Rationale: state is
+  authoritative and must be injected verbatim every turn (§6.6) — exact
+  storage, never fuzzy; versioning comes free from DoltLite, so
+  rewind/branch of state costs nothing extra (§1.7).
+- **Chronicle → append-only versioned table.** Event records (§1.5) live
+  in their own table indexed by `(day, scope, type)`; immutability is a
+  hard invariant and failed passes simply never commit (§9.2).
+  Rationale: append-only writes are exactly what DoltLite stages well;
+  file versioning gives per-checkpoint history of the log itself.
+- **Graph edges → edge table traversed by recursive CTEs (SqliteGraph
+  pattern).** Edges are separate `rel.edge.*` record rows (§4.2 — not
+  fields embedded in character records); traversal (family trees,
+  diplomacy webs, relationship lists) runs as recursive CTEs/views over
+  the plain SQL edge table — the SqliteGraph pattern, user-confirmed
+  2026-12-11. Rationale: relationship data is relational (typed
+  endpoints, strength, believed-by) and already in the store; a second
+  graph database would be a second record. Derived views are never
+  stored separately (§4.2).
+- **Embeddings → vec1 vector index.** Each retrievable unit (chat point,
+  lore excerpt, summary — §6.4/§6.5) carries its embedding in a vec1
+  column. Rationale: vec1 is DoltLite's built-in vector index, so
+  embeddings get versioning/rollback for free — rewind restores them in
+  sync with the data they describe, no second store to keep consistent.
+  Flat index suffices below ~512 vectors per hot-set (§6.4 scale notes).
+- **Asset references → hash columns, pixels on disk.** `assets/` and
+  `journal/` files are content-hash-keyed (§1.3, §1.7); store records
+  reference the hash. Rationale: assignment is state, pixels are assets —
+  content-addressed files dedupe across checkpoints; the store never
+  holds binary blobs.
+- **Single write path, one file per write.** All writes go through one
+  write path: stage = SQL transaction + `dolt_add`; commit =
+  `dolt_commit` at the pass's checkpoint barrier (§1.7, §9.2). The
+  constraint is honored: one write transaction touches one file-backed
+  DB — which is exactly why every logical store above is tables in the
+  same file, not separate engines.
+- **Schema versioning.** `schema_version` lives in the manifest (§1.3,
+  §1.8); migrations are an append-only single-step chain; the
+  scene-tracker schema versions with saves (§6.1).
+
+### 6.4 Recall & embedding pipeline
+
+Recall is the retrieval path for episodic history and fixed knowledge:
+semantic (embedding-similarity) retrieval by default — not keyword-
+triggered. Rationale (recorded decision): authors write lore once and
+the pipeline decides relevance at runtime, instead of hand-tuning trigger
+keys (SillyTavern's World Info instead uses keyword/regex triggers with
+insertion order, position, probability, and recursion — Appendix B).
+Revisit only if keyword-triggered injection proves necessary (e.g.,
+precise mechanical rules that must fire on exact terms).
+
+- **Pipeline shape (stages on the §9 spine).** Turn event → salience
+  scoring → bucketing → compression check (§6.5) → scene-aware
+  retrieval → ranked recall items for context assembly (§6.6). Each
+  step is a named pure stage returning `(context, effects)` (§9.1);
+  model calls are journaled effects (§9.2), recovery via the shared path.
+- **Embedding generation.** New/changed retrievable units (chat points,
+  lore, summaries §6.5) are embedded via the **embedding role profile**
+  (§6.7) at write time, inside the same pass that stages the record —
+  one write path (§6.3), embeddings versioned with the data (§6.3).
+  Backfill/re-embedding is a scheduled pass, idempotent by content hash.
+- **Salience scoring.** Deterministic first pass over candidates:
+  recency decay, topic weight from the scene tracker (§6.1),
+  protected-list/canon-anchor boosts (§7.1), relationship-strength
+  signals (§4.2), player-attention signals (explicit recall requests).
+  Salience is a derived score — stored as a column on the record,
+  recomputable from the chronicle, never the only copy (§1.1).
+- **Buckets & scene-aware retrieval.** Candidates are bucketed by source
+  (episodic history vs fixed knowledge vs authoritative-state pointers)
+  and retrieved per bucket: vec1 similarity search for episodic/semantic,
+  `(day, scope, type)` index queries for the chronicle, exact ID lookups
+  for state. Scene context (current location, present characters §6.1,
+  active scope §3.3) biases retrieval toward the scene's scope and
+  neighbors.
+- **Scale notes (millions of chat points).** vec1 flat index suffices
+  below ~512 vectors per hot-set; recall never scans the whole chronicle
+  — it queries the hot window (recent days + active scopes + salient
+  anchors). If hot-sets grow: partition the vector index by scope/day,
+  retain the hot window, older ranges degrade to chronicle queries +
+  summaries (§6.5). Chat points are append-only; compaction is a tier
+  transition (§6.5), never a deletion (§1.5).
+- **Consumers.** Recall items feed context assembly (§6.6); the same
+  scene-tracker signals feed day-rollover detection (§7.1 step 1);
+  simulation passes consume recalled knowledge as input (§7).
+
+### 6.5 Memory compression/summarization tiers
+
+Memory compression keeps recall and assembly within budget: raw
+material is progressively condensed, while the chronicle itself stays
+immutable (§1.5). Tiers are data shapes in the campaign store (§6.3);
+transitions between tiers are pipeline stages on the §9 spine (§9.1),
+scheduled by volume/day thresholds or run as background passes.
+
+- **Tier 0 — raw chronicle & chat points.** The append-only log and full
+  chat records (§1.5, §6.4). Never deleted, never rewritten; the
+  authoritative source for everything above.
+- **Tier 1 — turn summaries.** Per-turn user-facing summaries produced
+  by the per-turn pipeline's summary stage (§6.1), stored as records
+  referencing source chronicle ids.
+- **Tier 2 — scene/arc summaries.** Aggregations of Tier 1 + chronicle
+  ranges into scene-level and arc-level digests (scenes/NPCs/plot
+  threads/world facts — the §6.6 memory-snapshot layer).
+- **Tier 3 — distilled snapshots.** Periodic compressed snapshots of
+  campaign memory state (per-scope world-fact digests, NPC "soul"
+  records) that context assembly can load cheaply.
+- **Transitions are stages.** Tier promotion (0→1 at turn end, §6.1;
+  1→2 at scene/arc boundaries or the day-rollover tick, §7.1; 2→3 as a
+  scheduled distillation pass) runs as named pure stages returning
+  `(context, effects)` (§9.1): summarization-model calls are effects,
+  tier records are store writes inside the pass's checkpoint (§9.2). A
+  failed transition simply never commits — the lower tier stays intact.
+- **Provenance preserved.** Every summary record carries the source
+  chronicle ids / lower-tier ids it derives from; recall can always drill
+  down from a summary to raw records (§6.4), and rebuild/re-summation is
+  possible from Tier 0 (§1.1).
+- **Soul records survive compression.** NPC "soul" records (goals, voice,
+  boundaries, relationships, secrets, memory hooks) are exempt from
+  compression decay — re-injected verbatim into every snapshot involving
+  that NPC, updated via `request → validate → apply` (§8), never via
+  summarization.
+
+### 6.6 Layered context assembly
+
+Context assembly builds the GM prompt from layers, stable top to
+ephemeral bottom, each with a **configurable token budget** (assembly
+fits budget by dropping lowest-salience items per layer — never
+mid-item silent truncation).
+
+- **Layer 1 — stable rules.** Rule sets, core lore, persona/canvas
+  notes, prompt-configuration blocks (§6.2). Changes rarely; cached
+  across turns; budget consumed last.
+- **Layer 2 — memory snapshot.** Compressed memory: scene/arc digests,
+  world facts, soul records (§6.5 Tier 2/3), selected fixed-knowledge
+  lookups (§6.4). Rebuilt at scene boundaries and day rollover (§7.1);
+  loaded from distilled snapshots where possible.
+- **Layer 3 — per-turn state.** Active PCs, inventory, time/date
+  (calendar module §3.4), today's events, and scene-tracker output
+  (§6.1) — queued as the next turn's context, ready when the player
+  starts typing. Authoritative state is injected verbatim, never
+  fuzzy-retrieved (§6.3).
+- **Budgets are config, not code.** Per-layer and per-block budgets live
+  in the prompt-configuration record (§6.2), versioned with the campaign
+  and tunable within guardrails; the overflow policy (drop lowest-
+  salience first, then compress Tier 2 items into Tier 3 digests §6.5)
+  is deterministic.
+- **Itemized output feeds inspection.** Every assembly emits an itemized
+  manifest — layer/block, source ids, token usage — exactly as sent
+  (§6.2 prompt inspection), keeping the multi-layer pipeline debuggable
+  and giving recall (§6.4) its salience feedback.
+- **Orchestration.** Assembly is a stage on the §9 spine: context in,
+  assembled prompt + manifest out as effects; recovery via the shared
+  path (§9.2). The per-turn pipeline (§6.1) and day-rollover tick (§7.1)
+  are consumers invoking it.
+
+### 6.7 Model connection profiles & role wiring
+
+Model access follows SillyTavern-style configurable connections (§0):
+each tooling need is wired to a **role**, and each role maps to a
+configurable **profile** record in the campaign store (§6.3).
+
+- **Roles:** narration (GM), embedding (recall vector generation, §6.4),
+  summarization (tier transitions, §6.5), scene-tracker (extraction,
+  §6.1), simulation passes (§7). Roles are stable identifiers; profiles
+  are swappable per campaign.
+- **Profile records:** endpoint/base URL, model id, API-key reference
+  (never inline secrets), generation parameters (temperature, max
+  tokens), and **source class — self-hosted or web** (both first-class;
+  switching a role between them is a config change, not code).
+- **Wiring:** §6.4 embedding stages, §6.5 summarization stages, §6.6
+  assembly (prompts the narration profile), and §6.1 summary/tracker
+  stages each resolve role → profile at stage run; bindings are recorded
+  in the prompt configuration (§6.2) and journaled per observation
+  (§9.2), so replay reproduces the exact model.
+- **Fallback & quality tiers.** Profiles may declare a fallback profile
+  per role (e.g., web fallback for self-hosted; cheaper summarization
+  profiles for Tier 2 digests). Profile resolution is an effect, so a
+  failure surfaces as a named-step failure with a restore checkpoint
+  (§9.1/§9.2).
+- **Acceptance seam.** The §6.1 scene-tracker schema is the contract
+  between memory and the simulation loop: its time/location/presence
+  output feeds §7.1 date-change detection and presence/anchoring inputs;
+  its topics feed recall salience (§6.4).
 
 ## 7. Simulation loop & chapters (T6 — design pending; direction settled)
 
@@ -1447,7 +1632,8 @@ Open questions (tracked; resolved in tickets):
       12-month (§3).
 - [x] Graph store for relationship queries — RESOLVED: SqliteGraph, a
       lightweight SQLite-backed graph layer (recursive CTEs/views);
-      relationship data lives in the character records (§4/§6).
+      relationship data lives in edge records (`rel.edge.*`, §4.2 —
+      graph queries per §6.3).
 - [x] Scene-tracker JSON schema finalization (T5) — RESOLVED: default
       schema adopted (user-provided, embedded in §6.1); schema
       configurable in the UI; candidate schemas validated + versioned
