@@ -159,6 +159,12 @@ materialized campaign folders, chronicle schema, migration mechanics.
 - **Store selection matrix:** per data type — SQLite (authoritative state),
   vector store (recall over millions of chat points), graph (relationship
   queries?), derived views — each choice justified.
+- **Database-choice note (Data Bank lesson):** when selecting the
+  database/stores (T5), ensure whole-document-style retrieval — what ST's
+  Data Bank offers (querying large reference material on demand) — is
+  handled inherently by what we already do (semantic lookup + recall over
+  lore/chronicle/state), and packaged up from there. No separate document
+  store; the retrieval pipeline is the single retrieval surface.
 - **Three-way memory split:** fixed knowledge (rules/lore; semantic lookup),
   episodic history (similarity + recency retrieval), authoritative state
   (exact, injected verbatim every turn, never fuzzy-retrieved).
@@ -348,13 +354,12 @@ Open questions (tracked; resolved in tickets):
 - [x] Campaign variable store (ST getvar/setvar lesson) — RESOLVED: not
       needed; existing resources already cover it (chronicle events,
       authoritative state, entity records). No separate variable store.
-- [ ] Source-document/archive layer for lore provenance (ST Data Bank
-      lesson) — in or out? ST's Data Bank is a per-chat library of raw
-      reference documents (world bibles, maps, item lists) uploaded by
-      the user; they are chunked and retrieved on demand like lore, but
-      kept as whole documents for provenance ("where did this fact come
-      from?"). Question for us: do we ship raw source documents alongside
-      baseline lore, or is authored lore sufficient? (T2/T3)
+- [x] Source-document/archive layer (ST Data Bank lesson) — RESOLVED: no
+      separate document layer. Instead, the database choice (T5 store
+      selection matrix) must ensure that whole-document-style retrieval —
+      the capability a Data Bank offers — is covered inherently by the
+      existing retrieval pipeline (semantic lookup over lore/chronicle/
+      state), packaged up from there. See the note in §6.
 - [ ] Calendar module handle surface & default implementation (T2)
 - [ ] Graph store needed for relationship queries, or SQL + views enough?
       (T5)
@@ -442,7 +447,7 @@ appendix records the reasoning.
 | Post-History Instructions | Final-instruction slot has high priority | §6.2 post-history slot |
 | World Info (keys, order, position, probability, inclusion groups, recursion) | Conditional, budgeted, ordered lore injection | Recall pipeline + context assembly (§6); activation config is an authoring input |
 | WI sources: global / character / persona / chat | Layered lore scopes | Baseline vs campaign vs per-entity lore |
-| Data Bank (resource docs) | Source documents backing lore | Open question (§9) |
+| Data Bank (resource docs) | Source documents backing lore | Resolved: no separate layer — database choice makes whole-document retrieval inherent to existing pipeline (§6, §9) |
 | Prompt manager + itemization | Configurable prompt building; inspect what was sent | Prompt configurations + inspection (§6.2) |
 | Macros {{char}} {{user}} {{time}} {{date}}, {{roll}} | Template variables incl. calendar-derived | §6.2 slots; calendar module (§3) |
 | Variables getvar/setvar (local/global/character/chat scope) | Lightweight bookkeeping without schema churn | Resolved: existing resources cover it — no separate variable store (§9) |
@@ -465,4 +470,6 @@ appendix records the reasoning.
 - Resolved: campaign variable store (getvar/setvar) — existing resources
   (chronicle, authoritative state, entity records) already cover the
   bookkeeping it provided; no separate store (§9).
-- Still open: Data-Bank source documents (open question §9).
+- Resolved: Data-Bank source documents — no separate layer; the T5
+  database choice must make that retrieval capability inherent to the
+  existing pipeline (§6, §9).
