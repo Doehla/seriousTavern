@@ -1,14 +1,13 @@
-//! T6 integration suite: campaign materialization, manifest, and the
-//! creation pass (validate → materialize → apply + opening checkpoint),
-//! per docs/tasks/t6-design.md's test matrix.
+//! 0003-T4 integration suite: story creation on the shared store
+//! (branch → validate → apply), per-story manifest rows, story-scoped
+//! checkpoint refs, and failed-creation cleanup.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serious_tavern::campaign::{
-    CampaignError, CreationInput, Selections, create_campaign, manifest_get, sha256_hex,
-    write_asset,
+    CampaignError, CreationInput, Selections, create_story, manifest_get, write_content_file,
 };
 use serious_tavern::chronicle::{self, Provenance, RecordFilter, Visibility};
 use serious_tavern::flow::FlowError;
@@ -50,16 +49,15 @@ impl Drop for TempParent {
     }
 }
 
-/// The repo fixture baseline (OQ-1).
-fn baseline_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/baseline/baseline.json")
+/// The repo fixture baseline FOLDER (bootstrap takes the folder, §1.3).
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/baseline")
 }
 
-fn make_input(campaign_id: &str) -> CreationInput {
+fn make_input(story_id: &str) -> CreationInput {
     CreationInput {
-        campaign_id: campaign_id.to_string(),
-        name: "Test Campaign".to_string(),
-        baseline_path: baseline_path(),
+        story_id: story_id.to_string(),
+        name: "Test Story".to_string(),
         selections: Selections {
             ruleset: "basic".to_string(),
             prompt_config: "default".to_string(),
@@ -74,266 +72,273 @@ fn all_records(store: &Store) -> Vec<chronicle::ChronicleRecord> {
     chronicle::query(store, &empty_filter(), None).expect("query chronicle")
 }
 
-/// Test matrix 1: create-from-fixture yields folder layout, manifest rows,
-/// and the opening event (create#0).
+/// Main head hash via the store's own query escape hatch.
+fn main_head(store: &Store) -> String {
+    let rows = store
+        .query("SELECT hash FROM dolt_branches() WHERE name = 'main'", &[])
+        .expect("query main head");
+    rows.first()
+        .and_then(|r| r.get(0))
+        .and_then(|v| v.as_str())
+        .expect("main head row")
+        .to_string()
+}
+
+/// Story-branch names currently in the store.
+fn story_names(store: &Store) -> Vec<String> {
+    store
+        .list_story_branches()
+        .expect("list branches")
+        .into_iter()
+        .map(|b| b.name)
+        .collect()
+}
+/// Test 1: end-to-end creation — story branch with per-story manifest rows,
+/// opening chronicle record, story-scoped checkpoint ref; main stays clean.
 #[test]
-fn create_from_fixture_yields_folder_manifest_opening_event() {
-    let parent = TempParent::new("create");
-    let created = create_campaign(&make_input("camp_ok"), parent.path()).expect("create");
-
-    // Folder layout (OQ-4).
-    assert!(created.folder.root.is_dir());
-    assert!(created.folder.store_path.is_file());
-    assert!(created.folder.assets.is_dir());
-    assert!(created.folder.journal.is_dir());
-    assert!(created.folder.baseline.is_dir());
-
-    // Baseline copied byte-identically into the campaign folder (§1.3).
-    let copied = created.folder.baseline.join("baseline.json");
-    assert_eq!(
-        fs::read(&copied).expect("read copy"),
-        fs::read(baseline_path()).expect("read fixture")
-    );
-
-    // Manifest rows (OQ-2).
+fn create_story_end_to_end() {
+    let parent = TempParent::new("end-to-end");
+    let created =
+        create_story(parent.path(), &fixture_dir(), &make_input("quest-a")).expect("create story");
+    assert_eq!(created.story_id, "quest-a");
+    assert!(!created.branch_point.is_empty());
+    // The returned store sits on the story branch with its rows.
     let store = &created.store;
     assert_eq!(
-        manifest_get(store, "campaign.id").expect("q").as_deref(),
-        Some("camp_ok")
+        manifest_get(store, "story.id").expect("get").as_deref(),
+        Some("quest-a")
     );
     assert_eq!(
-        manifest_get(store, "campaign.name").expect("q").as_deref(),
-        Some("Test Campaign")
+        manifest_get(store, "story.name").expect("get").as_deref(),
+        Some("Test Story")
     );
+    // ALL selection rows are recoverable from the story branch (§1.3).
+    for (field, value) in [
+        ("ruleset", "basic"),
+        ("prompt_config", "default"),
+        ("calendar_module", "embedded"),
+        ("scene_tracker", "embedded"),
+    ] {
+        assert_eq!(
+            manifest_get(store, &format!("selections.{field}"))
+                .expect("get")
+                .as_deref(),
+            Some(value),
+            "selection {field}"
+        );
+    }
+    assert_eq!(
+        manifest_get(store, "story.branch_point")
+            .expect("get")
+            .as_deref(),
+        Some(created.branch_point.as_str())
+    );
+    // Baseline provenance rows are inherited from main, not rewritten.
     assert!(
         manifest_get(store, "baseline.version")
-            .expect("q")
+            .expect("get")
             .is_some()
     );
     assert!(
         manifest_get(store, "baseline.content_hash")
-            .expect("q")
+            .expect("get")
             .is_some()
     );
-    assert_eq!(
-        manifest_get(store, "selections.ruleset")
-            .expect("q")
-            .as_deref(),
-        Some("basic")
+    // ref_index maps the story-scoped checkpoint ref → its commit.
+    let ref_index = manifest_get(store, "ref_index")
+        .expect("get")
+        .expect("ref_index row");
+    let parsed: serde_json::Value = serde_json::from_str(&ref_index).expect("ref_index json");
+    let ref_name = created.checkpoint.ref_name.as_str().to_string();
+    assert!(
+        ref_name.contains("quest-a-create"),
+        "ref scoped: {ref_name}"
     );
     assert_eq!(
-        manifest_get(store, "selections.prompt_config")
-            .expect("q")
-            .as_deref(),
-        Some("default")
-    );
-    assert_eq!(
-        manifest_get(store, "selections.calendar_module")
-            .expect("q")
-            .as_deref(),
-        Some("embedded")
-    );
-    assert_eq!(
-        manifest_get(store, "selections.scene_tracker")
-            .expect("q")
-            .as_deref(),
-        Some("embedded")
-    );
-
-    // ref_index: one ref → the opening commit hash.
-    let ref_index: serde_json::Value =
-        serde_json::from_str(&manifest_get(store, "ref_index").expect("q").expect("row"))
-            .expect("json");
-    let obj = ref_index.as_object().expect("object");
-    assert_eq!(obj.len(), 1);
-    assert_eq!(
-        obj.values().next().expect("hash").as_str(),
+        parsed[ref_name.as_str()].as_str(),
         Some(created.checkpoint.commit_hash.as_str())
     );
+    // Main carries NO story rows and its head is unchanged. Single-writer
+    // discipline (§1.3): release the story connection before opening a
+    // second one for the main checks (cf. test 2).
+    let branch_point = created.branch_point.clone();
+    drop(created);
+    let main_store = Store::open(&parent.path().join("stories.doltlite")).expect("open main");
+    main_store.checkout("main").expect("checkout main");
+    assert!(
+        manifest_get(&main_store, "story.id")
+            .expect("get")
+            .is_none()
+    );
+    assert_eq!(main_head(&main_store), branch_point);
+}
 
-    // Opening event (create#0).
-    let recs = all_records(store);
-    assert_eq!(recs.len(), 1, "exactly the opening record");
-    let r = &recs[0];
+/// Test 2: two stories on one shared DB are independent — a marker committed
+/// on story-a is invisible to story-b and to main, and returns on story-a.
+#[test]
+fn two_stories_independent() {
+    let parent = TempParent::new("two-stories");
+    let a = create_story(parent.path(), &fixture_dir(), &make_input("story-a")).expect("a");
+    // Commit a marker row on story-a, then move to main.
+    a.store
+        .query(
+            "INSERT INTO manifest (key, value) VALUES ('marker', 'from-a')",
+            &[],
+        )
+        .expect("insert marker");
+    a.store.commit("marker on story-a").expect("commit marker");
+    a.store.checkout("main").expect("checkout main");
+    // Single-writer model (§1.3): release story-a's connection before
+    // story-b opens the shared DB for writing.
+    drop(a);
+    let b = create_story(parent.path(), &fixture_dir(), &make_input("story-b")).expect("b");
+    // story-b sees no marker (it was committed on story-a only).
+    assert!(manifest_get(&b.store, "marker").expect("get").is_none());
+    // Back on story-a the marker is visible again; both stories coexist.
+    b.store.checkout("story-a").expect("checkout story-a");
+    assert_eq!(
+        manifest_get(&b.store, "marker").expect("get").as_deref(),
+        Some("from-a")
+    );
+    assert_eq!(
+        story_names(&b.store),
+        vec!["story-a".to_string(), "story-b".to_string()]
+    );
+    // main is untouched by either story: head equals the branch point story-b
+    // was cut from, and carries no story rows (§1.3: main never moves).
+    let main_head_at_b = b.branch_point.clone();
+    drop(b);
+    let main_store = Store::open(&parent.path().join("stories.doltlite")).expect("open main");
+    main_store.checkout("main").expect("checkout main");
+    assert_eq!(main_head(&main_store), main_head_at_b);
+    assert!(
+        manifest_get(&main_store, "story.id")
+            .expect("get")
+            .is_none()
+    );
+}
+
+/// Test 3: a duplicate story id is rejected with a named error; the branch
+/// list is unchanged and the store stays usable (no corruption).
+#[test]
+fn duplicate_story_id_rejected() {
+    let parent = TempParent::new("duplicate");
+    create_story(parent.path(), &fixture_dir(), &make_input("quest-a")).expect("first");
+    let err = match create_story(parent.path(), &fixture_dir(), &make_input("quest-a")) {
+        Ok(_) => panic!("duplicate must fail"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("already exists"), "named error: {msg}");
+    let store = Store::open(&parent.path().join("stories.doltlite")).expect("open");
+    assert_eq!(story_names(&store), vec!["quest-a".to_string()]);
+    // The store stays usable after the refusal: the existing story branch
+    // checks out and its rows read back (no corruption).
+    store.checkout("quest-a").expect("checkout existing story");
+    assert_eq!(
+        manifest_get(&store, "story.id").expect("get").as_deref(),
+        Some("quest-a")
+    );
+}
+
+/// Test 4: invalid input is rejected with named errors and leaves NO phantom
+/// branches (story enumeration = branch list). Includes the post-branch
+/// cleanup path: a valid id with an invalid selection value passes the
+/// branch stage, fails validate, and the branch is cleaned up (design doc
+/// OQ-T4-2: apply-stage failure without hooks folds in here).
+#[test]
+fn invalid_input_rejected_no_branch() {
+    let parent = TempParent::new("invalid-input");
+    let cases: Vec<(CreationInput, &str)> = vec![
+        (make_input("Quest"), "uppercase id"),
+        (make_input("main"), "reserved id"),
+        (make_input(""), "empty id"),
+        (
+            CreationInput {
+                name: String::new(),
+                ..make_input("story-x")
+            },
+            "empty name",
+        ),
+        (
+            CreationInput {
+                start_message: String::new(),
+                ..make_input("story-x")
+            },
+            "empty start message",
+        ),
+        (
+            CreationInput {
+                selections: Selections {
+                    ruleset: "BAD".to_string(),
+                    ..make_input("story-x").selections
+                },
+                ..make_input("story-x")
+            },
+            "invalid selection value",
+        ),
+    ];
+    for (input, label) in cases {
+        let err = match create_story(parent.path(), &fixture_dir(), &input) {
+            Ok(_) => panic!("{label}: creation must fail"),
+            Err(e) => e,
+        };
+        // Named failure (§9): a stage failure carrying the underlying
+        // message. id-level cases must fail at the branch-stage pre-check;
+        // the three post-branch cases must fail specifically at validate
+        // (their branch was cut first — that is what exercises cleanup).
+        let expected_step = if matches!(
+            label,
+            "empty name" | "empty start message" | "invalid selection value"
+        ) {
+            "validate"
+        } else {
+            "branch"
+        };
+        assert!(
+            matches!(
+                &err,
+                CampaignError::Flow(FlowError::StageFailed { step, .. }) if *step == expected_step
+            ),
+            "{label}: expected StageFailed(step={expected_step}), got {err}"
+        );
+    }
+    let store = Store::open(&parent.path().join("stories.doltlite")).expect("open");
+    assert!(story_names(&store).is_empty(), "no phantom branches");
+}
+
+/// Test 5: on a fresh story branch, the chronicle's first (and only) record
+/// is the opening event: create#0, player-facing, authored, day 0.
+#[test]
+fn opening_event_is_first_record() {
+    let parent = TempParent::new("opening-event");
+    let created =
+        create_story(parent.path(), &fixture_dir(), &make_input("quest-a")).expect("create");
+    let records = all_records(&created.store);
+    assert_eq!(records.len(), 1, "exactly one record: {records:?}");
+    let r = &records[0];
     assert_eq!(r.pass_id, "create");
     assert_eq!(r.step_seq, 0);
     assert_eq!(r.day, 0);
     assert_eq!(r.scope, "core");
     assert_eq!(r.rtype, "opening");
-    assert_eq!(r.visibility, Visibility::Player);
-    assert_eq!(r.provenance, Provenance::Authored);
-    assert_eq!(r.payload["start_message"], serde_json::json!("It begins."));
-    assert_eq!(r.payload["campaign_id"], serde_json::json!("camp_ok"));
+    assert!(matches!(r.visibility, Visibility::Player));
+    assert!(matches!(r.provenance, Provenance::Authored));
+    assert_eq!(r.payload["start_message"].as_str(), Some("It begins."));
+    assert_eq!(r.payload["story_id"].as_str(), Some("quest-a"));
+    assert_eq!(r.payload["baseline_version"].as_u64(), Some(1));
 }
 
-/// Test matrix 2: two campaigns from the same baseline → identical baseline
-/// copies, equal entity id sets, equal store content hashes after the
-/// opening checkpoint (deterministic replay identity, §4).
-#[test]
-fn two_campaigns_same_baseline_identical_entity_ids() {
-    let p1 = TempParent::new("same1");
-    let p2 = TempParent::new("same2");
-    let c1 = create_campaign(&make_input("camp_same"), p1.path()).expect("create 1");
-    let c2 = create_campaign(&make_input("camp_same"), p2.path()).expect("create 2");
-
-    // Byte-identical baseline copies.
-    let b1 = fs::read(c1.folder.baseline.join("baseline.json")).expect("b1");
-    let b2 = fs::read(c2.folder.baseline.join("baseline.json")).expect("b2");
-    assert_eq!(b1, b2);
-
-    // Entity id sets equal (sorted id vectors from each copied file).
-    fn entity_ids(path: std::path::PathBuf) -> Vec<String> {
-        let v: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
-        let mut ids: Vec<String> = v["entities"]
-            .as_array()
-            .expect("array")
-            .iter()
-            .map(|e| e["id"].as_str().expect("id").to_string())
-            .collect();
-        ids.sort();
-        ids
-    }
-    assert!(!entity_ids(c1.folder.baseline.join("baseline.json")).is_empty());
-    assert_eq!(
-        entity_ids(c1.folder.baseline.join("baseline.json")),
-        entity_ids(c2.folder.baseline.join("baseline.json"))
-    );
-
-    // Replay identity: content hashes of the opening checkpoints match
-    // (commit hashes are opaque pointers, §4 — not compared).
-    assert_eq!(c1.checkpoint.content_hashes, c2.checkpoint.content_hashes);
-}
-
-/// Test matrix 3: invalid inputs are rejected BEFORE any folder is created
-/// (OQ-5 stage 1: parent dir unchanged).
-#[test]
-fn invalid_input_rejected_pre_materialization() {
-    let parent = TempParent::new("invalid");
-
-    // Bad campaign id (grammar).
-    let mut bad = make_input("Bad Id");
-    assert!(create_campaign(&bad, parent.path()).is_err());
-    assert!(parent.path().read_dir().expect("read").next().is_none());
-
-    // Unknown/invalid selection value.
-    bad = make_input("camp_bad");
-    bad.selections.ruleset = "Not A Segment!".to_string();
-    assert!(create_campaign(&bad, parent.path()).is_err());
-    assert!(parent.path().read_dir().expect("read").next().is_none());
-
-    // Empty start message.
-    bad = make_input("camp_bad");
-    bad.start_message = "   ".to_string();
-    assert!(create_campaign(&bad, parent.path()).is_err());
-    assert!(parent.path().read_dir().expect("read").next().is_none());
-
-    // Baseline path that does not exist.
-    bad = make_input("camp_bad");
-    bad.baseline_path = parent.path().join("missing.json");
-    assert!(create_campaign(&bad, parent.path()).is_err());
-    assert!(parent.path().read_dir().expect("read").next().is_none());
-}
-
-/// Test matrix 4: the opening event is the FIRST record in recall order,
-/// even after later records exist; payload carries the start message.
-#[test]
-fn opening_event_is_first_chronicle_record() {
-    let parent = TempParent::new("order");
-    let created = create_campaign(&make_input("camp_order"), parent.path()).expect("create");
-
-    // Append a later record (day 1) directly via SQL so recall order has
-    // something to sort against; create#0 must still come first.
-    created.store.query(
-        "INSERT INTO chronicle (id, pass_id, step_seq, day, scope, type, payload, visibility, provenance) \
-         VALUES ('zzz#0', 'zzz', 0, 1, 'core', 'later', '{}', 'player', 'authored')",
-        &[],
-    ).expect("insert later record");
-
-    let recs = all_records(&created.store);
-    assert!(recs.len() >= 2);
-    let first = &recs[0];
-    assert_eq!(first.pass_id, "create");
-    assert_eq!(first.step_seq, 0);
-    assert_eq!(first.rtype, "opening");
-    assert_eq!(
-        first.payload["start_message"],
-        serde_json::json!("It begins.")
-    );
-    assert_eq!(first.visibility, Visibility::Player);
-    assert_eq!(first.provenance, Provenance::Authored);
-}
-
-/// Test matrix 5: apply-stage failure leaves no partial state — a
-/// pre-existing conflicting chronicle row (PK `create#0`) makes the
-/// apply-stage INSERT fail; the driver must clean the folder entirely
-/// (mirrors T4's failed-pass zero-row guarantee).
-#[test]
-fn failed_creation_leaves_no_partial_state() {
-    let parent = TempParent::new("fail");
-    let root = parent.path().join("camp_fail");
-
-    // Pre-materialize: folder + store with a conflicting chronicle row.
-    fs::create_dir_all(&root).expect("mkdir root");
-    {
-        let store = Store::create(&root.join("camp_fail.doltlite")).expect("pre-store");
-        store
-            .query(
-                "INSERT INTO chronicle (id, pass_id, step_seq, day, scope, type, payload, visibility, provenance) \
-                 VALUES ('create#0', 'create', 0, 0, 'core', 'opening', '{}', 'player', 'authored')",
-                &[],
-            )
-            .expect("conflicting row");
-    } // store dropped; file stays
-
-    let result = create_campaign(&make_input("camp_fail"), parent.path());
-    let err = match result {
-        Err(e) => e,
-        Ok(_) => panic!("apply stage must fail on PK conflict"),
-    };
-    // The apply-stage INSERT hits the PK conflict → effect failure (the
-    // executor's error variant), not a stage failure.
-    assert!(
-        matches!(err, CampaignError::Flow(FlowError::Effect { .. })),
-        "apply-stage effect failure expected, got: {err}"
-    );
-
-    // Full cleanup: folder root gone, store file gone (removable). This
-    // subsumes the design's raw COUNT 0 check — the store file is deleted
-    // with the folder, so there is no chronicle left to count.
-    assert!(!root.exists(), "folder cleaned up");
-    assert!(!root.join("camp_fail.doltlite").exists(), "store file gone");
-}
-
-/// Assets are content-addressed (OQ-3): the file name is the sha256 hex
-/// of the bytes; rewriting the same content is idempotent.
+/// Test 6: shared assets are content-addressed — identical bytes land as one
+/// file (OQ-3 invariant, now on the shared roots).
 #[test]
 fn assets_are_content_addressed() {
-    let parent = TempParent::new("asset");
-    let created = create_campaign(&make_input("camp_asset"), parent.path()).expect("create");
-
-    let bytes = b"hello tavern".to_vec();
-    let name = write_asset(&created.folder, "png", &bytes).expect("write asset");
-    assert_eq!(name, format!("{}.png", sha256_hex(&bytes)));
-    assert_eq!(
-        fs::read(created.folder.assets.join(&name)).expect("read"),
-        bytes
-    );
-
-    // Same content → same name, no duplicate file.
-    let again = write_asset(&created.folder, ".png", &bytes).expect("rewrite");
-    assert_eq!(again, name);
-    assert_eq!(
-        fs::read_dir(&created.folder.assets).expect("read").count(),
-        1
-    );
-
-    // Path-traversal / empty extensions are rejected before any write.
-    assert!(write_asset(&created.folder, "a/../../x", b"z").is_err());
-    assert!(write_asset(&created.folder, "..", b"z").is_err());
-    assert!(write_asset(&created.folder, "", b"z").is_err());
-    assert_eq!(
-        fs::read_dir(&created.folder.assets).expect("read").count(),
-        1
-    );
+    let parent = TempParent::new("content-addressed");
+    let roots = serious_tavern::campaign::ensure_shared_roots(parent.path()).expect("roots");
+    let bytes = b"deterministic asset bytes".to_vec();
+    let h1 = write_content_file(&roots.assets, "png", &bytes).expect("write 1");
+    let h2 = write_content_file(&roots.assets, "png", &bytes).expect("write 2");
+    assert_eq!(h1, h2, "same bytes → same content hash");
+    let files = fs::read_dir(&roots.assets).expect("read assets").count();
+    assert_eq!(files, 1, "identical bytes → one file");
 }

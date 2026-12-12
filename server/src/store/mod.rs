@@ -35,7 +35,7 @@ pub mod refs;
 
 use doltlite::{Connection, Value};
 
-use crate::store::refs::{RefError, RefHandle, RefKind, RefName};
+use crate::store::refs::{RefError, RefHandle, RefKind, RefName, is_commit_hash_shaped};
 
 /// Exact-match format version guard target (§1.7): DoltLite beta froze
 /// `CHUNK_STORE_VERSION = 12`. Readers refuse any other version — no
@@ -88,6 +88,10 @@ pub enum StoreError {
     SchemaTooNew { found: u32 },
     /// Ref grammar/validation/lookup failure.
     Ref(RefError),
+    /// Story-branch name rejected by validation (named reason, §1.8):
+    /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
+    /// registry-ref namespace, or commit-hash shaped.
+    BadStoryName { raw: String },
     /// SQL/engine failure (message preserved for diagnostics).
     Sql(String),
     /// Filesystem failure (probe/lock paths).
@@ -109,6 +113,9 @@ impl fmt::Display for StoreError {
                 "campaign schema version {found} is newer than this reader supports"
             ),
             StoreError::Ref(e) => write!(f, "ref error: {e}"),
+            StoreError::BadStoryName { raw } => {
+                write!(f, "invalid story-branch name `{raw}`")
+            }
             StoreError::Sql(msg) => write!(f, "sql error: {msg}"),
             StoreError::Io(e) => write!(f, "io error: {e}"),
         }
@@ -120,6 +127,39 @@ impl std::error::Error for StoreError {}
 impl From<RefError> for StoreError {
     fn from(e: RefError) -> Self {
         StoreError::Ref(e)
+    }
+}
+
+// --- stories -------------------------------------------------------------------
+
+/// A story-branch row (task 0003: a story IS a branch; identity = branch
+/// name). Story branches are bare native branches — NOT registered in
+/// `save_refs` (no registry table; enumeration via `dolt_branches()`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoryBranch {
+    /// Bare branch name (a §1.2 kebab-case slug).
+    pub name: String,
+    /// Current head commit hash of the branch (opaque pointer, §4).
+    pub commit_hash: String,
+}
+
+/// Validate a story-branch name: §1.2 kebab-case slug, not reserved
+/// (`main`), not in the `save.` registry-ref namespace, not
+/// commit-hash shaped. Named failure (StoreError::BadStoryName).
+///
+/// Public (0003-T4): the campaign layer's creation-validate stage reuses
+/// this as the single source of truth for story-id grammar.
+pub fn validate_story_name(name: &str) -> Result<(), StoreError> {
+    let ok = crate::ids::is_slug_segment(name)
+        && name != "main"
+        && !name.starts_with("save.")
+        && !is_commit_hash_shaped(name);
+    if ok {
+        Ok(())
+    } else {
+        Err(StoreError::BadStoryName {
+            raw: name.to_string(),
+        })
     }
 }
 
@@ -473,19 +513,18 @@ impl Store {
         text_at(&row, 0)
     }
 
-    // --- checkpoint barrier (§9.2) ------------------------------------------------
+    // --- commits -------------------------------------------------------------------
 
-    /// The checkpoint barrier: stage everything (`dolt_add('-A')`), commit
-    /// (`dolt_commit`, durable on return, commits the open SQL txn and opens
-    /// a new one), anchor the pass's checkpoint ref, and record content
-    /// hashes against the NEW commit rev (§4 — identity, never commit
-    /// hashes).
-    pub fn checkpoint(&self, pass_id: &str, message: &str) -> Result<CheckpointInfo, StoreError> {
+    /// Stage everything (`dolt_add('-A')`) and commit (`dolt_commit`, durable
+    /// on return, commits the open SQL txn and opens a new one); returns the
+    /// new commit hash. No save-ref row: a plain commit (0003 T3 bootstrap
+    /// commits the baseline to `main` without anchoring a save).
+    pub fn commit(&self, message: &str) -> Result<String, StoreError> {
         self.conn
             .execute("SELECT dolt_add('-A')", &[])
             .map(|_| ())
             .map_err(|e| StoreError::Sql(e.message))?;
-        let commit_hash = text_at(
+        text_at(
             &self
                 .conn
                 .query_row(
@@ -495,7 +534,18 @@ impl Store {
                 .map_err(|e| StoreError::Sql(e.message))?
                 .ok_or_else(|| StoreError::Sql("dolt_commit returned no row".to_string()))?,
             0,
-        )?;
+        )
+    }
+
+    // --- checkpoint barrier (§9.2) ------------------------------------------------
+
+    /// The checkpoint barrier: stage everything (`dolt_add('-A')`), commit
+    /// (`dolt_commit`, durable on return, commits the open SQL txn and opens
+    /// a new one), anchor the pass's checkpoint ref, and record content
+    /// hashes against the NEW commit rev (§4 — identity, never commit
+    /// hashes).
+    pub fn checkpoint(&self, pass_id: &str, message: &str) -> Result<CheckpointInfo, StoreError> {
+        let commit_hash = self.commit(message)?;
         let handle = self.ensure_checkpoint(pass_id)?;
         // Identity: hash identity-bearing tables against the new commit rev.
         // Phase 1 carries exactly one: chronicle (T4 owns its queries).
@@ -656,6 +706,89 @@ impl Store {
             slug: slug.to_string(),
             commit_hash: at.commit_hash.clone(),
         })
+    }
+
+    /// Create a story branch at the current HEAD and switch to it
+    /// (task 0003: starting a story = branch + checkout, no data copying).
+    ///
+    /// Preconditions: HEAD is the baseline branch (`main`) — the story
+    /// creation flow (campaign.rs) guarantees the ordering; no open SQL
+    /// transaction (cf. [`Store::rewind`]); caller checkpoints first —
+    /// uncommitted changes are carried across checkouts, not refused.
+    /// Engine refusals (branch already exists, bad start point) surface as
+    /// [`StoreError::Sql`].
+    pub fn create_story_branch(&self, slug: &str) -> Result<(), StoreError> {
+        validate_story_name(slug)?;
+        self.conn
+            .execute(&format!("SELECT dolt_checkout('-b', '{}')", slug), &[])
+            .map(|_| ())
+            .map_err(|e| StoreError::Sql(e.message))
+    }
+
+    /// Delete a story branch (0003-T4: failed-creation cleanup).
+    ///
+    /// Engine rule: the CURRENT branch cannot be deleted (spike-proven) —
+    /// callers must [`Store::checkout`] away first; the engine refusal
+    /// surfaces as [`StoreError::Sql`].
+    pub fn delete_story_branch(&self, slug: &str) -> Result<(), StoreError> {
+        validate_story_name(slug)?;
+        self.conn
+            .execute(&format!("SELECT dolt_branch('-D', '{}')", slug), &[])
+            .map(|_| ())
+            .map_err(|e| StoreError::Sql(e.message))
+    }
+
+    /// Switch to an existing story branch or back to the baseline `main`
+    /// (task 0003: switching stories = checkout; one active story,
+    /// single-writer discipline).
+    ///
+    /// Same preconditions as [`Store::create_story_branch`]. `main` is
+    /// accepted (switching back to the baseline for the next story);
+    /// other names must pass [`validate_story_name`]. Engine refusals
+    /// (active write statement, unresolved merge/revert, unknown branch)
+    /// surface as [`StoreError::Sql`].
+    pub fn checkout(&self, branch: &str) -> Result<(), StoreError> {
+        if branch != "main" {
+            validate_story_name(branch)?;
+        }
+        self.conn
+            .execute(&format!("SELECT dolt_checkout('{}')", branch), &[])
+            .map(|_| ())
+            .map_err(|e| StoreError::Sql(e.message))
+    }
+
+    /// List story branches (task 0003 enumeration): every native branch
+    /// except `main` and the `save.` registry-ref namespace, ordered by
+    /// name (deterministic).
+    pub fn list_story_branches(&self) -> Result<Vec<StoryBranch>, StoreError> {
+        let rows = self
+            .conn
+            .query("SELECT name, hash FROM dolt_branches()", &[])
+            .map_err(|e| StoreError::Sql(e.message))?;
+        let mut stories: Vec<StoryBranch> = Vec::new();
+        for row in &rows {
+            let name = text_at(row, 0)?;
+            if name == "main" || name.starts_with("save.") {
+                continue;
+            }
+            stories.push(StoryBranch {
+                name,
+                commit_hash: text_at(row, 1)?,
+            });
+        }
+        stories.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(stories)
+    }
+
+    /// Name of the branch currently checked out (task 0003: story
+    /// identity = branch name).
+    pub fn active_branch_name(&self) -> Result<String, StoreError> {
+        let row = self
+            .conn
+            .query_row("SELECT active_branch()", &[])
+            .map_err(|e| StoreError::Sql(e.message))?
+            .ok_or_else(|| StoreError::Sql("active_branch() returned no row".to_string()))?;
+        text_at(&row, 0)
     }
 
     /// Registry insert shared by tag/branch creation.

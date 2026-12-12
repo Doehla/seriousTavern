@@ -278,7 +278,8 @@ fn unknown_fields_tolerated_in_baseline_and_manifest() {
         "future_top_level": {"anything": true}
     });
     fs::write(&path, serde_json::to_vec_pretty(&json).expect("encode")).expect("write");
-    let baseline = Baseline::load(&path).expect("tolerant load");
+    let raw = fs::read_to_string(&path).expect("read");
+    let baseline = Baseline::parse(&raw).expect("tolerant load");
     fs::remove_file(&path).expect("cleanup");
     assert_eq!(baseline.version, 1);
     assert_eq!(baseline.entities.len(), 1);

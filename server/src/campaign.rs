@@ -1,20 +1,22 @@
-//! T6 — campaign folder, manifest & creation pass (§1.3–1.4).
+//! Story creation on the shared store (§1.3–1.4, task 0003).
 //!
-//! Approved contract: docs/tasks/t6-design.md (task 0002). Materialization
-//! copies the immutable baseline into a per-game campaign folder (§1.3);
-//! creation is one §9 pass (validate → materialize → apply) whose apply step
-//! seeds the chronicle opening record (`create#0`) atomically with folder +
-//! store + manifest creation (OQ-5).
+//! One version-controlled database (`stories.doltlite`) holds the baseline on
+//! `main` (bootstrap) and every story as a branch cut from it. Creation is one
+//! §9 pass (branch → validate → apply) whose apply step writes per-story
+//! manifest rows and seeds the chronicle opening record (`create#0`) on the
+//! story branch. Failed passes clean up their branch (story identity = branch;
+//! no registry table).
 
 // `Store` wraps doltlite's single-writer connection (Send, not Sync);
-// wrapping it in `Arc` is deliberate so the creation context can be cloned
-// across stages (OQ-6) — the store is moved, never shared across threads.
+// wrapping it in `Arc` is deliberate so the creation driver can hand the
+// store out while keeping ownership — the store is moved, never shared
+// across threads.
 #![allow(clippy::arc_with_non_send_sync)]
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,7 +25,8 @@ use sha2::{Digest, Sha256};
 use crate::chronicle::{self, ChronicleRecord, Provenance};
 use crate::flow::{Effect, EffectExecutor, FlowError};
 use crate::ids::{EntityId, IdError};
-use crate::store::{Store, StoreError};
+use crate::store::executor::DoltStoreExecutor;
+use crate::store::{CheckpointInfo, Store, StoreError, refs::RefName};
 use crate::visibility::Visibility;
 
 /// Fixed pass id for campaign creation (OQ-5): the opening record is always
@@ -157,12 +160,12 @@ struct BaselineFile {
 }
 
 impl Baseline {
-    /// Load + validate a baseline file. Every check happens before anything
-    /// is written anywhere (creation pass stage 1 depends on this).
-    pub fn load(path: &Path) -> Result<Baseline, CampaignError> {
-        let bytes = fs::read(path).map_err(|e| io_err(path, e))?;
-        let file: BaselineFile = serde_json::from_slice(&bytes)
-            .map_err(|e| CampaignError::Invalid(format!("{}: {e}", path.display())))?;
+    /// Parse + validate baseline JSON already read into memory. The content
+    /// hash covers exactly these bytes, so callers that also persist the raw
+    /// text must parse from the same string they hash (single-read rule).
+    pub fn parse(raw: &str) -> Result<Baseline, CampaignError> {
+        let file: BaselineFile = serde_json::from_str(raw)
+            .map_err(|e| CampaignError::Invalid(format!("baseline JSON: {e}")))?;
         for entity in &file.entities {
             EntityId::parse(&entity.id).map_err(CampaignError::Id)?;
             if !valid_segment(&entity.kind) {
@@ -179,7 +182,7 @@ impl Baseline {
         }
         Ok(Baseline {
             version: file.version,
-            content_hash: sha256_hex(&bytes),
+            content_hash: sha256_hex(raw.as_bytes()),
             entities: file.entities,
             opening: file.opening,
             default_selections: file.default_selections,
@@ -187,34 +190,36 @@ impl Baseline {
     }
 }
 
-// --- creation input & campaign folder -------------------------------------------
+// --- creation input (0003-T4: story on the shared store) ------------------------
 
-/// Caller-supplied creation request (OQ-5 stage 1 validates it fully).
+/// Caller-supplied story-creation request. The baseline lives on `main`
+/// (bootstrap committed it, §1.3), so the input carries no baseline path —
+/// creation validates against the store's baseline manifest rows.
 #[derive(Debug, Clone)]
 pub struct CreationInput {
-    /// Campaign id: single §1.2 grammar segment; doubles as folder name.
-    pub campaign_id: String,
-    /// Human-readable campaign name (manifest `campaign.name`).
+    /// Story id: §1.2 kebab-case slug (store story-name rules); doubles as
+    /// the story branch name (story identity = branch, no registry table).
+    pub story_id: String,
+    /// Human-readable story name (manifest `story.name`).
     pub name: String,
-    /// Path to the baseline file to materialize from.
-    pub baseline_path: PathBuf,
-    /// Module selections; each value must be a non-empty grammar segment.
+    /// Module selections; each value must be a non-empty word segment
+    /// (§1.2 word grammar — selection values are not branch names, so they
+    /// do not follow the store's kebab-case story-name rules).
     pub selections: Selections,
     /// Opening narration for `create#0`; must be non-empty.
     pub start_message: String,
 }
 
 impl CreationInput {
-    /// OQ-5 stage 1: every input check happens BEFORE any folder is created.
+    /// §1.4: every input check happens BEFORE story manifest rows are
+    /// written and the branch is committed. Story ids go through the
+    /// store's story-name validator (single source of truth); selection
+    /// values use the word-segment grammar.
     fn validate(&self) -> Result<(), CampaignError> {
-        if !valid_segment(&self.campaign_id) {
-            return Err(CampaignError::Invalid(format!(
-                "campaign id `{}` outside §1.2 grammar",
-                self.campaign_id
-            )));
-        }
+        crate::store::validate_story_name(&self.story_id)
+            .map_err(|e| CampaignError::Invalid(e.to_string()))?;
         if self.name.trim().is_empty() {
-            return Err(CampaignError::Invalid("campaign name is empty".into()));
+            return Err(CampaignError::Invalid("story name is empty".into()));
         }
         if self.start_message.trim().is_empty() {
             return Err(CampaignError::Invalid("start message is empty".into()));
@@ -241,95 +246,6 @@ impl Selections {
         ]
         .into_iter()
     }
-}
-
-/// The materialized campaign folder layout (OQ-4).
-#[derive(Debug, Clone)]
-pub struct CampaignFolder {
-    /// `<parent>/<campaign-id>` — the unit of materialization (§1.3).
-    pub root: PathBuf,
-    /// `<root>/<campaign-id>.doltlite` — the campaign store.
-    pub store_path: PathBuf,
-    /// `<root>/assets` — content-hash-keyed presentation assets (OQ-3).
-    pub assets: PathBuf,
-    /// `<root>/journal` — append-only pass-journal sidecars (§9.2).
-    pub journal: PathBuf,
-    /// `<root>/baseline` — copied baseline content (§1.3 materialization).
-    pub baseline: PathBuf,
-}
-
-fn folder_layout(campaign_id: &str, parent: &Path) -> CampaignFolder {
-    let root = parent.join(campaign_id);
-    CampaignFolder {
-        store_path: root.join(format!("{campaign_id}.doltlite")),
-        root: root.clone(),
-        assets: root.join("assets"),
-        journal: root.join("journal"),
-        baseline: root.join("baseline"),
-    }
-}
-
-// --- materialization (OQ-4: file copies; OQ-5: validate-first) ------------------
-
-/// Materialize `input` under `parent`: validate → create the folder tree →
-/// copy the baseline → create the store → write manifest rows. Validate
-/// happens first so invalid input never leaves a partial folder; any failure
-/// after folder creation triggers best-effort cleanup of the whole folder.
-pub fn materialize(input: &CreationInput, parent: &Path) -> Result<CampaignFolder, CampaignError> {
-    input.validate()?;
-    let baseline = Baseline::load(&input.baseline_path)?;
-    let folder = folder_layout(&input.campaign_id, parent);
-    for dir in [
-        &folder.root,
-        &folder.assets,
-        &folder.journal,
-        &folder.baseline,
-    ] {
-        fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
-    }
-    if let Err(e) = finish_materialize(input, &baseline, &folder) {
-        cleanup_folder(&folder);
-        return Err(e);
-    }
-    Ok(folder)
-}
-
-fn finish_materialize(
-    input: &CreationInput,
-    baseline: &Baseline,
-    folder: &CampaignFolder,
-) -> Result<(), CampaignError> {
-    // Copy the baseline dir into the campaign folder (§1.3: the campaign's
-    // files become the single canonical record; OQ-4: byte-identical copies).
-    let src = input
-        .baseline_path
-        .parent()
-        .ok_or_else(|| CampaignError::Invalid("baseline has no parent dir".into()))?;
-    let file_name = input
-        .baseline_path
-        .file_name()
-        .ok_or_else(|| CampaignError::Invalid("baseline path has no file name".into()))?;
-    copy_file(&src.join(file_name), &folder.baseline.join(file_name))?;
-    // The campaign store: bootstrap DDL + schema_version row (T3).
-    let store = Store::create(&folder.store_path).map_err(CampaignError::Store)?;
-    set_manifest(&store, "campaign.id", &input.campaign_id)?;
-    set_manifest(&store, "campaign.name", &input.name)?;
-    set_manifest(&store, "baseline.version", &baseline.version.to_string())?;
-    set_manifest(&store, "baseline.content_hash", &baseline.content_hash)?;
-    for (field, value) in input.selections.iter() {
-        set_manifest(&store, &format!("selections.{field}"), value)?;
-    }
-    Ok(())
-}
-
-fn copy_file(from: &Path, to: &Path) -> Result<(), CampaignError> {
-    fs::copy(from, to).map_err(|e| io_err(to, e))?;
-    Ok(())
-}
-
-/// Best-effort cleanup of a partially created campaign folder (OQ-5).
-pub fn cleanup_folder(folder: &CampaignFolder) {
-    let _ = fs::remove_dir_all(&folder.root);
 }
 
 // --- manifest (OQ-2: dotted keys in the store's key-value table) ---------------
@@ -366,18 +282,216 @@ fn set_manifest(store: &Store, key: &str, value: &str) -> Result<(), CampaignErr
     Ok(())
 }
 
-// --- assets (OQ-3: content-hash-keyed files) -------------------------------------
+// --- shared bootstrap (0003 T3: shared DB + baseline on main) --------------------
 
-/// Write `bytes` into `folder/assets` as `<hex-sha256>.<ext>` and return the
-/// file name. Content-addressed: identical bytes land on the same name.
-pub fn write_asset(
-    folder: &CampaignFolder,
-    ext: &str,
-    bytes: &[u8],
-) -> Result<String, CampaignError> {
-    // Extensions are caller/GM-chosen: reject anything that is not a single
-    // grammar segment (blocks `/`, `..`, empty) so the name cannot escape
-    // the assets dir.
+/// The shared-root layout (parent = shared root): one version-controlled DB
+/// plus the shared content-hash-keyed presentation roots (§1.3). Replaces
+/// the per-campaign folder layout — nothing is copied per story.
+#[derive(Debug, Clone)]
+pub struct SharedRoots {
+    /// `<parent>` — the shared root itself.
+    pub root: PathBuf,
+    /// `<parent>/stories.doltlite` — the one shared database.
+    pub db_path: PathBuf,
+    /// `<parent>/assets` — content-hash-keyed presentation assets (OQ-3).
+    pub assets: PathBuf,
+    /// `<parent>/journal` — content-hash-keyed pass-journal sidecars (§9.2).
+    pub journal: PathBuf,
+}
+
+/// Compute the shared-root layout and create the root directories (idempotent).
+pub fn ensure_shared_roots(parent: &Path) -> Result<SharedRoots, CampaignError> {
+    let roots = SharedRoots {
+        root: parent.to_path_buf(),
+        db_path: parent.join("stories.doltlite"),
+        assets: parent.join("assets"),
+        journal: parent.join("journal"),
+    };
+    for dir in [&roots.root, &roots.assets, &roots.journal] {
+        fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+    }
+    Ok(roots)
+}
+
+/// Outcome of a shared-store bootstrap: where the DB lives, which baseline it
+/// carries, and the `main` commit holding it.
+#[derive(Debug)]
+pub struct BootstrapInfo {
+    pub db_path: PathBuf,
+    pub baseline_version: u32,
+    pub baseline_content_hash: String,
+    /// The `main` commit carrying the baseline (the bootstrap commit, or the
+    /// existing head when re-bootstrapping an already-bootstrapped store).
+    pub commit_hash: String,
+}
+
+/// Campaign-layer table DDL (via the query escape hatch, like manifest rows):
+/// the immutable baseline content, committed to `main` once (§1.3).
+const BASELINE_TABLE_DDL: &str =
+    "CREATE TABLE IF NOT EXISTS baseline (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+
+/// Bootstrap the shared store from a baseline folder (§1.3): the folder holds
+/// `baseline.json` (+ optional `assets/`, ingested into the shared asset root
+/// by content hash). First run creates the DB and commits the baseline to
+/// `main`; repeat runs verify the committed baseline matches the folder
+/// (mismatch = error — the registration mechanism is future work).
+pub fn bootstrap(parent: &Path, baseline_dir: &Path) -> Result<BootstrapInfo, CampaignError> {
+    let baseline_file = baseline_dir.join("baseline.json");
+    // Single read: parse and the persisted content row come from the same
+    // string, so the committed hash can never pair with different bytes.
+    let raw_text = fs::read_to_string(&baseline_file).map_err(|e| io_err(&baseline_file, e))?;
+    let baseline = Baseline::parse(&raw_text)?;
+    let roots = ensure_shared_roots(parent)?;
+    ingest_baseline_assets(baseline_dir, &roots)?;
+    // Zero-byte leftovers (crashed create) stay creatable — mirror
+    // `Store::create`'s content guard.
+    let has_db = fs::metadata(&roots.db_path)
+        .map(|m| m.len() > 0)
+        .unwrap_or(false);
+    let store = if has_db {
+        let s = Store::open(&roots.db_path).map_err(CampaignError::Store)?;
+        match verify_bootstrapped(&s, &baseline, &raw_text)? {
+            VerifyOutcome::Matches => s,
+            VerifyOutcome::Mismatch(msg) => return Err(CampaignError::Invalid(msg)),
+            VerifyOutcome::Leftover => {
+                // A crashed bootstrap left a DB with no committed baseline
+                // rows; nothing durable was committed, so recreating loses
+                // nothing (T6 no-partial-state standard).
+                drop(s);
+                let _ = fs::remove_file(&roots.db_path);
+                create_bootstrapped_store(&roots, &baseline, &raw_text)?
+            }
+        }
+    } else {
+        match create_bootstrapped_store(&roots, &baseline, &raw_text) {
+            Ok(s) => s,
+            Err(e) => {
+                // Never leave a partially bootstrapped DB behind.
+                let _ = fs::remove_file(&roots.db_path);
+                return Err(e);
+            }
+        }
+    };
+    let commit_hash = main_head(&store)?;
+    Ok(BootstrapInfo {
+        db_path: roots.db_path,
+        baseline_version: baseline.version,
+        baseline_content_hash: baseline.content_hash,
+        commit_hash,
+    })
+}
+
+/// Outcome of verifying an existing shared store against a baseline folder.
+enum VerifyOutcome {
+    /// The store carries exactly this baseline.
+    Matches,
+    /// The store has no baseline rows at all — a crashed-bootstrap leftover;
+    /// safe to delete and recreate (nothing was durably committed).
+    Leftover,
+    /// The store carries a *different* baseline (the registration mechanism
+    /// that updates `main` is future work).
+    Mismatch(String),
+}
+
+/// Verify an existing shared store against the baseline folder. Missing
+/// provenance rows mean no bootstrap commit ever landed (crash leftover);
+/// present-but-different rows mean a genuine baseline change.
+fn verify_bootstrapped(
+    store: &Store,
+    baseline: &Baseline,
+    raw_text: &str,
+) -> Result<VerifyOutcome, CampaignError> {
+    let version = manifest_get(store, "baseline.version")?;
+    let hash = manifest_get(store, "baseline.content_hash")?;
+    let (Some(version), Some(hash)) = (version, hash) else {
+        return Ok(VerifyOutcome::Leftover);
+    };
+    if version != baseline.version.to_string() {
+        return Ok(VerifyOutcome::Mismatch(format!(
+            "baseline mismatch: store carries version {version}, folder has {}",
+            baseline.version
+        )));
+    }
+    if hash != baseline.content_hash {
+        return Ok(VerifyOutcome::Mismatch(format!(
+            "baseline mismatch: store carries content hash {hash}, folder has {}",
+            baseline.content_hash
+        )));
+    }
+    let rows = store
+        .query("SELECT value FROM baseline WHERE key = 'content'", &[])
+        .map_err(CampaignError::Store)?;
+    let stored = rows.first().and_then(|r| r.get(0)).and_then(|v| v.as_str());
+    match stored {
+        None => Ok(VerifyOutcome::Leftover),
+        Some(stored) if stored != raw_text => Ok(VerifyOutcome::Mismatch(
+            "baseline mismatch: stored baseline content differs from folder".into(),
+        )),
+        Some(_) => Ok(VerifyOutcome::Matches),
+    }
+}
+
+/// Create the shared DB and commit the baseline to `main` (first bootstrap,
+/// or recovery from a crashed-bootstrap leftover).
+fn create_bootstrapped_store(
+    roots: &SharedRoots,
+    baseline: &Baseline,
+    raw_text: &str,
+) -> Result<Store, CampaignError> {
+    let s = Store::create(&roots.db_path).map_err(CampaignError::Store)?;
+    s.query(BASELINE_TABLE_DDL, &[])
+        .map_err(CampaignError::Store)?;
+    set_manifest(&s, "baseline.version", &baseline.version.to_string())?;
+    set_manifest(&s, "baseline.content_hash", &baseline.content_hash)?;
+    s.query(
+        "INSERT OR REPLACE INTO baseline (key, value) VALUES ('content', ?)",
+        &[doltlite::Value::Text(raw_text.to_string())],
+    )
+    .map_err(CampaignError::Store)?;
+    s.commit(&format!("bootstrap: baseline v{}", baseline.version))
+        .map_err(CampaignError::Store)?;
+    Ok(s)
+}
+
+/// The `main` branch head hash (bootstrap returns it as provenance).
+fn main_head(store: &Store) -> Result<String, CampaignError> {
+    let rows = store
+        .query("SELECT hash FROM dolt_branches() WHERE name = 'main'", &[])
+        .map_err(CampaignError::Store)?;
+    rows.first()
+        .and_then(|r| r.get(0))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| CampaignError::Invalid("main branch not found after bootstrap".into()))
+}
+
+/// Ingest a baseline folder's `assets/` into the shared asset root by content
+/// hash (identical bytes dedupe). Absent `assets/` is a no-op.
+fn ingest_baseline_assets(baseline_dir: &Path, roots: &SharedRoots) -> Result<(), CampaignError> {
+    let asset_dir = baseline_dir.join("assets");
+    if !asset_dir.exists() {
+        return Ok(());
+    }
+    let entries = fs::read_dir(&asset_dir).map_err(|e| io_err(&asset_dir, e))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| io_err(&asset_dir, e))?;
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str()).ok_or_else(|| {
+            CampaignError::Invalid(format!(
+                "baseline asset `{}` has no extension",
+                path.display()
+            ))
+        })?;
+        let bytes = fs::read(&path).map_err(|e| io_err(&path, e))?;
+        write_content_file(&roots.assets, ext, &bytes)?;
+    }
+    Ok(())
+}
+
+/// Write `bytes` into `dir` as `<sha256>.<ext>` (content-addressed). An
+/// existing file with that name is kept as-is and its name returned —
+/// identical bytes dedupe across stories (hash equality ⇒ content equality).
+pub fn write_content_file(dir: &Path, ext: &str, bytes: &[u8]) -> Result<String, CampaignError> {
     let ext = ext.trim_start_matches('.');
     if !valid_segment(ext) {
         return Err(CampaignError::Invalid(format!(
@@ -385,29 +499,49 @@ pub fn write_asset(
         )));
     }
     let name = format!("{}.{}", sha256_hex(bytes), ext);
-    fs::write(folder.assets.join(&name), bytes).map_err(|e| io_err(&folder.assets, e))?;
+    let path = dir.join(&name);
+    if path.exists() {
+        return Ok(name);
+    }
+    fs::write(&path, bytes).map_err(|e| io_err(dir, e))?;
     Ok(name)
 }
 
-// --- opening event (OQ-5: the apply stage's only effect) ------------------------
+/// Write a presentation asset into the shared asset root (dedupe by content
+/// hash; §1.3 shared presentation roots).
+pub fn write_shared_asset(
+    roots: &SharedRoots,
+    ext: &str,
+    bytes: &[u8],
+) -> Result<String, CampaignError> {
+    write_content_file(&roots.assets, ext, bytes)
+}
+
+/// Write a pass-journal sidecar into the shared journal root (dedupe by
+/// content hash). The `jsonl` extension is provisional — Phase 5 wires
+/// journal I/O (§9.2 item 3 is a stub until then).
+pub fn write_shared_journal(roots: &SharedRoots, bytes: &[u8]) -> Result<String, CampaignError> {
+    write_content_file(&roots.journal, "jsonl", bytes)
+}
+
+// --- story creation flow (0003-T4: branch → validate → apply) -------------------
 
 /// Build the chronicle opening record as a store-write effect: pass id
 /// `create`, step 0 → record `create#0`, player-facing (the start message is
-/// what the player reads), authored provenance (§1.5/§1.6).
-pub fn opening_event(input: &CreationInput) -> Result<Effect, CampaignError> {
-    let baseline = Baseline::load(&input.baseline_path)?;
+/// what the player reads), authored provenance (§1.5/§1.6). The baseline
+/// version comes from the store's inherited manifest row (the branch was cut
+/// from a bootstrapped main), not from a file — no baseline path exists.
+fn opening_event(input: &CreationInput, baseline_version: u32) -> Result<Effect, CampaignError> {
     let record = ChronicleRecord {
         pass_id: CREATION_PASS_ID.to_string(),
         step_seq: 0,
-        // Creation happens before the calendar starts; day is caller-supplied
-        // everywhere else (OQ-7), fixed at 0 here for determinism.
         day: 0,
         scope: "core".to_string(),
         rtype: "opening".to_string(),
         payload: json!({
             "start_message": input.start_message,
-            "campaign_id": input.campaign_id,
-            "baseline_version": baseline.version,
+            "story_id": input.story_id,
+            "baseline_version": baseline_version,
         }),
         visibility: Visibility::Player,
         provenance: Provenance::Authored,
@@ -415,35 +549,23 @@ pub fn opening_event(input: &CreationInput) -> Result<Effect, CampaignError> {
     chronicle::append_effect(&record).map_err(CampaignError::Chronicle)
 }
 
-// --- creation context & pass stages (OQ-5/OQ-6) ----------------------------------
-
-/// Threaded through the fn-pointer stages. The context owns the store
-/// (behind an `Arc` so stages can carry it forward — `StageFn` takes `&C`
-/// and returns an owned `C`, and the store is built mid-pass).
-#[derive(Clone)]
-pub struct CreationContext {
-    pub input: CreationInput,
-    pub parent: PathBuf,
-    pub folder: Option<CampaignFolder>,
-    pub store: Option<std::sync::Arc<Store>>,
-    /// Manifest rows as written so far (key → value).
-    pub manifest: BTreeMap<String, String>,
-    pub applied: bool,
+/// Mutable state threaded through the creation pass stages (§9 pass shape).
+/// `store` is None until branch_stage opens it; `baseline` carries the
+/// bootstrap provenance (main head commit = the branch point).
+struct CreationContext {
+    input: CreationInput,
+    baseline: BootstrapInfo,
+    store: Option<Arc<Store>>,
+    /// Set once the story-scoped checkpoint tag exists (tags are GLOBAL,
+    /// so cleanup must delete it explicitly when the branch dies).
+    tag_created: bool,
 }
 
-impl CreationContext {
-    pub fn new(input: CreationInput, parent: PathBuf) -> Self {
-        Self {
-            input,
-            parent,
-            folder: None,
-            store: None,
-            manifest: BTreeMap::new(),
-            applied: false,
-        }
-    }
-}
+/// Hand-rolled creation stage shape: mutable context in, effects out.
+type CreationStage = fn(&mut CreationContext) -> Result<Vec<Effect>, FlowError>;
 
+/// Named stage failure (§9.1): the step name is stable, the message carries
+/// the underlying error.
 fn stage_failed(step: &'static str, e: CampaignError) -> FlowError {
     FlowError::StageFailed {
         step,
@@ -451,150 +573,262 @@ fn stage_failed(step: &'static str, e: CampaignError) -> FlowError {
     }
 }
 
-/// Stage 1 (OQ-5): all input + baseline checks, before any folder exists.
-pub fn validate_stage(ctx: &CreationContext) -> Result<(CreationContext, Vec<Effect>), FlowError> {
-    ctx.input
-        .validate()
-        .and_then(|()| Baseline::load(&ctx.input.baseline_path).map(|_| ()))
-        .map_err(|e| stage_failed("validate", e))?;
-    Ok((ctx.clone(), vec![]))
+/// Stage 1 — branch (§1.4 order: branch → validate → apply). Opens the shared
+/// store, ensures HEAD is `main`, pre-checks the story id for duplicates
+/// (named error; the engine would refuse later as a generic SQL error — the
+/// check must run BEFORE create_story_branch, hence here, not validate_stage;
+/// see design doc OQ-T4-1), then cuts the story branch.
+fn branch_stage(ctx: &mut CreationContext) -> Result<Vec<Effect>, FlowError> {
+    let step = "branch";
+    let opened = Store::open(&ctx.baseline.db_path)
+        .map_err(|e| stage_failed(step, CampaignError::Store(e)))?;
+    let store = Arc::new(opened);
+    // HEAD must be main before branching. checkout is idempotent; a dirty
+    // tree carries over to the target branch (T2 semantics) — the documented
+    // precondition is that callers commit before switching branches.
+    store
+        .checkout("main")
+        .map_err(|e| stage_failed(step, CampaignError::Store(e)))?;
+    let branches = store
+        .list_story_branches()
+        .map_err(|e| stage_failed(step, CampaignError::Store(e)))?;
+    if branches.iter().any(|b| b.name == ctx.input.story_id) {
+        return Err(stage_failed(
+            step,
+            CampaignError::Invalid(format!("story `{}` already exists", ctx.input.story_id)),
+        ));
+    }
+    store
+        .create_story_branch(&ctx.input.story_id)
+        .map_err(|e| stage_failed(step, CampaignError::Store(e)))?;
+    ctx.store = Some(store);
+    Ok(Vec::new())
 }
 
-/// Stage 2: folder tree + baseline copy + store + manifest rows.
-pub fn materialize_stage(
-    ctx: &CreationContext,
-) -> Result<(CreationContext, Vec<Effect>), FlowError> {
-    let folder =
-        materialize(&ctx.input, &ctx.parent).map_err(|e| stage_failed("materialize", e))?;
-    // From here the folder exists on disk: every failure path below must
-    // clean it up before returning (OQ-5), since the driver only cleans via
-    // `ctx.folder`, which is still `None` until this stage succeeds.
-    let store = match Store::open(&folder.store_path) {
-        Ok(s) => std::sync::Arc::new(s),
-        Err(e) => {
-            cleanup_folder(&folder);
-            return Err(stage_failed("materialize", CampaignError::Store(e)));
-        }
-    };
-    let rows = match store.query("SELECT key, value FROM manifest ORDER BY key", &[]) {
-        Ok(r) => r,
-        Err(e) => {
-            cleanup_folder(&folder);
-            return Err(stage_failed("materialize", CampaignError::Store(e)));
-        }
-    };
-    let mut manifest = BTreeMap::new();
-    for row in &rows {
-        if let (Some(k), Some(v)) = (
-            row.get(0).and_then(|x| x.as_str()),
-            row.get(1).and_then(|x| x.as_str()),
-        ) {
-            manifest.insert(k.to_string(), v.to_string());
+/// Stage 2 — validate. Pure checks, no writes (§1.4: every input validated
+/// before story manifest rows are written and the branch committed). Input
+/// grammar via `CreationInput::validate`; then the baseline provenance rows
+/// must be present on the branch (inherited from main's bootstrap commit —
+/// absence means the store was not bootstrapped).
+fn validate_stage(ctx: &mut CreationContext) -> Result<Vec<Effect>, FlowError> {
+    let step = "validate";
+    ctx.input.validate().map_err(|e| stage_failed(step, e))?;
+    let store = ctx
+        .store
+        .as_deref()
+        .ok_or_else(|| stage_failed(step, CampaignError::Invalid("store not open".into())))?;
+    for key in ["baseline.version", "baseline.content_hash"] {
+        if manifest_get(store, key)
+            .map_err(|e| stage_failed(step, e))?
+            .is_none()
+        {
+            return Err(stage_failed(
+                step,
+                CampaignError::Invalid(format!("store not bootstrapped: missing `{key}`")),
+            ));
         }
     }
-    let mut next = ctx.clone();
-    next.folder = Some(folder);
-    next.store = Some(store);
-    next.manifest = manifest;
-    Ok((next, vec![]))
+    Ok(Vec::new())
 }
 
-/// Stage 3: emit the opening event; the driver applies it and checkpoints.
-pub fn apply_stage(ctx: &CreationContext) -> Result<(CreationContext, Vec<Effect>), FlowError> {
-    let effect = opening_event(&ctx.input).map_err(|e| stage_failed("apply", e))?;
-    let mut next = ctx.clone();
-    next.applied = true;
-    Ok((next, vec![effect]))
+/// Stage 3 — apply. Writes the per-story manifest rows ON the story branch
+/// (§1.3: identity, selections, branch-point provenance; the baseline rows
+/// are inherited from main, not rewritten) and emits the chronicle opening
+/// effect. Old `campaign.*` rows are gone; main keeps only bootstrap rows.
+fn apply_stage(ctx: &mut CreationContext) -> Result<Vec<Effect>, FlowError> {
+    let step = "apply";
+    let store = ctx
+        .store
+        .as_deref()
+        .ok_or_else(|| stage_failed(step, CampaignError::Invalid("store not open".into())))?;
+    let baseline_version = manifest_get(store, "baseline.version")
+        .map_err(|e| stage_failed(step, e))?
+        .and_then(|v| v.parse::<u32>().ok())
+        .ok_or_else(|| {
+            stage_failed(
+                step,
+                CampaignError::Invalid("baseline.version invalid".into()),
+            )
+        })?;
+    set_manifest(store, "story.id", &ctx.input.story_id).map_err(|e| stage_failed(step, e))?;
+    set_manifest(store, "story.name", &ctx.input.name).map_err(|e| stage_failed(step, e))?;
+    for (field, value) in ctx.input.selections.iter() {
+        set_manifest(store, &format!("selections.{field}"), value)
+            .map_err(|e| stage_failed(step, e))?;
+    }
+    // Provenance (§1.3): the main head commit this branch was cut from.
+    set_manifest(store, "story.branch_point", &ctx.baseline.commit_hash)
+        .map_err(|e| stage_failed(step, e))?;
+    Ok(vec![
+        opening_event(&ctx.input, baseline_version).map_err(|e| stage_failed(step, e))?,
+    ])
 }
 
-// --- creation driver (OQ-5) -------------------------------------------------------
-
-/// Result of a successful creation: folder, open store, opening checkpoint.
-pub struct CreatedCampaign {
-    pub folder: CampaignFolder,
-    pub store: std::sync::Arc<Store>,
-    /// The opening checkpoint; its ref is the future variant branch point.
-    pub checkpoint: crate::store::CheckpointInfo,
-}
-
-/// Run the full creation pass (validate → materialize → apply) and the
-/// opening checkpoint barrier + `ref_index` manifest row, atomically: any
-/// failure after materialization cleans the folder (OQ-5).
+/// Composite pass id for story-scoped checkpoint refs.
 ///
-/// `flow::run` is not used because it requires the effect executor up front,
-/// while the store only exists after the materialize stage (OQ-6: the
-/// executor is constructed per stage from `&ctx.store` instead).
-pub fn create_campaign(
-    input: &CreationInput,
-    parent: &Path,
-) -> Result<CreatedCampaign, CampaignError> {
-    let mut ctx = CreationContext::new(input.clone(), parent.to_path_buf());
-    for stage in [validate_stage, materialize_stage, apply_stage] {
-        let (next, effects) = match stage(&ctx) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some(folder) = &ctx.folder {
-                    cleanup_folder(folder);
-                }
-                return Err(CampaignError::Flow(e));
-            }
-        };
-        ctx = next;
-        if !effects.is_empty() {
-            apply_effects(&ctx, &effects)?;
-        }
-    }
-    // Post-pass (checkpoint + ref_index): any failure here must also clean
-    // the folder — creation is atomic up to and including the barrier.
-    match finish_pass(&ctx) {
-        Ok(created) => Ok(created),
-        Err(e) => {
-            if let Some(folder) = &ctx.folder {
-                cleanup_folder(folder);
-            }
-            Err(e)
-        }
-    }
+/// dolt tags are GLOBAL across branches (spike 2026-12-12), so a bare
+/// `create` pass id would collide across stories; scoping by story id makes
+/// refs unique. Injectivity: story ids are kebab-case (dashes allowed, §1.2);
+/// pass ids are fixed constants WITHOUT dashes (`create`). Given composite
+/// X, the split is at the LAST dash (pass side dash-free), so distinct
+/// (story, pass) pairs map to distinct tags; `RefName::checkpoint`'s
+/// sanitizer only maps non-alphanumerics to `-`, preserving the argument.
+fn composite_pass_id(story_id: &str) -> String {
+    format!("{story_id}-{CREATION_PASS_ID}")
 }
 
-/// Post-pass tail: opening checkpoint barrier + `ref_index` manifest row.
-fn finish_pass(ctx: &CreationContext) -> Result<CreatedCampaign, CampaignError> {
-    let store = ctx
-        .store
-        .clone()
-        .ok_or_else(|| CampaignError::Invalid("store missing after pass".into()))?;
-    let checkpoint = store
-        .checkpoint(CREATION_PASS_ID, "campaign creation opening")
-        .map_err(CampaignError::Store)?;
-    let ref_index = json!({ checkpoint.ref_name.as_str(): checkpoint.commit_hash });
-    set_manifest(&store, "ref_index", &ref_index.to_string())?;
-    let folder = ctx
-        .folder
-        .clone()
-        .ok_or_else(|| CampaignError::Invalid("folder missing after pass".into()))?;
-    Ok(CreatedCampaign {
-        folder,
-        store,
-        checkpoint,
-    })
+/// Result of a successful story creation.
+pub struct CreatedStory {
+    pub story_id: String,
+    /// Store checked out on the story branch.
+    pub store: Arc<Store>,
+    /// Main head commit hash at creation (§1.3 provenance; also the
+    /// `story.branch_point` manifest row).
+    pub branch_point: String,
+    /// Story-scoped opening checkpoint (commit + refs).
+    pub checkpoint: CheckpointInfo,
 }
 
-/// Apply one stage's effects (OQ-6: executor per stage). On failure:
-/// executor restore + best-effort folder cleanup, then error out.
-fn apply_effects(ctx: &CreationContext, effects: &[Effect]) -> Result<(), CampaignError> {
+/// Apply one stage's effects through the store executor (§9.2 recovery
+/// point: on failure, restore aborts stale staged writes and rewinds the
+/// working set). Committing is NOT the executor's job — the driver drives
+/// the checkpoint barrier on success ([`finish_pass`]).
+fn apply_effects(ctx: &mut CreationContext, effects: Vec<Effect>) -> Result<(), CampaignError> {
+    if effects.is_empty() {
+        return Ok(());
+    }
     let store = ctx
         .store
-        .clone()
-        .ok_or_else(|| CampaignError::Invalid("store missing".into()))?;
-    let mut executor = crate::store::executor::DoltStoreExecutor::new(&store);
-    for (i, effect) in effects.iter().enumerate() {
-        if let Err(e) = executor.execute(CREATION_PASS_ID, i, effect) {
+        .as_deref()
+        .ok_or(CampaignError::Invalid("store not open".into()))?;
+    let mut executor = DoltStoreExecutor::new(store);
+    for (step_seq, effect) in effects.into_iter().enumerate() {
+        if let Err(e) = executor.execute(CREATION_PASS_ID, step_seq, &effect) {
             let _ = executor.restore(CREATION_PASS_ID);
-            if let Some(folder) = &ctx.folder {
-                cleanup_folder(folder);
-            }
             return Err(CampaignError::Flow(e));
         }
     }
     Ok(())
+}
+
+/// Best-effort cleanup after a failed pass: discard uncommitted work on the
+/// story branch (so a dirty tree cannot carry onto main at checkout), check
+/// out main, delete the branch, then delete the story-scoped checkpoint tag
+/// (tags are GLOBAL, so they survive branch deletion — leaving one behind
+/// would make a recreate of the same story id reuse a dead-branch commit).
+/// Order matters: dolt refuses to delete the CURRENT branch (spike-proven).
+/// Never masks the original error.
+fn cleanup_branch(ctx: &mut CreationContext) {
+    let Some(store) = ctx.store.as_deref() else {
+        return;
+    };
+    // Hard-reset to the branch point first, discarding any uncommitted
+    // story-branch work. The hash comes from `dolt_branches()` (hex);
+    // validated before literal interpolation (SQL style rule).
+    let hash = &ctx.baseline.commit_hash;
+    if !hash.is_empty() && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        let _ = store.query(&format!("SELECT dolt_reset('--hard', '{hash}')"), &[]);
+    }
+    let _ = store.checkout("main");
+    let _ = store.delete_story_branch(&ctx.input.story_id);
+    if ctx.tag_created {
+        // RefName::checkpoint's sanitizer preserves the composite id
+        // (kebab-case + dash-free pass id), so the name is grammar-safe for
+        // literal interpolation (SQL style rule).
+        let tag = RefName::checkpoint(&composite_pass_id(&ctx.input.story_id));
+        let _ = store.query(&format!("SELECT dolt_tag('-d', '{}')", tag.as_str()), &[]);
+        ctx.tag_created = false;
+    }
+}
+
+/// Post-pass barrier (§9.4): commit + tag the opening state under the
+/// story-scoped pass id, then record the ref-index row on the story branch
+/// (§1.3: ref-index rows are scoped to the checked-out branch). Two commits:
+/// the checkpoint commit carries manifest + chronicle state; the ref-index
+/// row embeds that commit's hash, so it cannot be in the same commit — a
+/// follow-up commit keeps the tree clean at rest.
+fn finish_pass(ctx: &mut CreationContext) -> Result<CreatedStory, CampaignError> {
+    let store = ctx
+        .store
+        .as_deref()
+        .ok_or(CampaignError::Invalid("store not open".into()))?;
+    let pass_id = composite_pass_id(&ctx.input.story_id);
+    let checkpoint = store
+        .checkpoint(&pass_id, "story creation opening")
+        .map_err(CampaignError::Store)?;
+    // Tags are GLOBAL across branches: record that cleanup must delete it
+    // (field-split borrow — `store` borrows `ctx.store` only).
+    ctx.tag_created = true;
+    let ref_index = json!({ checkpoint.ref_name.as_str(): checkpoint.commit_hash });
+    set_manifest(store, "ref_index", &ref_index.to_string())?;
+    store
+        .commit(&format!("ref_index: {pass_id}"))
+        .map_err(CampaignError::Store)?;
+    Ok(CreatedStory {
+        story_id: ctx.input.story_id.clone(),
+        store: ctx
+            .store
+            .clone()
+            .ok_or(CampaignError::Invalid("store not open".into()))?,
+        branch_point: ctx.baseline.commit_hash.clone(),
+        checkpoint,
+    })
+}
+
+/// Create a story on the shared store (§1.3–1.4): bootstrap first
+/// (idempotent — first run creates the shared DB and commits the baseline to
+/// main; repeat runs verify version/content-hash), then one creation pass
+/// (branch → validate → apply) with per-stage effects applied through the
+/// store executor. Any failure after the branch exists cleans the branch up,
+/// so a failed creation leaves NO phantom branch (story enumeration = branch
+/// list; no registry table).
+pub fn create_story(
+    parent: &Path,
+    baseline_dir: &Path,
+    input: &CreationInput,
+) -> Result<CreatedStory, CampaignError> {
+    let info = bootstrap(parent, baseline_dir)?;
+    let mut ctx = CreationContext {
+        input: input.clone(),
+        baseline: info,
+        store: None,
+        tag_created: false,
+    };
+    let stages: [(&str, CreationStage); 3] = [
+        ("branch", branch_stage),
+        ("validate", validate_stage),
+        ("apply", apply_stage),
+    ];
+    let mut branched = false;
+    for (name, stage) in stages {
+        let effects = match stage(&mut ctx) {
+            Ok(effects) => {
+                if name == "branch" {
+                    branched = true;
+                }
+                effects
+            }
+            Err(e) => {
+                if branched {
+                    cleanup_branch(&mut ctx);
+                }
+                return Err(CampaignError::Flow(e));
+            }
+        };
+        if let Err(e) = apply_effects(&mut ctx, effects) {
+            if branched {
+                cleanup_branch(&mut ctx);
+            }
+            return Err(e);
+        }
+    }
+    match finish_pass(&mut ctx) {
+        Ok(created) => Ok(created),
+        Err(e) => {
+            if branched {
+                cleanup_branch(&mut ctx);
+            }
+            Err(e)
+        }
+    }
 }

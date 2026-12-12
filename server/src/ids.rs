@@ -92,7 +92,7 @@ fn is_word_segment(s: &str) -> bool {
 /// (§1.2). Hyphen-split with no empty parts (kills leading/trailing/
 /// consecutive hyphens); the first part is a word segment minus underscore,
 /// later parts are `[a-z0-9]+` and may start with a digit.
-fn is_slug_segment(s: &str) -> bool {
+pub(crate) fn is_slug_segment(s: &str) -> bool {
     let mut parts = s.split('-');
     let Some(first) = parts.next() else {
         return false;

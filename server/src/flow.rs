@@ -378,8 +378,9 @@ fn failed<C>(
 }
 // --- journal sidecar SHAPE only (§9.2 item 3; wiring = Phase 5 stub) ------------
 
-/// Journal record shape (§9.2 item 3): one per model observation, append-only
-/// sidecar in the campaign folder. Phase 5 appends these and re-injects
+/// Journal record shape (§9.2 item 3): one per model observation,
+/// append-only sidecar under the shared content-hash-keyed journal root
+/// (§1.3). Phase 5 appends these and re-injects
 /// recorded outputs on replay instead of re-invoking models.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JournalRecord {

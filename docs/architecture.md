@@ -22,9 +22,14 @@ process, see [workflow.md](workflow.md).
   `server/src/`: `ids` (namespaced ids + dangling policy), `flow` (pass
   runner), `store` (DoltLite campaign store, refs, content hashes),
   `chronicle` (append-only event log), `visibility` (GM vs player),
-  `campaign` (folder + manifest + creation pass), `migrations` +
-  `tombstone` (schema chain + retirement). No HTTP surface yet —
-  library-first; endpoints arrive with Phase 7 tooling.
+  `campaign` (branch-based story creation on the shared store),
+  `migrations` + `tombstone` (schema chain + retirement). Task 0003
+  (shipped 2026-12-12) replaced copy-based campaign materialization
+  with branch-based stories on one shared DoltLite DB: story = branch
+  cut off `main`, per-story manifest rows, story-scoped checkpoint
+  refs; `assets/` + `journal/` are shared content-hash-keyed roots.
+  No HTTP surface yet — library-first; endpoints arrive with Phase 7
+  tooling.
 
 ## Decisions
 
@@ -148,22 +153,21 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   barrier's COMMIT is caller-driven (`Store::checkpoint`), not the
   flow executor's.
 - **2026-12-12 — T6 campaign materialization rulings** (task 0002;
-  docs/tasks/t6-design.md). New dep `sha2` (0.10) for content hashes:
+  docs/tasks/t6-design.md; layout rulings superseded by the task 0003
+  entry below). New dep `sha2` (0.10) for content hashes:
   assets are content-addressed (file name = sha256 hex of bytes, OQ-3)
   and the baseline's `content_hash` manifest row is the sha256 of the
   file bytes; hand-rolled hex (no hex dep). No entities table yet —
-  campaign folder = `<id>.doltlite` store + `assets/` + `journal/` +
-  `baseline/` copies; entity-record tagging deferred with the entities
-  table (OQ-4). Manifest is the bootstrap key-value table written via
+  entity-record tagging deferred with the entities table (OQ-4).
+  Manifest is the bootstrap key-value table written via
   `Store::query`'s SQL escape hatch (dotted keys, OQ-2). Deviation from
   OQ-6 wording: `CreationContext` holds `Arc<Store>`, not `Store` —
-  `StageFn` takes `&C` and returns owned `C`, and the context is cloned
-  per stage, so the non-Clone store must be shared; `Store` is Send but
+  the non-Clone store must be shared; `Store` is Send but
   not Sync (single-writer doltlite), hence the scoped
   `clippy::arc_with_non_send_sync` allow in `campaign.rs`. The creation
   driver runs stages manually (not `flow::run`) because the executor is
-  only constructible after the materialize stage; per-stage
-  `DoltStoreExecutor` + best-effort folder cleanup on failure (OQ-5).
+  only constructible after the branch stage; per-stage
+  `DoltStoreExecutor` + best-effort branch cleanup on failure (OQ-5).
 - **2026-12-12 — T7 migrations & retirement rulings** (task 0002;
   docs/tasks/t7-design.md, gitignored on ship). `migrations` module:
   append-only single-step chain (`to == from + 1`, no id/name reuse),
@@ -183,8 +187,40 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   tests/migrations.rs matrix 5). Deviation: local `TombstoneError`
   (design left the error type open) since `IdError` has no store
   variant.
+- **2026-12-12 — Branch-based stories replace copy-based
+  materialization** (task 0003; amends game_system.md §1.3–1.4, user
+  decision). One shared version-controlled DoltLite "campaign
+  database": the baseline is committed once to `main`; each story is a
+  git-style branch off `main` (starting a story = branch + checkout,
+  no data copying). Story progress commits directly to the story
+  branch via the existing checkpoint barrier — no merge-back (a story
+  branch is "main" for that story); one active story, switching =
+  checkout (single-writer discipline). Story identity = the branch
+  name; per-story metadata (identity, provenance = branch-point commit
+  hash, selections) lives as manifest rows on the story branch itself
+  (DoltLite versions table contents per branch); stories enumerated
+  via `dolt_branches()`, no registry table. `assets/` + `journal/`
+  become shared content-hash-keyed roots (dedupe; no per-story
+  copies). Terminology: the unit of play is the story (formerly
+  "campaign"). T4 (create_story rework): creation pass order is
+  branch → validate → apply; duplicate story ids are rejected by a
+  pre-check inside the branch stage (enumeration via branch list).
+  Checkpoint tags are global across branches (spike-verified), so
+  creation checkpoints scope refs with a composite pass id
+  `<story_id>-create`, while executor effects keep the plain `create`
+  pass id. Failure cleanup hard-resets the story branch to its branch
+  point, checks out `main`, then deletes the branch (doltlite refuses
+  to delete the checked-out branch). `finish_pass` commits twice: the
+  checkpoint commit, then the `ref_index` row embedding its hash.
+  Regeneration (user decision 2026-12-12): commit after each turn
+  finishes; regenerate = roll back one step (`dolt_reset --hard`) +
+  re-invoke — turn-pipeline territory (§9.2), deferred to T5+.
 
 ## Open questions
 
-(none — the database-shape question is resolved: see the versioning &
-checkpoint-mechanics entry above; new questions land here.)
+- DoltLite commit hashes are **salted, not content-deterministic**: two
+  independent stores bootstrapped from identical inputs produce different
+  commit hashes (engine-level `/dev/urandom` in doltlite's VFS; verified
+  empirically during 0003-T3 QA). Consequence: never use commit hashes for
+  cross-store equality or dedupe — only for identity *within* one store.
+  (New questions land here.)

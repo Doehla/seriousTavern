@@ -219,7 +219,7 @@ impl std::error::Error for RefError {}
 
 /// Exactly 40 lowercase hex chars = a Git/Dolt commit hash shape. Refs carry
 /// human slugs; commit hashes never masquerade as identity (§4).
-fn is_commit_hash_shaped(s: &str) -> bool {
+pub(crate) fn is_commit_hash_shaped(s: &str) -> bool {
     // Exactly [0-9a-f]{40}: hex digit, uppercase excluded (digits are hex
     // too — `is_ascii_lowercase` alone would wrongly reject them).
     s.len() == 40

@@ -41,11 +41,12 @@ passes (§9) — never with parallel mechanisms.
   tool proposal; deterministic code validates and applies it
   (`request → validate → apply`, §0/§8). Code owns state; the AI never
   writes state directly.
-- **One canonical record.** A materialized campaign's files are the
-  single canonical mutable record for that game (§1.3); the chronicle
-  is the single immutable log (§1.5). No dual records, no second source
-  of truth — materialization exists precisely to kill the "baseline's
-  Amelia vs the campaign's Amelia" conflict.
+- **One canonical record.** A story's branch state in the shared
+  campaign database is the single canonical mutable record for that
+  game (§1.3); the chronicle is the single immutable log (§1.5). No
+  dual records, no second source of truth — materialization exists
+  precisely to kill the "baseline's Amelia vs the story's Amelia"
+  conflict.
 - **Event sourcing.** History is an append-only chronicle; current state
   is a derived projection, rebuildable from it (§1.5). Projections are
   disposable; the log is authoritative.
@@ -62,8 +63,8 @@ passes (§9) — never with parallel mechanisms.
 - **Visibility is cross-cutting.** Every entity and event carries
   GM-only vs player-facing visibility (§1.6); nothing is secret by
   omission.
-- **Minimal footprint.** One backend process; one versioned store file
-  per campaign (§6); the `doltlite` crate is the sole new runtime
+- **Minimal footprint.** One backend process; one shared versioned
+  campaign database (§1.3, §6); the `doltlite` crate is the sole new runtime
   dependency (rationale in the Decisions log, docs/architecture.md);
   `imbl` is the pre-approved persistent structure for in-memory roots
   (§1.5).
@@ -118,62 +119,88 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
   IDs are never reused, and references to tombstones are reported as
   "retired" (distinct from "missing").
 
-### 1.3 Materialized campaign lifecycle
+### 1.3 Materialized story lifecycle
 
+- Terminology (2026-12-12 amendment): the unit of play is a **story**
+  (formerly "campaign"); the shared version-controlled store is the
+  **campaign database**. References to "campaign" elsewhere in this
+  document read in light of this.
 - The shipped baseline (campaign template) is immutable and read-only.
-  At campaign creation its content is **materialized — copied into a
-  per-game campaign folder** — and from then on the campaign's files
-  are the single canonical, mutable record for that game (replaces
-  delta-only storage). This eliminates dual records ("baseline's
-  Amelia" vs "the campaign's Amelia") that could feed conflicting
-  inputs to the AI: after materialization there is exactly one
-  canonical record per entity.
-- **Campaign folder** — the unit of materialization, versioned as a
-  unit (mechanism: §1.7):
-  - the **campaign store** — one DoltLite prolly file holding chronicle
-    + derived state + graph tables + vec1 embeddings (§6); one write
-    transaction touches one file-backed DB;
-  - `assets/` — avatar/portrait images, voice samples: presentation
-    assets stored content-hash-keyed; assignment is state (a store
-    record referencing the hash), pixels are assets (§4);
-  - `journal/` — append-only pass-journal sidecars (§9.2), stored
-    content-hash-keyed;
-  - a **manifest** held inside the campaign store (versioned with it —
-    no second record): campaign identity, baseline provenance,
-    `schema_version`, selections (rule set, prompt configuration,
-    calendar module, scene-tracker schema), ref index.
-- **Game A / Game B:** materialize from the same shipped baseline and
-  diverge independently; a newer app version ships a newer baseline
-  that only *new* campaigns materialize from — existing campaigns are
+  All games live in **one shared, version-controlled campaign
+  database** (a single DoltLite file): the baseline is committed
+  **once to the `main` branch** and never altered afterwards. This
+  replaces copy-based materialization — starting a game copies no
+  data; the git-style mechanics (§1.7) do the work.
+- **Story = branch.** A story is a git-style branch cut from `main`
+  of the shared database (which holds chronicle + derived state +
+  graph tables + vec1 embeddings, §6): starting a story = branch off
+  the baseline branch and check it out. From then on the story's
+  branch state is the single canonical, mutable record for that game.
+  This eliminates dual records
+  ("baseline's Amelia" vs "the story's Amelia") that could feed
+  conflicting inputs to the AI: exactly one canonical record per
+  entity, and the baseline itself is never duplicated.
+  - **No merge-back:** a story branch is "main" for that story —
+    progress commits directly to it; nothing syncs back to the
+    baseline branch.
+  - **One active story:** the database has one HEAD; playing a story
+    means its branch is checked out (single-writer discipline).
+- **Shared presentation roots:** `assets/` — avatar/portrait images,
+  voice samples: presentation assets stored content-hash-keyed at a
+  shared root; assignment is state (a store record referencing the
+  hash), pixels are assets (§4). `journal/` — append-only
+  pass-journal sidecars (§9.2), stored content-hash-keyed at the same
+  shared root. Content addressing dedupes identical files across
+  stories; nothing is copied per story.
+- **Story identity lives on the branch:** the branch name is the
+  story's identity (slug grammar, §1.2); per-story metadata —
+  identity, baseline provenance (the branch-point commit hash),
+  selections (rule set, prompt configuration, calendar module,
+  scene-tracker schema) — is recorded as manifest rows **on the story
+  branch itself** (DoltLite versions table contents per branch, so
+  each story carries its own manifest view and `main` stays clean).
+  Stories are enumerated via the branch list (the `dolt_branches()`
+  enumeration arrives with the store branch API); no registry
+  table. The manifest table lives inside the database (versioned with
+  it — no second record). Bootstrap-authored rows (`schema_version`,
+  baseline provenance) live on `main` and reach stories via the commit
+  tree; ref-index rows created during play are scoped to whichever
+  branch was checked out when they were written — each story's saves
+  and checkpoints live on that story's branch, and `main` is never
+  touched by stories.
+- **Game A / Game B:** branch from the same baseline branch (`main`)
+  and diverge independently; a newer app version ships a newer
+  baseline that only *new* stories branch from — existing stories are
   never retroactively changed.
-- **Provenance:** each campaign records the baseline version it was
-  created from (manifest) — for migrations and "what's new"
-  comparisons.
+- **Provenance:** each story records the baseline version it was
+  created from (branch-point commit hash + baseline content hash, in
+  its manifest rows) — for migrations and "what's new" comparisons.
 - The **creation flow** is a pass on the §9 pipeline spine (§9.4):
-  materialize → validate → apply, atomic with the chronicle's opening
+  branch → validate → apply, atomic with the chronicle's opening
   event (§1.4).
 
-### 1.4 Campaign creation inputs & start message
+### 1.4 Story creation inputs & start message
 
-- **Campaign creation inputs:** creating a campaign assembles it from
+- **Story creation inputs:** creating a story assembles it from
   baseline + player choices: baseline selection (provenance recorded),
   scope/setting declarations (calendar module, scope hierarchy), player
   character (persona) setup, avatar assets, rule-set selection,
   prompt-configuration selection, scene-tracker schema selection
-  (default embedded, §6.1), and the campaign start message (below).
-  The flow is a §9 pass (§1.3); every input is validated against the
-  ID grammar and the baseline's manifest before materialization
-  completes.
-- **Campaign start message:** the opening message that kicks off the
+  (default embedded, §6.1), and the story start message (below).
+  The flow is a §9 pass (§1.3): branch off the baseline branch →
+  validate → apply; every input is validated against the ID grammar
+  and the baseline's manifest before the story's manifest rows are
+  written and the branch committed.
+- **Story start message:** the opening message that kicks off the
   world — sets the initial scene, tone, and narrative voice. Authored
-  by the player/GM or AI-generated from campaign state and
-  player-reviewed before use. Delivered once at campaign start
+  by the player/GM or AI-generated from story state and
+  player-reviewed before use. Delivered once at story start
   (SillyTavern first-message lesson: the opening defines style/length
   more than anything else). Opening variants may exist as
   alternatives/branch points — what-if branches from the opening
   checkpoint (§1.7). Seeds the initial scene-tracker state (§6.1) and
   the chronicle's opening event (§1.5) — the first record of the
-  campaign's history.
+  story's history.
 
 ### 1.5 Event chronicle & event sourcing
 
@@ -247,11 +274,11 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
   replay), `save.tag.<slug>` (a save — named immutable ref to a checkpoint),
   `save.branch.<slug>` (a what-if fork). Slugs and uniqueness follow §1.2
   validation rules; no positional references anywhere.
-- **Folder-asset relationship:** `assets/` and `journal/` files (§1.3) are
-  stored content-hash-keyed; the store record references the hash —
-  assignment is state, pixels are assets (§4). Snapshots are
-  content-addressed, so unchanged files dedupe across checkpoints; the
-  store file is versioned as a unit with the campaign folder (§1.3).
+- **Shared-asset relationship:** `assets/` and `journal/` files (§1.3)
+  live at shared content-hash-keyed roots; the store record references
+  the hash — assignment is state, pixels are assets (§4). Content
+  addressing dedupes identical files across stories; the shared campaign
+  database is the single versioned unit (§1.3).
 - **Constraints:** one write transaction touches one file-backed DB
   (ATTACH interop is read-mostly); format v12 is frozen-but-beta —
   exact-version readers; durable writes run ~1.6× slower than stock
@@ -302,7 +329,8 @@ storage location.
 - **"Versioned" means baseline packaging — never per-edit versioning**
   (user-confirmed). The lifecycle answers three questions:
   - *What ships:* the baseline ships the static tier — immutable,
-    read-only content (§1.3), copied per campaign at creation.
+    read-only content (§1.3), committed to `main` once and branched
+    per story at creation.
   - *What each app version adds:* a new app version ships a new
     baseline with added/updated static lore; only *new* campaigns
     materialize from it — in-progress campaigns are untouched (§1.3).
@@ -535,7 +563,7 @@ check for every subsystem here.
   campaign-created characters at creation (§1.2 lifecycle).
 - **Two layers: baseline archetypes vs campaign records.**
   - Baseline archetypes ship packaged with the baseline — immutable,
-    read-only content materialized into the campaign folder at creation
+    read-only content materialized into stories at creation
     (§1.3) like all baseline content; provenance recorded in the manifest
     (§1.3, §1.8).
   - The campaign record is the single canonical mutable record for that
@@ -688,8 +716,8 @@ check for every subsystem here.
 ### 4.5 Avatars & portraits (asset mechanism)
 
 - **Assignment is state; pixels are assets** (§1.3, §1.7): asset files
-  live in the campaign folder's `assets/` directory, stored
-  content-hash-keyed; the store record (the character field) references
+  live at the shared content-hash-keyed `assets/` root (§1.3); the store
+  record (the character field) references
   the hash. Snapshots are content-addressed, so unchanged image files
   dedupe across checkpoints (§1.7).
 - **Avatar** — a character's representative image; every character
@@ -701,8 +729,8 @@ check for every subsystem here.
   image-generation module (§8.1) — generation produces a new
   content-hash-keyed asset; the assignment remains a store record.
 - **Lifecycle:** assets are only ever added by hash, never updated in
-  place (§1.5); the store file is versioned as a unit with the campaign
-  folder (§1.3, §1.7), so avatar/portrait assignments rewind, branch, and
+  place (§1.5); the shared campaign database is the versioned unit
+  (§1.3, §1.7), so avatar/portrait assignments rewind, branch, and
   tag with the rest of state (§1.7).
 
 ### 4.6 Voice samples
@@ -712,8 +740,8 @@ check for every subsystem here.
   on that character's speaking style — they pair with the speech-patterns
   field (§4.1) and feed the same narration context on appearance.
 - **Where they live:** per §1.3, voice samples are presentation assets —
-  files in the campaign folder's `assets/` directory, stored
-  content-hash-keyed; the assignment (which samples belong to which
+  files at the shared content-hash-keyed `assets/` root; the assignment
+  (which samples belong to which
   character) is a store record on the character in the campaign layer,
   referencing the hashes (§4.5's mechanism applies verbatim).
 - **Retrieval, not context bloat:** samples are retrieved on appearance
@@ -1828,7 +1856,7 @@ stage contract (§9.4).
 - **Game integration:** portrait/avatar prompts are composed from the
   character record (§4): long appearance description + typical attire +
   an art-style setting. Generated images are stored through the avatar
-  asset mechanism (§4) — campaign folder, snapshotted with saves — and
+  asset mechanism (§4) — shared content-hash-keyed asset root (§1.3) — and
   can be regenerated or replaced by authored assets.
 
 ### 8.2 Tool contract & conventions
@@ -2081,7 +2109,7 @@ Recovery is one executed, shared path — not a per-flow convention:
    deterministically from the chronicle with journal re-injection.
 3. **Journal re-injection.** Model outputs are journaled as observations
    (`{pass_id, step_seq, profile_id, input_hash, output, model, timestamp}`,
-   append-only sidecar in the campaign folder); replay re-injects recorded outputs
+   append-only sidecar at the shared `journal/` root (§1.3)); replay re-injects recorded outputs
    instead of re-invoking models. Because replay would otherwise re-inject
    a journaled *bad* output verbatim, passes also carry an explicit
    **bad-observation branch**: discard the observation and re-invoke, or
@@ -2104,7 +2132,7 @@ Workflow/durable-execution engines, actor systems, tower-style middleware
 stacks, and incremental-computation rebuilds were evaluated as
 orchestration substrates and rejected (second source of truth; ops burden
 against the single-deployable-unit rule; shape mismatch; append-only
-inputs leave nothing to invalidate). The chronicle/folder design already
+inputs leave nothing to invalidate). The chronicle/journal design already
 *is* a journal/replay system — the spine only formalizes it. Research
 memos and the rejection rationale are summarized in the Decisions log
 (docs/architecture.md).
@@ -2162,7 +2190,7 @@ Open questions (tracked; resolved in tickets):
 - [x] ID grammar — RESOLVED: `<domain>.<kind>.<slug>` adopted
       (user-confirmed 2026-12-11, §1–2); exact grammar + validation
       finalized in T1.
-- [x] Checkpoint/snapshot mechanics for materialized campaign folders —
+- [x] Checkpoint/snapshot mechanics for materialized stories —
       RESOLVED (research verdict + DoltLite spike, 2026-12-11): git-
       flavored vocabulary (staged/committed/tag/branch/rewind/fork/
       regenerate) over the §9.2 stage-then-commit mechanism; saves =
@@ -2205,10 +2233,10 @@ Open questions (tracked; resolved in tickets):
       (user-confirmed 2026-12-11, §7.1) incl. multi-day batching.
 - [x] Tick replay mechanics — RESOLVED: subsumed by §9 (chronicle-
       checkpoint replay + journal re-injection + bad-observation branch).
-- [x] Pass journal / LLM observation record shape — RESOLVED: folder
+- [x] Pass journal / LLM observation record shape — RESOLVED: journal
       sidecar + re-invoke adopted (user-confirmed 2026-12-11): append-only
       journal {pass_id, step_seq, profile_id, input_hash, output, model,
-      timestamp} in the campaign folder (snapshotted with saves, prunable
+      timestamp} at the shared `journal/` root (§1.3) (prunable
       once superseded); bad observation default = discard + re-invoke, GM
       corrective event when load-bearing.
 - [x] Chronicle truncation semantics for failed passes — RESOLVED:

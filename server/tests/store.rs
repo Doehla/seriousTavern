@@ -565,3 +565,161 @@ fn delete_removes_rows_including_null_columns() {
         "NULL-column delete must match"
     );
 }
+
+// --- story branches (task 0003 T2: story = branch, identity = branch name) ----
+
+/// Create + one committed checkpoint so HEAD (`main`) has a commit.
+/// Returns (store, main head hash, checkpoint ref name).
+fn committed_store(tmp: &TempStore) -> (Store, String, String) {
+    let store = tmp.create();
+    store.begin().expect("begin");
+    store
+        .apply_write(&insert_chronicle("row-story", "pass-s"))
+        .expect("apply");
+    let info = store.checkpoint("pass-s", "cp").expect("checkpoint");
+    (store, info.commit_hash, info.ref_name.as_str().to_string())
+}
+
+#[test]
+fn story_branch_create_checkout_roundtrip() {
+    let tmp = TempStore::new("story-roundtrip");
+    let (store, main_head, ref_name) = committed_store(&tmp);
+    assert_eq!(store.active_branch_name().expect("active"), "main");
+
+    store
+        .create_story_branch("story-alpha")
+        .expect("create story");
+    assert_eq!(store.active_branch_name().expect("active"), "story-alpha");
+    // Branch point == main's head; the registry is per-branch, so a
+    // fresh story branch starts with an empty ref view.
+    let stories = store.list_story_branches().expect("list");
+    assert_eq!(stories.len(), 1);
+    assert_eq!(stories[0].name, "story-alpha");
+    assert_eq!(stories[0].commit_hash, main_head);
+    let baseline = RefName::parse(&ref_name).expect("parse");
+    assert!(
+        matches!(
+            store.resolve(&baseline),
+            Err(StoreError::Ref(RefError::Unknown(_)))
+        ),
+        "fresh story branch starts with an empty ref registry"
+    );
+
+    // A checkpoint made during play lands on this story's branch.
+    store.begin().expect("begin");
+    store
+        .apply_write(&insert_chronicle("row-alpha", "pass-a"))
+        .expect("apply");
+    let alpha = store.checkpoint("pass-a", "cp").expect("checkpoint");
+    let alpha_ref = RefName::parse(alpha.ref_name.as_str()).expect("parse");
+    assert!(store.resolve(&alpha_ref).is_ok(), "story sees own ref");
+
+    // Back to the baseline: main's own registry is restored; the story's
+    // refs stay scoped to the story branch (no cross-story visibility).
+    store.checkout("main").expect("checkout main");
+    assert_eq!(store.active_branch_name().expect("active"), "main");
+    let back = store.resolve(&baseline).expect("main registry restored");
+    assert_eq!(back.commit_hash, main_head, "main head unchanged");
+    assert!(
+        store.resolve(&alpha_ref).is_err(),
+        "story refs invisible on main"
+    );
+
+    // And back to the story: its registry persists across switches.
+    store.checkout("story-alpha").expect("back to story");
+    assert!(store.resolve(&alpha_ref).is_ok(), "story registry persists");
+}
+
+#[test]
+fn story_checkout_switches_between_stories() {
+    let tmp = TempStore::new("story-switch");
+    let (store, _, _) = committed_store(&tmp);
+    store.create_story_branch("story-one").expect("create one");
+    store.checkout("main").expect("back to main");
+    store.create_story_branch("story-two").expect("create two");
+    store.checkout("story-one").expect("switch one");
+    assert_eq!(store.active_branch_name().expect("active"), "story-one");
+    store.checkout("story-two").expect("switch two");
+    assert_eq!(store.active_branch_name().expect("active"), "story-two");
+}
+
+#[test]
+fn list_story_branches_filters_main_and_save_refs() {
+    let tmp = TempStore::new("story-list");
+    let (store, head, ref_name) = committed_store(&tmp);
+    let ckpt = store
+        .resolve(&RefName::parse(&ref_name).expect("parse"))
+        .expect("resolve");
+    store.create_tag("slot-a", &ckpt).expect("tag");
+    store
+        .create_branch("fork-1", &ckpt)
+        .expect("registry branch");
+    store.create_story_branch("story-b").expect("story b");
+    store.checkout("main").expect("main");
+    store.create_story_branch("story-a").expect("story a");
+
+    let stories = store.list_story_branches().expect("list");
+    let names: Vec<&str> = stories.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, vec!["story-a", "story-b"], "sorted, filtered");
+    assert!(
+        stories.iter().all(|s| s.commit_hash == head),
+        "both branch off the same baseline commit"
+    );
+}
+
+#[test]
+fn story_checkout_unknown_is_sql_error() {
+    let tmp = TempStore::new("story-unknown");
+    let (store, _, _) = committed_store(&tmp);
+    match store.checkout("no-such-story") {
+        Err(StoreError::Sql(_)) => {}
+        other => panic!("expected Sql, got {other:?}"),
+    }
+    // The failed checkout leaves the store usable and the file intact.
+    assert_eq!(store.active_branch_name().expect("active"), "main");
+    drop(store);
+    let reopened = tmp.open();
+    assert_eq!(reopened.active_branch_name().expect("active"), "main");
+}
+
+#[test]
+fn story_duplicate_create_is_sql_error() {
+    let tmp = TempStore::new("story-dup");
+    let (store, _, _) = committed_store(&tmp);
+    store.create_story_branch("story-x").expect("first");
+    store.checkout("main").expect("main");
+    match store.create_story_branch("story-x") {
+        Err(StoreError::Sql(_)) => {}
+        other => panic!("expected Sql, got {other:?}"),
+    }
+}
+
+#[test]
+fn invalid_story_names_are_named_errors() {
+    let tmp = TempStore::new("story-invalid");
+    let (store, _, _) = committed_store(&tmp);
+    let bad: Vec<String> = vec![
+        String::new(),
+        "main".to_string(),
+        "save.x".to_string(),
+        "BAD".to_string(),
+        "a--b".to_string(),
+        // 40-char lowercase hex — hash-shaped, not over-length.
+        "0123456789abcdef0123456789abcdef01234567".to_string(),
+        "a".repeat(40),
+    ];
+    for name in &bad {
+        match store.create_story_branch(name) {
+            Err(StoreError::BadStoryName { raw }) => assert_eq!(raw, name.as_str()),
+            other => panic!("expected BadStoryName for {name:?}, got {other:?}"),
+        }
+        if name != "main" {
+            match store.checkout(name) {
+                Err(StoreError::BadStoryName { raw }) => assert_eq!(raw, name.as_str()),
+                other => panic!("expected BadStoryName for {name:?}, got {other:?}"),
+            }
+        }
+    }
+    // `checkout("main")` itself stays legal (baseline switch).
+    store.checkout("main").expect("checkout main");
+}
