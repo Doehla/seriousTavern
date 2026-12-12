@@ -1,5 +1,7 @@
 //! Command-line flag parsing — the highest-precedence config layer.
 
+use std::path::PathBuf;
+
 /// Parsed command-line overrides (only flags actually passed).
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct CliOverrides {
@@ -7,6 +9,9 @@ pub struct CliOverrides {
     pub debug: Option<bool>,
     pub host: Option<String>,
     pub port: Option<u16>,
+    /// LLM model-config file location (§6.7; overrides ST_MODELS_CONFIG
+    /// and the exe-dir default).
+    pub models_config: Option<PathBuf>,
 }
 
 /// Parse CLI arguments (excluding the program name). `-h`/`--help` is
@@ -25,6 +30,10 @@ pub fn parse_args(args: &[String]) -> Result<CliOverrides, String> {
                     raw.parse()
                         .map_err(|_| format!("invalid port {raw:?} for --port"))?,
                 );
+            }
+            "--models-config" => {
+                out.models_config =
+                    Some(PathBuf::from(take_value(args, &mut i, "--models-config")?));
             }
             other => return Err(format!("unexpected argument {other:?}")),
         }
@@ -58,6 +67,8 @@ mod tests {
             "h",
             "--port",
             "1",
+            "--models-config",
+            "/tmp/models.toml",
         ]))
         .unwrap();
         assert_eq!(
@@ -67,6 +78,7 @@ mod tests {
                 debug: Some(true),
                 host: Some("h".to_string()),
                 port: Some(1),
+                models_config: Some(PathBuf::from("/tmp/models.toml")),
             }
         );
     }

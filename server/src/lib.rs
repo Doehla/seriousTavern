@@ -10,6 +10,7 @@ pub mod config;
 pub mod flow;
 pub mod health;
 pub mod ids;
+pub mod llm;
 pub mod migrations;
 pub mod store;
 pub mod tombstone;

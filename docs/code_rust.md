@@ -8,8 +8,10 @@ conventions change. For the development process, see [workflow.md](workflow.md).
 - Rust edition 2024. `cargo fmt` is the formatter; clippy with
   `-D warnings` is the lint gate. Both run under `make check` — warnings are
   fixed, never silenced; no `#[allow]` without a comment explaining why.
-- Minimal dependencies. Current footprint: axum, tokio, serde/serde_json,
-  tower/tower-http. Config and CLI parsing are deliberately hand-rolled —
+- Minimal dependencies. Current runtime footprint: axum, tokio,
+  serde/serde_json, tower-http, doltlite, sha2, toml, reqwest — each with
+  its recorded rationale in [architecture.md](architecture.md). Config and CLI parsing
+  are deliberately hand-rolled —
   don't add a crate for something a few lines of code does. New dependencies
   need their rationale recorded in [architecture.md](architecture.md);
   the pre-approved candidates below are exempt from debate but still get a
@@ -56,6 +58,12 @@ conventions change. For the development process, see [workflow.md](workflow.md).
   testable without touching process env.
 - Edition 2024 gotcha: `std::env::set_var` is unsafe. Never mutate process
   env in tests; inject the closure instead (see `config.rs` tests).
+- Async seams without `async-trait`: a trait method that must return a
+  future hands back a manual `BoxFuture<'_, Result<T, E>>`; impls wrap
+  their body in `Box::pin(async move { … })`. Concrete wrapper methods
+  are plain `async fn`. Precedent: the `llm::Transport` seam (fake +
+  reqwest impls); injectable env closures apply the same testability
+  rule as above.
 - Invalid CLI input prints the error plus help to stderr and exits `2`.
 
 ## Tests, examples, benchmarks

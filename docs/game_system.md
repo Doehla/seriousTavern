@@ -84,13 +84,13 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
 - **Form:** `<domain>.<kind>.<slug>` — three dot-separated segments
   (`char.npc.jane-doe`, `lore.item.silver-key`, `item.catalog.ration`,
   `event.scheduled.harvest-fair`, `org.guild.thieves-market` …):
-  - `domain` — registered subsystem namespace: `char`, `org`, `item`,
-    `lore`, `loc`, `scope`, `rule`, `event`, `arc`, `thread`, `belief`,
-    `rep`, `chapter`, `prompt`, `profile`, `save`. Domains are
-    extensible by registration; existing domains are never repurposed.
-  - `kind` — entity class within the domain (`npc`/`pc` under `char`;
-    `catalog`/`owned` under `item`; `scheduled` under `event`; …).
-  - `slug` — kebab-case identifier, unique within `(domain, kind)`.
+    - `domain` — registered subsystem namespace: `char`, `org`, `item`,
+      `lore`, `loc`, `scope`, `rule`, `event`, `arc`, `thread`, `belief`,
+      `rep`, `chapter`, `prompt`, `profile`, `save`. Domains are
+      extensible by registration; existing domains are never repurposed.
+    - `kind` — entity class within the domain (`npc`/`pc` under `char`;
+      `catalog`/`owned` under `item`; `scheduled` under `event`; …).
+    - `slug` — kebab-case identifier, unique within `(domain, kind)`.
 - **Validation:** each segment matches `^[a-z][a-z0-9_]*$`, except
   `slug`, which matches kebab-case `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`;
   the triple `(domain, kind, slug)` is unique per campaign store.
@@ -140,11 +140,11 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
   ("baseline's Amelia" vs "the story's Amelia") that could feed
   conflicting inputs to the AI: exactly one canonical record per
   entity, and the baseline itself is never duplicated.
-  - **No merge-back:** a story branch is "main" for that story —
-    progress commits directly to it; nothing syncs back to the
-    baseline branch.
-  - **One active story:** the database has one HEAD; playing a story
-    means its branch is checked out (single-writer discipline).
+    - **No merge-back:** a story branch is "main" for that story —
+      progress commits directly to it; nothing syncs back to the
+      baseline branch.
+    - **One active story:** the database has one HEAD; playing a story
+      means its branch is checked out (single-writer discipline).
 - **Shared presentation roots:** `assets/` — avatar/portrait images,
   voice samples: presentation assets stored content-hash-keyed at a
   shared root; assignment is state (a store record referencing the
@@ -170,7 +170,7 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
   touched by stories.
 - **Game A / Game B:** branch from the same baseline branch (`main`)
   and diverge independently; a newer app version ships a newer
-  baseline that only *new* stories branch from — existing stories are
+  baseline that only _new_ stories branch from — existing stories are
   never retroactively changed.
 - **Provenance:** each story records the baseline version it was
   created from (branch-point commit hash + baseline content hash, in
@@ -211,15 +211,15 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
   deleted; immutability is a hard invariant (§9.2).
 - **Settled record schema** (incremental-by-design): every record
   carries `{id, day/date, scope, type, payload, visibility, provenance}`.
-  - `id` — deterministic `(pass_id, step_seq)` (§9.1), not an ID-grammar
-    entity id (§1.2);
-  - `day/date` — in-game calendar day (§3 calendar module); `scope` — the
-    scope the event belongs to (§1.2 `scope` domain);
-  - `type` — event kind, extensible by registration;
-  - `payload` — the change itself;
-  - `visibility` — GM-only vs player-facing (§1.6);
-  - `provenance` — observed / simulated / authored (every write carries it).
-  Records are indexed by `(day, scope, type)` for recall queries.
+    - `id` — deterministic `(pass_id, step_seq)` (§9.1), not an ID-grammar
+      entity id (§1.2);
+    - `day/date` — in-game calendar day (§3 calendar module); `scope` — the
+      scope the event belongs to (§1.2 `scope` domain);
+    - `type` — event kind, extensible by registration;
+    - `payload` — the change itself;
+    - `visibility` — GM-only vs player-facing (§1.6);
+    - `provenance` — observed / simulated / authored (every write carries it).
+      Records are indexed by `(day, scope, type)` for recall queries.
 - **Rebuild strategy.** Rebuild derived state from the last checkpoint
   (§1.7) and replay only the divergent range; full replay from genesis is
   the last resort, not the norm (§9.2).
@@ -229,7 +229,7 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
 - **Runtime split.** A cheap runtime store holds ephemeral turn state;
   the campaign store holds the materialized working state (§1.3). Sync is
   transactional with event application: `request → validate → apply`
-  (§0/§8) appends the event *and* updates store records in one committed
+  (§0/§8) appends the event _and_ updates store records in one committed
   unit; content-hash-keyed assets and journal files (§1.3, §1.7) are
   immutable — they are only ever added by hash, never updated in place.
 - **In-memory derived state.** `imbl` persistent structures back the O(1)
@@ -254,14 +254,14 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
   tables + vec1 embeddings (§6). `doltlite` is the sole new runtime
   dependency (rationale in the Decisions log, docs/architecture.md);
   `imbl` is for in-memory roots only (§1.5).
-- **Stage-then-commit per §9.2:** *staged* = SQL transaction + `dolt_add`
-  staging; *committed* = `dolt_commit` at checkpoint barriers — atomic and
+- **Stage-then-commit per §9.2:** _staged_ = SQL transaction + `dolt_add`
+  staging; _committed_ = `dolt_commit` at checkpoint barriers — atomic and
   crash-safe (spike-verified). Every pass declares its checkpoint: a
   DoltLite ref over the campaign store.
 - **User-facing git vocabulary** (user-facing surface over this
-  mechanism): *tag* = save (a named immutable ref to a checkpoint),
-  *branch* = what-if fork, *rewind* = move a ref back to a checkpoint +
-  idempotent replay of the divergent event range, *regenerate* =
+  mechanism): _tag_ = save (a named immutable ref to a checkpoint),
+  _branch_ = what-if fork, _rewind_ = move a ref back to a checkpoint +
+  idempotent replay of the divergent event range, _regenerate_ =
   discard + re-invoke (bad-observation branch, §9.2). Forward navigation =
   replay of the divergent range.
 - **Replay/recovery identity keys on CONTENT hashes** —
@@ -311,8 +311,8 @@ demonstrates the §1.1 expressiveness check for every subsystem here.
 ### 3.1 Two-tier lore
 
 Lore is content about the world: places, items, histories, customs,
-secrets. Two runtime tiers, distinguished by *origin and mutability
-policy* — after materialization both tiers live as records in the
+secrets. Two runtime tiers, distinguished by _origin and mutability
+policy_ — after materialization both tiers live as records in the
 campaign store (§1.3); the tier is a field on the record, not a second
 storage location.
 
@@ -328,17 +328,17 @@ storage location.
   their chronicle events (§1.5).
 - **"Versioned" means baseline packaging — never per-edit versioning**
   (user-confirmed). The lifecycle answers three questions:
-  - *What ships:* the baseline ships the static tier — immutable,
-    read-only content (§1.3), committed to `main` once and branched
-    per story at creation.
-  - *What each app version adds:* a new app version ships a new
-    baseline with added/updated static lore; only *new* campaigns
-    materialize from it — in-progress campaigns are untouched (§1.3).
-    Baseline provenance (which baseline a campaign was created from) is
-    recorded in the manifest (§1.3, §1.8).
-  - *What play evolves:* the evolving tier — per-campaign records in
-    the campaign store, diverging independently per campaign (Game A /
-    Game B, §1.3).
+    - _What ships:_ the baseline ships the static tier — immutable,
+      read-only content (§1.3), committed to `main` once and branched
+      per story at creation.
+    - _What each app version adds:_ a new app version ships a new
+      baseline with added/updated static lore; only _new_ campaigns
+      materialize from it — in-progress campaigns are untouched (§1.3).
+      Baseline provenance (which baseline a campaign was created from) is
+      recorded in the manifest (§1.3, §1.8).
+    - _What play evolves:_ the evolving tier — per-campaign records in
+      the campaign store, diverging independently per campaign (Game A /
+      Game B, §1.3).
 - **Lore records.** `lore.*` IDs (§1.2 — e.g., `lore.item.silver-key`;
   kinds such as `entry`/`item`/`topic` registered per baseline). Each
   record carries body/payload, scope/location anchors (§3.3), a
@@ -357,12 +357,12 @@ paths: code provides the evaluation machinery, rules declare content.
 
 - **Rule content kinds** (kinds under the registered `rule` domain,
   §1.2):
-  - *Check rules* (`rule.check.*`) — dice rolls, skill checks, opposed
-    rolls: what is rolled, against what, with which modifiers.
-  - *Hard-stat trackers* (`rule.tracker.*`) — tracked stats that feed
-    checks; code owns stat state (§1.1), rules declare what is tracked.
-  - *Resolution procedures* (`rule.procedure.*`) — ordered resolution
-    steps for conflicts and complex outcomes.
+    - _Check rules_ (`rule.check.*`) — dice rolls, skill checks, opposed
+      rolls: what is rolled, against what, with which modifiers.
+    - _Hard-stat trackers_ (`rule.tracker.*`) — tracked stats that feed
+      checks; code owns stat state (§1.1), rules declare what is tracked.
+    - _Resolution procedures_ (`rule.procedure.*`) — ordered resolution
+      steps for conflicts and complex outcomes.
 - **Modules are records:** `rule.module.<slug>` groups rules under a
   named set (combat, exploration, …); every rule record references its
   module by stable ID. Module membership is data (a referencing field),
@@ -421,17 +421,17 @@ concrete systems as declared implementations of that surface.
 
 - **Standard handle surface** (the contract every implementation
   provides):
-  - *Structure declaration* — epochs, weeks, months, years, day
-    length; declared as data, not hard-coded cycles.
-  - *Date arithmetic* — add/subtract/compare dates in the declared
-    structure; duration arithmetic respects declared month/week
-    lengths.
-  - *Day-rollover detection* — decides when an in-game day ends; this
-    is the day-rollover tick trigger (§7.1).
-  - *Formatting/rendering* — in-fiction and player-friendly renderings
-    of a date.
-  - *Festival/hook points* — declared named dates that other systems
-    (events, §3.5) anchor to.
+    - _Structure declaration_ — epochs, weeks, months, years, day
+      length; declared as data, not hard-coded cycles.
+    - _Date arithmetic_ — add/subtract/compare dates in the declared
+      structure; duration arithmetic respects declared month/week
+      lengths.
+    - _Day-rollover detection_ — decides when an in-game day ends; this
+      is the day-rollover tick trigger (§7.1).
+    - _Formatting/rendering_ — in-fiction and player-friendly renderings
+      of a date.
+    - _Festival/hook points_ — declared named dates that other systems
+      (events, §3.5) anchor to.
 - **Declared implementations.** Concrete calendars are declarations/
   implementations registered against the surface. **Default: 7-day
   week, 12-month system**, shipped with the baseline. Fantasy calendars
@@ -456,14 +456,14 @@ registered per baseline), distinct from chronicle records, which are
 log entries addressed by `(pass_id, step_seq)` (§1.2, §1.5).
 
 - **Event flags** — every event record carries:
-  - *Player-agreed* — settled by agreement of the player(s)/GM.
-  - *Undecided* — proposed, not yet settled; open for negotiation.
-  - *World event* — a world-level occurrence affecting scope-level
-    state, not just one location.
-  - *Hidden* — storyteller-only. This flag **maps onto the §1.6
-    visibility layer**: hidden is a GM-only visibility tag on the event
-    record — nothing secret by omission; hidden content is present and
-    tagged, never absent (§1.1, §1.6).
+    - _Player-agreed_ — settled by agreement of the player(s)/GM.
+    - _Undecided_ — proposed, not yet settled; open for negotiation.
+    - _World event_ — a world-level occurrence affecting scope-level
+      state, not just one location.
+    - _Hidden_ — storyteller-only. This flag **maps onto the §1.6
+      visibility layer**: hidden is a GM-only visibility tag on the event
+      record — nothing secret by omission; hidden content is present and
+      tagged, never absent (§1.1, §1.6).
 - **Day-scoped by construction:** event records carry the in-game date
   (module date type, §3.4) and a scope anchor (§3.3). Two query
   classes, both single-store (§1.7) with no parallel mechanisms:
@@ -475,7 +475,7 @@ log entries addressed by `(pass_id, step_seq)` (§1.2, §1.5).
 - **Storage + lifecycle:** event records are tables in the campaign
   store (§1.7); when an event fires or changes, the resulting state
   change is a chronicle event (§1.5) applied via `request → validate →
-  apply` (§1.1). Dependency/scheduling metadata (§3.6) hangs off the
+apply` (§1.1). Dependency/scheduling metadata (§3.6) hangs off the
   event record as data, so the simulation loop (§7) reasons about
   scheduled events without parsing prose.
 
@@ -485,24 +485,24 @@ Scheduled events carry dependency/scheduling metadata so the
 simulation loop can detect when a scheduled event stops making sense
 (e.g., supply line disrupted → a construction completion date must
 shift). This section defines the **data shape**; the adjustment
-*algorithm* is T6 (§7.2 — schedule adjustments: propose → GM applies).
+_algorithm_ is T6 (§7.2 — schedule adjustments: propose → GM applies).
 
 - **Scheduling fields** on an event record:
-  - `scheduled_date` — the target in-game date, in the calendar
-    module's date type (§3.4);
-  - `window` — optional earliest/latest acceptable dates, same date
-    type;
-  - `status` — derived from the flags (§3.5): agreed vs undecided.
+    - `scheduled_date` — the target in-game date, in the calendar
+      module's date type (§3.4);
+    - `window` — optional earliest/latest acceptable dates, same date
+      type;
+    - `status` — derived from the flags (§3.5): agreed vs undecided.
 - **Prerequisites** — a list of conditions that must hold for the
   event to proceed, each referenced by stable ID (§1.2), never
   positional:
-  - references to other events (`event.*` IDs — "happens after X");
-  - references to state conditions (state predicates by ID — "supply
-    line intact"); state predicates and resource classes are
-    baseline-registered domains (`pred`, `resclass`) via the §1.2
-    registration clause (the mechanism `cal` uses, §3.4);
-  - references to scope/location state (§3.3 — "the region is
-    contested").
+    - references to other events (`event.*` IDs — "happens after X");
+    - references to state conditions (state predicates by ID — "supply
+      line intact"); state predicates and resource classes are
+      baseline-registered domains (`pred`, `resclass`) via the §1.2
+      registration clause (the mechanism `cal` uses, §3.4);
+    - references to scope/location state (§3.3 — "the region is
+      contested").
 - **Resource requirements** — a list of required resources, each an
   `item.*` reference (§1.2) with quantity, or a `resclass.*` reference
   (registered in §3.6 above); code owns resource state (§1.1).
@@ -562,44 +562,44 @@ check for every subsystem here.
   campaign-created characters use the same grammar; code assigns IDs to
   campaign-created characters at creation (§1.2 lifecycle).
 - **Two layers: baseline archetypes vs campaign records.**
-  - Baseline archetypes ship packaged with the baseline — immutable,
-    read-only content materialized into stories at creation
-    (§1.3) like all baseline content; provenance recorded in the manifest
-    (§1.3, §1.8).
-  - The campaign record is the single canonical mutable record for that
-    character in that game — one record, no dual records (§1.1): the
-    layering kills the "baseline's Amelia vs the campaign's Amelia"
-    conflict at the entity level.
-  - **References, not duplication:** the campaign record *references*
-    baseline entries by stable ID for immutable content (authored
-    background, typical attire, archetype personality); mutable fields
-    live on the campaign record. Deliberate GM-directed edits to baseline
-    content are AI proposals under `request → validate → apply` (§1.1)
-    recorded in the chronicle (§1.5) — the same lifecycle the static tier
-    of lore uses (§3.1).
+    - Baseline archetypes ship packaged with the baseline — immutable,
+      read-only content materialized into stories at creation
+      (§1.3) like all baseline content; provenance recorded in the manifest
+      (§1.3, §1.8).
+    - The campaign record is the single canonical mutable record for that
+      character in that game — one record, no dual records (§1.1): the
+      layering kills the "baseline's Amelia vs the campaign's Amelia"
+      conflict at the entity level.
+    - **References, not duplication:** the campaign record _references_
+      baseline entries by stable ID for immutable content (authored
+      background, typical attire, archetype personality); mutable fields
+      live on the campaign record. Deliberate GM-directed edits to baseline
+      content are AI proposals under `request → validate → apply` (§1.1)
+      recorded in the chronicle (§1.5) — the same lifecycle the static tier
+      of lore uses (§3.1).
 - **Field table.** Every character record carries these field groups;
   groups that reference other stores do so by stable ID, never by
   duplication:
 
-  | Field group | Fields | Notes |
-  | --- | --- | --- |
-  | Basics | name, age, gender, pronouns, species/race, titles/roles, occupation | Baseline; name/title changes are campaign events (§1.5) |
-  | Appearance — short | concise physical description for prose | Injected into narration context on appearance |
-  | Appearance — long | detailed physical description for image generation | Feeds avatar/portrait image-gen prompts (§8.1); distinct from the prose-short form |
-  | Attire | typical attire (baseline reference); current outfit (campaign state) | Current outfit feeds the scene tracker (§6.1) |
-  | Personality | traits, temperament, values, motivations | Motivations are core; drive simulation behavior (§7) |
-  | Speech | speech patterns, register, vocabulary, verbal tics | Conditions narration; pairs with voice samples (§4.6) |
-  | Interests | hobbies, likes/dislikes, goals-adjacent preferences | Drive NPC choices during simulation ticks (§7) |
-  | Background | authored history and backstory | Baseline reference; campaign events append chronicle-linked entries (§1.5) |
-  | Rule-system scores | stat/skill values keyed by `rule.tracker.*` IDs (§3.2) | Present when a rule module is selected (§3.2); `rule.check.*` consume scores by stable ID; code owns resolution and stat state (§1.1) |
-  | State | current location (`scope.*` ID, §3.3), health/conditions, status flags (dead, imprisoned, missing…) | Campaign state; changes are chronicle events (§1.5) |
-  | Secrets & boundaries | secrets, taboos, will/won't behaviors | Each carries a §1.6 visibility tag — GM-only secrets are present and tagged, never absent (§1.1); feeds knowledge & belief (§5) |
-  | Relationships | typed edges (§4.2) | Referenced by edge ID, never duplicated in the record |
-  | Inventory | owned items (§4.4) | References into inventory records, not duplicated |
-  | Reputation | per-faction standing (§5) | References §5 reputation by ID; seam only — T4 owns that system |
-  | Avatar | avatar asset reference (§4.5) | Store record references a content-hash-keyed asset (§1.3) |
-  | Portrait image | portrait asset reference (§4.5) | UI pulls it and shows it next to text spoken by this character |
-  | Voice samples | example-dialogue references (§4.6) | Narration conditioning; retrieved on appearance |
+    | Field group          | Fields                                                                                              | Notes                                                                                                                                 |
+    | -------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+    | Basics               | name, age, gender, pronouns, species/race, titles/roles, occupation                                 | Baseline; name/title changes are campaign events (§1.5)                                                                               |
+    | Appearance — short   | concise physical description for prose                                                              | Injected into narration context on appearance                                                                                         |
+    | Appearance — long    | detailed physical description for image generation                                                  | Feeds avatar/portrait image-gen prompts (§8.1); distinct from the prose-short form                                                    |
+    | Attire               | typical attire (baseline reference); current outfit (campaign state)                                | Current outfit feeds the scene tracker (§6.1)                                                                                         |
+    | Personality          | traits, temperament, values, motivations                                                            | Motivations are core; drive simulation behavior (§7)                                                                                  |
+    | Speech               | speech patterns, register, vocabulary, verbal tics                                                  | Conditions narration; pairs with voice samples (§4.6)                                                                                 |
+    | Interests            | hobbies, likes/dislikes, goals-adjacent preferences                                                 | Drive NPC choices during simulation ticks (§7)                                                                                        |
+    | Background           | authored history and backstory                                                                      | Baseline reference; campaign events append chronicle-linked entries (§1.5)                                                            |
+    | Rule-system scores   | stat/skill values keyed by `rule.tracker.*` IDs (§3.2)                                              | Present when a rule module is selected (§3.2); `rule.check.*` consume scores by stable ID; code owns resolution and stat state (§1.1) |
+    | State                | current location (`scope.*` ID, §3.3), health/conditions, status flags (dead, imprisoned, missing…) | Campaign state; changes are chronicle events (§1.5)                                                                                   |
+    | Secrets & boundaries | secrets, taboos, will/won't behaviors                                                               | Each carries a §1.6 visibility tag — GM-only secrets are present and tagged, never absent (§1.1); feeds knowledge & belief (§5)       |
+    | Relationships        | typed edges (§4.2)                                                                                  | Referenced by edge ID, never duplicated in the record                                                                                 |
+    | Inventory            | owned items (§4.4)                                                                                  | References into inventory records, not duplicated                                                                                     |
+    | Reputation           | per-faction standing (§5)                                                                           | References §5 reputation by ID; seam only — T4 owns that system                                                                       |
+    | Avatar               | avatar asset reference (§4.5)                                                                       | Store record references a content-hash-keyed asset (§1.3)                                                                             |
+    | Portrait image       | portrait asset reference (§4.5)                                                                     | UI pulls it and shows it next to text spoken by this character                                                                        |
+    | Voice samples        | example-dialogue references (§4.6)                                                                  | Narration conditioning; retrieved on appearance                                                                                       |
 
 - **Visibility is cross-cutting on fields.** Secrets/boundaries and any
   GM-only field carry §1.6 visibility tags; nothing is secret by omission
@@ -619,25 +619,25 @@ check for every subsystem here.
   use (e.g., `rel.edge.alia-sworn-to-jane`; kinds registered per
   baseline). Character records reference their edges by ID (§4.1).
 - **Edge fields:**
-  - *endpoints* — `from`/`to` referencing `char.*` or `org.*` IDs, with
-    **direction** recorded: directed edges (one-way: vassal→liege,
-    lover→beloved) vs symmetric edges (siblings, treaty partners);
-  - *kind* — the relation type (family, ally, rival, employer, creditor,
-    …), registered data, extensible by registration — never hard-coded;
-  - *strength* — graded intensity of the tie (numeric/level);
-  - *evolution* — a time series of kind/strength changes with in-game
-    dates in the calendar module's date type (§3.4), so ties drift and
-    decay over play and the history of a relationship is queryable;
-  - *believed-by* — whose knowledge of the edge this is: the set of
-    `char.*`/`org.*` IDs that believe the edge holds, optionally pointing
-    at a `belief.*` record (§1.2 registers `belief`; the belief system
-    itself is owned by §5 — §4 stores only the pointer). This ties into
-    §1.6 visibility: the edge record carries its own visibility tag, while
-    believed-by is per-witness knowledge — an NPC can act on a relationship
-    that isn't true, because truth lives in the edge and belief in the
-    witness.
+    - _endpoints_ — `from`/`to` referencing `char.*` or `org.*` IDs, with
+      **direction** recorded: directed edges (one-way: vassal→liege,
+      lover→beloved) vs symmetric edges (siblings, treaty partners);
+    - _kind_ — the relation type (family, ally, rival, employer, creditor,
+      …), registered data, extensible by registration — never hard-coded;
+    - _strength_ — graded intensity of the tie (numeric/level);
+    - _evolution_ — a time series of kind/strength changes with in-game
+      dates in the calendar module's date type (§3.4), so ties drift and
+      decay over play and the history of a relationship is queryable;
+    - _believed-by_ — whose knowledge of the edge this is: the set of
+      `char.*`/`org.*` IDs that believe the edge holds, optionally pointing
+      at a `belief.*` record (§1.2 registers `belief`; the belief system
+      itself is owned by §5 — §4 stores only the pointer). This ties into
+      §1.6 visibility: the edge record carries its own visibility tag, while
+      believed-by is per-witness knowledge — an NPC can act on a relationship
+      that isn't true, because truth lives in the edge and belief in the
+      witness.
 - **Derivable views.** Relationship lists, family trees, and diplomacy
-  webs are *derived views* computed over the edge table by graph
+  webs are _derived views_ computed over the edge table by graph
   traversal — never stored separately, never a second record. The edge
   table is plain SQL in the store (endpoint columns, kind, strength),
   which supports the adopted traversal pattern: recursive CTEs over plain
@@ -669,21 +669,21 @@ check for every subsystem here.
   it is cohesive. The model is defined here as stored inputs plus
   observable outputs; the computation mapping inputs to output is
   simulation-side (§7):
-  - *Inputs (all stored as data, all references to existing records):*
-    leadership quality (references to leader `char.*` records and their
-    rule-system scores, §3.2/§4.1); resource stock (references to
-    `item.catalog.*` entries with quantities — the same references §3.6
-    resource requirements use); internal conflict (edge records of
-    discord/hostility kinds among member `char.*` IDs, §4.2); external
-    pressure (chronicle events and scope-state references, §1.5/§3.3);
-    reputation (§5 — seam only: cohesion reads per-faction standing by
-    `rep.*` ID; T4 owns the reputation system, §4 defines nothing of it).
-  - *Observable outputs:* a cohesion level/score (e.g., cohesive →
-    strained → fractured) that is campaign state — its current value is
-    stored, and changes are chronicle events (§1.5). Consumers: the
-    simulation loop (§7) reads cohesion to decide how an org acts
-    (cooperative org vs disorganized rabble) and how it responds to player
-    actions; the AI-GM reads it as context.
+    - _Inputs (all stored as data, all references to existing records):_
+      leadership quality (references to leader `char.*` records and their
+      rule-system scores, §3.2/§4.1); resource stock (references to
+      `item.catalog.*` entries with quantities — the same references §3.6
+      resource requirements use); internal conflict (edge records of
+      discord/hostility kinds among member `char.*` IDs, §4.2); external
+      pressure (chronicle events and scope-state references, §1.5/§3.3);
+      reputation (§5 — seam only: cohesion reads per-faction standing by
+      `rep.*` ID; T4 owns the reputation system, §4 defines nothing of it).
+    - _Observable outputs:_ a cohesion level/score (e.g., cohesive →
+      strained → fractured) that is campaign state — its current value is
+      stored, and changes are chronicle events (§1.5). Consumers: the
+      simulation loop (§7) reads cohesion to decide how an org acts
+      (cooperative org vs disorganized rabble) and how it responds to player
+      actions; the AI-GM reads it as context.
 - **No second mechanism:** cohesion adds no new entity kinds beyond its
   output value — every input is a reference to records already defined
   here or in §3/§5.
@@ -762,7 +762,7 @@ parallel mechanisms:
 - **Layering:** baseline archetypes, org archetypes, and the item catalog
   ship packaged and materialize at creation (§1.3, §1.4); campaign
   records are the single canonical mutable record per entity and
-  *reference* baseline entries by ID (§1.1 — no dual records); baseline
+  _reference_ baseline entries by ID (§1.1 — no dual records); baseline
   provenance is recorded in the manifest (§1.3, §1.8).
 - **Storage:** all §4 data — character fields, edge rows, org records,
   inventory entries, asset assignments, voice-sample assignments — lives
@@ -798,24 +798,24 @@ computed.
 - **Purpose.** Arcs are the long-term plot frame — storylines spanning
   many scenes and threads (`arc.plot.the-siege-of-redmere`-style IDs;
   the `arc` domain is registered in §1.2, kinds registered per baseline).
-  They give the campaign a durable record of what the story is *about*,
+  They give the campaign a durable record of what the story is _about_,
   distinct from the per-commitment tracking of threads (§5.2).
 - **Fields:**
-  - *status* — the arc's lifecycle state (proposed/active/resolved/
-    abandoned — enum values registered per baseline); status changes are
-    chronicle events (§1.5), never in-place field edits;
-  - *stakes* — what the arc is about: references to `scope.*` IDs
-    (§3.3), `org.*`/`char.*` IDs (§4), and/or state conditions by `pred`
-    ID (§3.6 registration) — never prose-only stakes;
-  - *participants* — explicit ordered reference lists of `char.*`/`org.*`
-    IDs, never positional (§1.2);
-  - *linked events* — the arc's chronicle footprint: references to
-    chronicle records by `(pass_id, step_seq)` (§1.2's chronicle
-    addressing exception) and/or planned `event.*` IDs (§3.5) that serve
-    as scheduled beats; "everything that advanced arc X" is a chronicle
-    query, not a second list;
-  - *scope anchor* — optional `scope.*` reference (§3.3), the same
-    anchoring pattern §4.2 edges use.
+    - _status_ — the arc's lifecycle state (proposed/active/resolved/
+      abandoned — enum values registered per baseline); status changes are
+      chronicle events (§1.5), never in-place field edits;
+    - _stakes_ — what the arc is about: references to `scope.*` IDs
+      (§3.3), `org.*`/`char.*` IDs (§4), and/or state conditions by `pred`
+      ID (§3.6 registration) — never prose-only stakes;
+    - _participants_ — explicit ordered reference lists of `char.*`/`org.*`
+      IDs, never positional (§1.2);
+    - _linked events_ — the arc's chronicle footprint: references to
+      chronicle records by `(pass_id, step_seq)` (§1.2's chronicle
+      addressing exception) and/or planned `event.*` IDs (§3.5) that serve
+      as scheduled beats; "everything that advanced arc X" is a chronicle
+      query, not a second list;
+    - _scope anchor_ — optional `scope.*` reference (§3.3), the same
+      anchoring pattern §4.2 edges use.
 - **Visibility.** Arc records carry §1.6 visibility tags: GM-only
   scaffolding arcs are present and tagged, never absent (§1.1);
   player-facing arcs surface in reports filtered through §1.6 (§7.1).
@@ -838,34 +838,34 @@ computed.
   baseline). Each thread carries a progress clock and, optionally, a
   deadline.
 - **Fields:**
-  - *objective* — the completion condition: state conditions by `pred`
-    ID (§3.6 registration), chronicle events that must occur, or both —
-    machine-checkable, never prose alone;
-  - *giver & participants* — ordered reference lists of `char.*`/`org.*`
-    IDs (§1.2, never positional);
-  - *clock* — a Blades-style progress clock, computable from the
-    chronicle (below);
-  - *deadline* — optional, expressed through the §3.5/§3.6 scheduling
-    mechanics (below);
-  - *status* — open/complete/failed/abandoned (enum registered per
-    baseline); status changes are chronicle events (§1.5).
+    - _objective_ — the completion condition: state conditions by `pred`
+      ID (§3.6 registration), chronicle events that must occur, or both —
+      machine-checkable, never prose alone;
+    - _giver & participants_ — ordered reference lists of `char.*`/`org.*`
+      IDs (§1.2, never positional);
+    - _clock_ — a Blades-style progress clock, computable from the
+      chronicle (below);
+    - _deadline_ — optional, expressed through the §3.5/§3.6 scheduling
+      mechanics (below);
+    - _status_ — open/complete/failed/abandoned (enum registered per
+      baseline); status changes are chronicle events (§1.5).
 - **Progress clocks — computable from the chronicle.** A clock is
   `{size, filled}` — total segments vs filled — with no hidden mutable
   counter:
-  - `size` is an authored constant on the thread record (set at creation;
-    changes are chronicle events);
-  - progress is recorded as chronicle events of a registered type
-    (`thread.progress` — §1.5 types are extensible by registration),
-    each carrying an **increment** — `(thread ID, segments gained,
-    evidence)` — never a cumulative snapshot; corrections and undo are
-    recorded as further compensating events (a negative increment),
-    never by rewriting the log;
-  - the current `filled` value is a **derived projection**: the sum of
-    segment increments across the thread's linked progress events —
-    rebuildable from the log (§1.1 event sourcing); the materialized
-    value is disposable, the log is authoritative;
-  - every filled segment therefore carries provenance into a chronicle
-    record — no counter the log cannot explain.
+    - `size` is an authored constant on the thread record (set at creation;
+      changes are chronicle events);
+    - progress is recorded as chronicle events of a registered type
+      (`thread.progress` — §1.5 types are extensible by registration),
+      each carrying an **increment** — `(thread ID, segments gained,
+evidence)` — never a cumulative snapshot; corrections and undo are
+      recorded as further compensating events (a negative increment),
+      never by rewriting the log;
+    - the current `filled` value is a **derived projection**: the sum of
+      segment increments across the thread's linked progress events —
+      rebuildable from the log (§1.1 event sourcing); the materialized
+      value is disposable, the log is authoritative;
+    - every filled segment therefore carries provenance into a chronicle
+      record — no counter the log cannot explain.
 - **Deadlines via §3.5/§3.6 mechanics.** A deadline reuses the §3.6
   scheduling-field shape (`scheduled_date` + `window`, in the calendar
   module's date type, §3.4) as data on the thread record, or links to a
@@ -888,23 +888,23 @@ computed.
   already registered in §1.2 (§4.2 stores only pointers to belief
   records; §5 owns the records).
 - **Record shape.** Each `belief.*` record carries:
-  - *subject* — what is believed: a chronicle record reference
-    (`(pass_id, step_seq)`, §1.2's chronicle addressing exception), a
-    relationship edge (`rel.edge.*`, §4.2), an entity (`char.*`/`org.*`/
-    `item.*`), a reputation record (`rep.*`, §5.4), or a state condition
-    by `pred` ID (§3.6) — belief is always anchored to something
-    addressable;
-  - *holder* — the `char.*` or `org.*` ID whose epistemic state this
-    is; org-level beliefs ("the guild knows the shipment was diverted")
-    are first-class;
-  - *stance* — held/disbelieved/uncertain (enum registered per
-    baseline);
-  - *evidence* — an ordered reference list of chronicle record ids
-    grounding the belief, each carrying its own provenance tag
-    (observed/simulated/authored, §1.5); evidence links are append-only
-    — new evidence appends records or links, never edits old ones;
-  - *scope anchor* — optional `scope.*` reference (§3.3) — "known in
-    region X" — the same anchoring pattern §4.2 edges use.
+    - _subject_ — what is believed: a chronicle record reference
+      (`(pass_id, step_seq)`, §1.2's chronicle addressing exception), a
+      relationship edge (`rel.edge.*`, §4.2), an entity (`char.*`/`org.*`/
+      `item.*`), a reputation record (`rep.*`, §5.4), or a state condition
+      by `pred` ID (§3.6) — belief is always anchored to something
+      addressable;
+    - _holder_ — the `char.*` or `org.*` ID whose epistemic state this
+      is; org-level beliefs ("the guild knows the shipment was diverted")
+      are first-class;
+    - _stance_ — held/disbelieved/uncertain (enum registered per
+      baseline);
+    - _evidence_ — an ordered reference list of chronicle record ids
+      grounding the belief, each carrying its own provenance tag
+      (observed/simulated/authored, §1.5); evidence links are append-only
+      — new evidence appends records or links, never edits old ones;
+    - _scope anchor_ — optional `scope.*` reference (§3.3) — "known in
+      region X" — the same anchoring pattern §4.2 edges use.
 - **Truth vs belief.** The same split §4.2 applies to edges: truth
   lives in the referenced record (the event, the edge), belief lives in
   the holder record — an NPC can act on a false belief. §4.2's
@@ -912,17 +912,17 @@ computed.
   that edge (§4 stores the pointer, §5 owns the record; both resolve
   under the §1.2 dangling-ID policy).
 - **Hidden-event revelation without retroactive edits.**
-  - Hidden events exist as chronicle records tagged GM-only (§1.6; the
-    §3.5 hidden flag maps onto that tag) — present and tagged, never
-    absent (§1.1);
-  - Revelation is **append-only**: a disclosure event appends a new
-    chronicle record and creates/updates holder belief records pointing
-    at the hidden event's id — the underlying record is never edited,
-    so pacing is controlled solely by when disclosure is proposed (AI
-    proposes, code disposes, §1.1);
-  - Replay safety: belief state is a projection over an append-only
-    record set (§1.5), so rewinding replays disclosure history exactly
-    (§1.7) — no secret leaks through a partially replayed edit.
+    - Hidden events exist as chronicle records tagged GM-only (§1.6; the
+      §3.5 hidden flag maps onto that tag) — present and tagged, never
+      absent (§1.1);
+    - Revelation is **append-only**: a disclosure event appends a new
+      chronicle record and creates/updates holder belief records pointing
+      at the hidden event's id — the underlying record is never edited,
+      so pacing is controlled solely by when disclosure is proposed (AI
+      proposes, code disposes, §1.1);
+    - Replay safety: belief state is a projection over an append-only
+      record set (§1.5), so rewinding replays disclosure history exactly
+      (§1.7) — no secret leaks through a partially replayed edit.
 - **Disclosure state.** Belief records carry §1.6 visibility tags
   (GM-only vs player-facing), and telling is itself a chronicle event:
   a disclosure event names holder, subject, and recipient and applies
@@ -939,21 +939,21 @@ computed.
   given faction (`rep` domain registered in §1.2). Reputation makes
   "the guild trusts you" a queryable fact, not prose.
 - **Record shape.** One `rep.*` record per (holder, faction) pair:
-  - *holder* — the `char.*` or `org.*` ID whose reputation is at
-    stake;
-  - *faction* — the `org.*` ID whose view is measured (§4.3 orgs);
-  - *standing* — a graded numeric score; the current value is a
-    **derived projection** — a disposable materialized value (§1.1),
-    recomputable from the recorded delta history;
-  - *delta history* — the chronicle events that moved standing, each
-    with evidence (the causing chronicle record, `(pass_id, step_seq)`)
-    and a provenance tag (§1.5) — no hidden counter the log cannot
-    explain, the same principle as §5.2's clocks;
-  - uniqueness: exactly one **live** record per (holder, faction) pair
-    — a new faction is a new record, never a new field on an old one;
-    a retired record is tombstoned (§1.8), and a later record for the
-    same pair (e.g., a re-formed faction) takes a fresh slug — retired
-    IDs are never reused (§1.2).
+    - _holder_ — the `char.*` or `org.*` ID whose reputation is at
+      stake;
+    - _faction_ — the `org.*` ID whose view is measured (§4.3 orgs);
+    - _standing_ — a graded numeric score; the current value is a
+      **derived projection** — a disposable materialized value (§1.1),
+      recomputable from the recorded delta history;
+    - _delta history_ — the chronicle events that moved standing, each
+      with evidence (the causing chronicle record, `(pass_id, step_seq)`)
+      and a provenance tag (§1.5) — no hidden counter the log cannot
+      explain, the same principle as §5.2's clocks;
+    - uniqueness: exactly one **live** record per (holder, faction) pair
+      — a new faction is a new record, never a new field on an old one;
+      a retired record is tombstoned (§1.8), and a later record for the
+      same pair (e.g., a re-formed faction) takes a fresh slug — retired
+      IDs are never reused (§1.2).
 - **Visibility.** rep records carry §1.6 tags: GM-only records for
   hidden faction opinions; player-facing records surface what a
   character knows of their own standing. Belief about reputation is
@@ -1054,90 +1054,80 @@ pipeline before returning control to the player:
 1. **Summary model:** produces a user-facing summary of the turn, displayed
    underneath the GM output in the UI (SillyTavern/QVLink-style).
 2. **Scene-tracker extraction:** a further summarization step produces a
-    structured **scene tracker** (JSON), capturing time, location, weather,
-    topics (topic/tone/theme), and physically-present characters with
-    outfit and posture/interaction. The **default schema** is the
-    user-approved JSON Schema below; the schema is **configurable in the
-    UI** (select/customize; candidate schemas are validated as JSON
-    Schema and versioned with saves).
+   structured **scene tracker** (JSON), capturing time, location, weather,
+   topics (topic/tone/theme), and physically-present characters with
+   outfit and posture/interaction. The **default schema** is the
+   user-approved JSON Schema below; the schema is **configurable in the
+   UI** (select/customize; candidate schemas are validated as JSON
+   Schema and versioned with saves).
 
     ```json
     {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "title": "SceneTracker",
-      "description": "Schema for tracking roleplay scene details",
-      "type": "object",
-      "properties": {
-        "time": {
-          "type": "string",
-          "description": "Format: HH:MM:SS; MM/DD/YYYY (Day Name). Use the date and time given in the story and advance them only as far as events imply; if unsure, keep the previous value."
-        },
-        "location": {
-          "type": "string",
-          "description": "Specific scene location with increasing specificity. Use only places named or clearly implied in the story."
-        },
-        "weather": {
-          "type": "string",
-          "description": "Weather outside and temperature, only if stated or clearly implied by the story; otherwise keep the previous value or write unspecified."
-        },
-        "topics": {
-          "type": "object",
-          "description": "Topic, tone, and theme of the current interaction",
-          "properties": {
-            "primaryTopic": {
-              "type": "string",
-              "description": "1-2 word main topic of interaction"
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "SceneTracker",
+        "description": "Schema for tracking roleplay scene details",
+        "type": "object",
+        "properties": {
+            "time": {
+                "type": "string",
+                "description": "Format: HH:MM:SS; MM/DD/YYYY (Day Name). Use the date and time given in the story and advance them only as far as events imply; if unsure, keep the previous value."
             },
-            "emotionalTone": {
-              "type": "string",
-              "description": "Dominant emotional tone of scene"
+            "location": {
+                "type": "string",
+                "description": "Specific scene location with increasing specificity. Use only places named or clearly implied in the story."
             },
-            "interactionTheme": {
-              "type": "string",
-              "description": "Type of character interaction"
+            "weather": {
+                "type": "string",
+                "description": "Weather outside and temperature, only if stated or clearly implied by the story; otherwise keep the previous value or write unspecified."
+            },
+            "topics": {
+                "type": "object",
+                "description": "Topic, tone, and theme of the current interaction",
+                "properties": {
+                    "primaryTopic": {
+                        "type": "string",
+                        "description": "1-2 word main topic of interaction"
+                    },
+                    "emotionalTone": {
+                        "type": "string",
+                        "description": "Dominant emotional tone of scene"
+                    },
+                    "interactionTheme": {
+                        "type": "string",
+                        "description": "Type of character interaction"
+                    }
+                },
+                "required": [
+                    "primaryTopic",
+                    "emotionalTone",
+                    "interactionTheme"
+                ]
+            },
+            "characters": {
+                "type": "array",
+                "x-ztracker-idKey": "name",
+                "description": "Only characters physically present in the current scene, by name.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {
+                            "type": "string",
+                            "description": "Character name as used in the story"
+                        },
+                        "outfit": {
+                            "type": "string",
+                            "description": "Clothing the story has explicitly stated this character is wearing right now. Keep earlier stated clothing unless the story changes it. Never infer clothing from typical attire or descriptions, and never add garments or accessories that were not stated. Write unspecified if not stated."
+                        },
+                        "postureAndInteraction": {
+                            "type": "string",
+                            "description": "What the character is physically doing right now, taken from the latest messages: position, action, and who they are interacting with, in one short phrase. Write unspecified if not stated."
+                        }
+                    },
+                    "required": ["name", "outfit", "postureAndInteraction"]
+                }
             }
-          },
-          "required": [
-            "primaryTopic",
-            "emotionalTone",
-            "interactionTheme"
-          ]
         },
-        "characters": {
-          "type": "array",
-          "x-ztracker-idKey": "name",
-          "description": "Only characters physically present in the current scene, by name.",
-          "items": {
-            "type": "object",
-            "properties": {
-              "name": {
-                "type": "string",
-                "description": "Character name as used in the story"
-              },
-              "outfit": {
-                "type": "string",
-                "description": "Clothing the story has explicitly stated this character is wearing right now. Keep earlier stated clothing unless the story changes it. Never infer clothing from typical attire or descriptions, and never add garments or accessories that were not stated. Write unspecified if not stated."
-              },
-              "postureAndInteraction": {
-                "type": "string",
-                "description": "What the character is physically doing right now, taken from the latest messages: position, action, and who they are interacting with, in one short phrase. Write unspecified if not stated."
-              }
-            },
-            "required": [
-              "name",
-              "outfit",
-              "postureAndInteraction"
-            ]
-          }
-        }
-      },
-      "required": [
-        "time",
-        "location",
-        "weather",
-        "topics",
-        "characters"
-      ]
+        "required": ["time", "location", "weather", "topics", "characters"]
     }
     ```
 
@@ -1341,16 +1331,26 @@ mid-item silent truncation).
 
 Model access follows SillyTavern-style configurable connections (§0):
 each tooling need is wired to a **role**, and each role maps to a
-configurable **profile** record in the campaign store (§6.3).
+configurable **profile** — a record in the app-level model config file
+(`models.toml`), not in the campaign store (§6.3).
 
 - **Roles:** narration (GM), embedding (recall vector generation, §6.4),
   summarization (tier transitions, §6.5), scene-tracker (extraction,
   §6.1), simulation passes (§7). Roles are stable identifiers; profiles
   are swappable per campaign.
-- **Profile records:** endpoint/base URL, model id, API-key reference
-  (never inline secrets), generation parameters (temperature, max
-  tokens), and **source class — self-hosted or web** (both first-class;
-  switching a role between them is a config change, not code).
+- **Profile records (app config file):** endpoint/base URL, model id,
+  wire format (OpenAI-compatible chat completions or text completions;
+  embeddings endpoints for the embedding role), API-key _reference_ —
+  an env-var name, never an inline secret — generation parameters
+  (temperature, max tokens, optional top-p/stop), and **source class —
+  self-hosted or web** (both first-class; switching a role between them
+  is a config change, not code).
+- **Config file:** `models.toml` (TOML), discovered beside the
+  executable at launch; `ST_MODELS_CONFIG` env / `--models-config`
+  flag override the location. Loaded once at startup; edits (e.g.,
+  adding a profile) save back to the same file atomically. Secrets stay
+  in the environment the file references — the config stays shareable
+  (SillyTavern keeps keys in a separate secret store; same lesson).
 - **Wiring:** §6.4 embedding stages, §6.5 summarization stages, §6.6
   assembly (prompts the narration profile), and §6.1 summary/tracker
   stages each resolve role → profile at stage run; bindings are recorded
@@ -1417,21 +1417,21 @@ code passes first, LLM narrative passes second):
 Design requirements:
 
 - **Idempotent/replayable ticks** — crash mid-tick, rerun, same result:
-  - the tick declares its checkpoint as a DoltLite ref
-    (`save.checkpoint.<slug>`, slug derived deterministically from the
-    pass id, §1.7); the day's writes are staged in a SQL transaction and
-    committed atomically at the phase barrier (`dolt_add` + `dolt_commit`,
-    §9.2) — a failed phase simply never commits (§1.5);
-  - recovery reruns the shared §9.2 path: restore the checkpoint, replay
-    the chronicle range, and re-inject journaled model observations
-    (`{pass_id, step_seq, profile_id, input_hash, output, …}`) instead of
-    re-invoking models — replay identity keys on content hashes, never
-    DoltLite commit hashes (§1.7); a bad simulated output takes the
-    bad-observation branch (discard + re-invoke, §9.2);
-  - rerunning a tick from its checkpoint reproduces the same events
-    because inputs (chronicle range, journaled observations, store state
-    at the checkpoint) are fixed — event ids are deterministic
-    `(pass_id, step_seq)` (§9.1).
+    - the tick declares its checkpoint as a DoltLite ref
+      (`save.checkpoint.<slug>`, slug derived deterministically from the
+      pass id, §1.7); the day's writes are staged in a SQL transaction and
+      committed atomically at the phase barrier (`dolt_add` + `dolt_commit`,
+      §9.2) — a failed phase simply never commits (§1.5);
+    - recovery reruns the shared §9.2 path: restore the checkpoint, replay
+      the chronicle range, and re-inject journaled model observations
+      (`{pass_id, step_seq, profile_id, input_hash, output, …}`) instead of
+      re-invoking models — replay identity keys on content hashes, never
+      DoltLite commit hashes (§1.7); a bad simulated output takes the
+      bad-observation branch (discard + re-invoke, §9.2);
+    - rerunning a tick from its checkpoint reproduces the same events
+      because inputs (chronicle range, journaled observations, store state
+      at the checkpoint) are fixed — event ids are deterministic
+      `(pass_id, step_seq)` (§9.1).
 - **Multi-day skip/catch-up semantics:** skipping days (or catching up
   after absence) is the same mechanism as a normal tick — one batched
   pass per window (below), with one checkpoint per simulated day (§7.4;
@@ -1466,7 +1466,7 @@ Design requirements:
   canon anchors (explicitly established as immutable). Ticks may propose
   changes to protected items that need approval.
 - **Post-tick report (user-confirmed):** largely hidden from the player —
-  show the *steps* being taken to increment world state (feedback that
+  show the _steps_ being taken to increment world state (feedback that
   things are happening) while their outputs stay hidden; once outputs are
   determined, run an **awareness check** against the PC's knowledge/beliefs
   (§5.3 belief records: holder, stance, evidence) and display a short
@@ -1485,7 +1485,7 @@ When simulation invalidates a scheduled event, the tick **flags the
 inconsistency and proposes an adjustment with reasoning**; the AI-GM applies
 it as a recorded, justified change. No silent auto-cascades.
 
-This section owns the adjustment *algorithm* deferred by §3.6 (which
+This section owns the adjustment _algorithm_ deferred by §3.6 (which
 defines the data shape only). Authority model throughout:
 `request → validate → apply` (§1.1) — AI proposes, deterministic code
 disposes.
@@ -1551,7 +1551,7 @@ move events along.
 - **Memory hierarchy:** raw chronicle → daily digests → chapter distillate
   → campaign bible (static facts that persist). Higher tiers feed context
   assembly; all tiers remain recall-queryable.
-- **State-vs-history rule:** only *history* distills on chapter close —
+- **State-vs-history rule:** only _history_ distills on chapter close —
   live state (relationships, org cohesion, inventories, beliefs,
   reputation) survives intact.
 - **Bookmarks/checkpoints:** chapter boundaries are state snapshots —
@@ -1561,7 +1561,7 @@ move events along.
 - **Close flow (manual + auto-suggest, both player-confirmed).** Auto-
   suggest evaluates seam candidates — arc resolved (§5.1 status), term-end
   markers from the calendar module's festival/hook points (§3.4), clusters
-  of completed threads (§5.2) — and emits a close *suggestion*; an actual
+  of completed threads (§5.2) — and emits a close _suggestion_; an actual
   close requires explicit player confirmation (the pass sits in
   paused-for-approval, §9.1). Manual close skips detection but runs the
   same close pipeline.
@@ -1583,8 +1583,8 @@ move events along.
   = Tier 3; campaign bible = persistent Tier 3 records (static facts that
   survive chapter close and feed assembly Layers 1–2, §6.6). Higher tiers
   feed context assembly; all tiers remain recall-queryable.
-- **State-vs-history rule, concretized.** Only *history* distills — what
-  happened; *state* survives — what is true now. Live state (relationship
+- **State-vs-history rule, concretized.** Only _history_ distills — what
+  happened; _state_ survives — what is true now. Live state (relationship
   edges §4.2, org cohesion §4.3, inventories §4.4, beliefs §5.3,
   reputation §5.4) is never distilled away or archived. Acceptance shape:
   chapter close yields a distillate + a checkpoint, archived detail stays
@@ -1598,7 +1598,7 @@ move events along.
   the chronicle is physically never deleted (§1.5) and records stay in
   the store; retrieval reuses the single §6.4 recall pipeline over the
   `(day, scope, type)` index with distillate drill-down (§6.5). Closed
-  content is simply not *hot* in Layer 2 assembly anymore (§6.6).
+  content is simply not _hot_ in Layer 2 assembly anymore (§6.6).
 
 ### 7.4 Tick checkpointing & granularity decision (T6 — §9.4 acceptance)
 
@@ -1608,35 +1608,35 @@ per-day granularity** — one checkpoint ref per simulated in-game day,
 committed atomically at that day's phase barrier.
 
 - **Rationale.**
-  - Per-day aligns recovery with the user-facing unit ("the world as of
-    day N"), the calendar module's day type (§3.4), and the daily-digest
-    tier transition (§6.5, §7.1 phase 6) — one coherent artifact per day.
-  - Journal re-injection (§9.2) already makes re-running a day cheap:
-    journaled observations are replayed instead of re-invoking models, so
-    per-phase checkpoints would buy little recovery precision.
-  - Per-phase refs would multiply ref bookkeeping ~7× per day (a week
-    skip ≈ 49+ refs) with no user-visible benefit — refs are stable,
-    non-positional handles (§1.2), and a flood of micro-refs degrades the
-    tag/branch UX rather than helping it.
-  - Within a day the pass still stage-then-commits (§9.2): a crash mid-day
-    never commits a partial day (ACID barrier), and the rerun replays only
-    the failed day from the last good day checkpoint — "one failure cannot
-    lose the whole window" (§9.4) holds at day granularity.
+    - Per-day aligns recovery with the user-facing unit ("the world as of
+      day N"), the calendar module's day type (§3.4), and the daily-digest
+      tier transition (§6.5, §7.1 phase 6) — one coherent artifact per day.
+    - Journal re-injection (§9.2) already makes re-running a day cheap:
+      journaled observations are replayed instead of re-invoking models, so
+      per-phase checkpoints would buy little recovery precision.
+    - Per-phase refs would multiply ref bookkeeping ~7× per day (a week
+      skip ≈ 49+ refs) with no user-visible benefit — refs are stable,
+      non-positional handles (§1.2), and a flood of micro-refs degrades the
+      tag/branch UX rather than helping it.
+    - Within a day the pass still stage-then-commits (§9.2): a crash mid-day
+      never commits a partial day (ACID barrier), and the rerun replays only
+      the failed day from the last good day checkpoint — "one failure cannot
+      lose the whole window" (§9.4) holds at day granularity.
 - **Handle exposure (acceptance criterion).**
-  - *Chapter close* exposes a **tag** handle: `save.tag.<slug>` — a named
-    immutable ref to the chapter-close checkpoint (§1.7, §7.3).
-  - *Per-day boundaries* expose **branch/rewind** handles: each day
-    checkpoint (`save.checkpoint.<slug>`, slug derived deterministically
-    from the pass id) is a legal fork point for `save.branch.<slug>`
-    what-if branches and a rewind target. Multi-day batched passes
-    (§7.1) issue **day-scoped pass ids** — one per simulated in-game day,
-    incorporating the date — so each day yields a unique deterministic
-    checkpoint ref under §1.2 uniqueness, and replays reproduce the same
-    refs.
-- **Recovery ops map onto §9.2 vocabulary over these refs:** *tag* = save
-  (named immutable ref), *branch* = what-if fork at a day/chapter
-  checkpoint, *rewind* = move a ref back to a checkpoint + idempotent
-  replay of the divergent event range, *regenerate* = bad-observation
+    - _Chapter close_ exposes a **tag** handle: `save.tag.<slug>` — a named
+      immutable ref to the chapter-close checkpoint (§1.7, §7.3).
+    - _Per-day boundaries_ expose **branch/rewind** handles: each day
+      checkpoint (`save.checkpoint.<slug>`, slug derived deterministically
+      from the pass id) is a legal fork point for `save.branch.<slug>`
+      what-if branches and a rewind target. Multi-day batched passes
+      (§7.1) issue **day-scoped pass ids** — one per simulated in-game day,
+      incorporating the date — so each day yields a unique deterministic
+      checkpoint ref under §1.2 uniqueness, and replays reproduce the same
+      refs.
+- **Recovery ops map onto §9.2 vocabulary over these refs:** _tag_ = save
+  (named immutable ref), _branch_ = what-if fork at a day/chapter
+  checkpoint, _rewind_ = move a ref back to a checkpoint + idempotent
+  replay of the divergent event range, _regenerate_ = bad-observation
   branch (discard a journaled output + re-invoke). Replay identity keys on
   content hashes, never DoltLite commit hashes (§1.7).
 
@@ -1648,17 +1648,17 @@ world simulation. Fidelity is always bounded: the tick degrades fidelity,
 never correctness (anchoring §7.6, protected lists §7.1).
 
 - **Fidelity tiers (LOD).**
-  - *Player-adjacent — compressed-day pass:* entities the player
-    interacted with or that share the player's scope that day get
-    simulation attention as a **compressed day** (key decisions, state
-    deltas, belief updates) — never full scene-level detail; the player's
-    own day is live-played by the per-turn pipeline (§6.1), not simulated.
-  - *Active-thread entities:* threads/arcs with advancing clocks, due
-    deadlines, or open obligations (§5.1/§5.2) get prioritized simulation
-    attention within their allocation.
-  - *Background world:* advances abstractly via clocks, plans, and
-    org-level batch passes — deterministic bookkeeping (§7.7) plus
-    occasional batched organization simulation; no per-entity model calls.
+    - _Player-adjacent — compressed-day pass:_ entities the player
+      interacted with or that share the player's scope that day get
+      simulation attention as a **compressed day** (key decisions, state
+      deltas, belief updates) — never full scene-level detail; the player's
+      own day is live-played by the per-turn pipeline (§6.1), not simulated.
+    - _Active-thread entities:_ threads/arcs with advancing clocks, due
+      deadlines, or open obligations (§5.1/§5.2) get prioritized simulation
+      attention within their allocation.
+    - _Background world:_ advances abstractly via clocks, plans, and
+      org-level batch passes — deterministic bookkeeping (§7.7) plus
+      occasional batched organization simulation; no per-entity model calls.
 - **Budgets are config.** Per-tick LLM budget and per-tier allocation
   live in the prompt-configuration record (§6.2, §6.6 — versioned with the
   campaign, tunable within guardrails); the simulation role's profile is
@@ -1680,36 +1680,36 @@ never correctness (anchoring §7.6, protected lists §7.1).
 
 - **Anchoring rule (acceptance criterion): simulation must never
   contradict player-observed events.** Mechanically:
-  - Observed events are immutable simulation inputs: chronicle records in
-    the window carrying provenance `observed` (§1.5) are fixed context for
-    every simulation stage — the log is authoritative (§1.1), so simulation
-    reasons over them and never rewrites them.
-  - **Anchored entities:** entities the player interacted with that day
-    (presence output of the scene tracker, §6.7 acceptance seam; chronicle
-    records of player activity) are anchored. Simulated writes touching an
-    anchored entity are validated against the day's observed records under
-    `request → validate → apply` (§1.1); a contradicting write is rejected
-    at validation and the pass re-plans or flags the conflict for GM
-    resolution — it never lands silently.
-  - Distant entities may diverge freely, but must stay consistent with the
-    observed world state (e.g., a background org cannot act on knowledge
-    its members never gained — belief gating, §5.3); the reconcile stage
-    (§9.2) flags residual inconsistencies instead of silently applying
-    fixes.
-  - Anchoring composes with the safety valves: protected lists (§7.1 —
-    player-agreed events, PC-owned state, canon anchors) are enforced as
-    invariants at step boundaries (§9.2); ticks may *propose* changes to
-    protected items that need approval.
+    - Observed events are immutable simulation inputs: chronicle records in
+      the window carrying provenance `observed` (§1.5) are fixed context for
+      every simulation stage — the log is authoritative (§1.1), so simulation
+      reasons over them and never rewrites them.
+    - **Anchored entities:** entities the player interacted with that day
+      (presence output of the scene tracker, §6.7 acceptance seam; chronicle
+      records of player activity) are anchored. Simulated writes touching an
+      anchored entity are validated against the day's observed records under
+      `request → validate → apply` (§1.1); a contradicting write is rejected
+      at validation and the pass re-plans or flags the conflict for GM
+      resolution — it never lands silently.
+    - Distant entities may diverge freely, but must stay consistent with the
+      observed world state (e.g., a background org cannot act on knowledge
+      its members never gained — belief gating, §5.3); the reconcile stage
+      (§9.2) flags residual inconsistencies instead of silently applying
+      fixes.
+    - Anchoring composes with the safety valves: protected lists (§7.1 —
+      player-agreed events, PC-owned state, canon anchors) are enforced as
+      invariants at step boundaries (§9.2); ticks may _propose_ changes to
+      protected items that need approval.
 - **Provenance flags on every tick write.** Every chronicle record the
   tick emits carries its provenance tag — `simulated` (world-pass output),
   `observed` (player-visible event), or `authored` (GM/player decision)
   (§1.5 schema). Consequences:
-  - "why did this happen" audits: every simulated delta traces to its
-    `(pass_id, step_seq)`, journaled observation, and evidence ids (§9.2);
-  - downstream consumers key on provenance: the awareness check (§5.3)
-    weighs evidence by tag, the post-tick report filters by visibility
-    (§1.6, §7.1), and chapter distillation (§7.3) preserves the tags it
-    summarizes.
+    - "why did this happen" audits: every simulated delta traces to its
+      `(pass_id, step_seq)`, journaled observation, and evidence ids (§9.2);
+    - downstream consumers key on provenance: the awareness check (§5.3)
+      weighs evidence by tag, the post-tick report filters by visibility
+      (§1.6, §7.1), and chapter distillation (§7.3) preserves the tags it
+      summarizes.
 
 ### 7.7 Bookkeeping passes (inputs/outputs)
 
@@ -1720,59 +1720,59 @@ never silent mutations. All passes read and write the single campaign
 store (§1.7), and all respect protected-list invariants (§7.1, §9.2).
 
 - **Deadlines & clocks advance (§5.2).**
-  - *Inputs:* open `thread.*` records (clock `size`, deadline via §3.6
-    scheduling fields or a linked `event.*`), `thread.progress` increment
-    events in the window, the current calendar-module date (§3.4).
-  - *Outputs:* recomputed `filled` projection (sum of increments — derived
-    and disposable, §5.2), deadline status (on-track/overdue) as a derived
-    view, and status-change events: completion checked against objective
-    `pred` conditions, overdue flags, failure/abandonment proposals.
+    - _Inputs:_ open `thread.*` records (clock `size`, deadline via §3.6
+      scheduling fields or a linked `event.*`), `thread.progress` increment
+      events in the window, the current calendar-module date (§3.4).
+    - _Outputs:_ recomputed `filled` projection (sum of increments — derived
+      and disposable, §5.2), deadline status (on-track/overdue) as a derived
+      view, and status-change events: completion checked against objective
+      `pred` conditions, overdue flags, failure/abandonment proposals.
 - **Obligations, promises & favors come due.**
-  - *Inputs:* open commitment records — obligations are thread-shaped
-    commitments, a registered kind under the `thread` domain (§5.2 kinds
-    are registered per baseline; no new ID domain needed), carrying the
-    same deadline fields; window chronicle events that satisfy or break
-    objectives.
-  - *Outputs:* due/overdue flags and fulfillment proposals as chronicle
-    events; unmet obligations feed plot-thread review (below) and the §7.2
-    flag flow.
+    - _Inputs:_ open commitment records — obligations are thread-shaped
+      commitments, a registered kind under the `thread` domain (§5.2 kinds
+      are registered per baseline; no new ID domain needed), carrying the
+      same deadline fields; window chronicle events that satisfy or break
+      objectives.
+    - _Outputs:_ due/overdue flags and fulfillment proposals as chronicle
+      events; unmet obligations feed plot-thread review (below) and the §7.2
+      flag flow.
 - **Information propagation (§5.3).**
-  - *Inputs:* window chronicle events (visibility tags, scope anchors),
-    the `rel.edge.*` table (§4.2 — edge kind/strength), `belief.*` holder
-    records (§5.3).
-  - *Outputs:* rumor-spread proposals along relationship edges —
-    disclosure events appending belief records for holders whose scope
-    anchor and edge tie make them plausible hearers; append-only, so
-    replay reproduces propagation exactly (§5.3).
+    - _Inputs:_ window chronicle events (visibility tags, scope anchors),
+      the `rel.edge.*` table (§4.2 — edge kind/strength), `belief.*` holder
+      records (§5.3).
+    - _Outputs:_ rumor-spread proposals along relationship edges —
+      disclosure events appending belief records for holders whose scope
+      anchor and edge tie make them plausible hearers; append-only, so
+      replay reproduces propagation exactly (§5.3).
 - **Relationship drift (§4.2).**
-  - *Inputs:* `rel.edge.*` records (kind, strength, evolution series) and
-    the window's interactions involving the endpoints (observed +
-    simulated chronicle records).
-  - *Outputs:* edge evolution entries (kind/strength changes with in-game
-    dates, §4.2) as chronicle events; drift is bounded for player-adjacent
-    pairs — PC-owned relationships are protected state (§7.1) and change
-    only via proposal + approval.
+    - _Inputs:_ `rel.edge.*` records (kind, strength, evolution series) and
+      the window's interactions involving the endpoints (observed +
+      simulated chronicle records).
+    - _Outputs:_ edge evolution entries (kind/strength changes with in-game
+      dates, §4.2) as chronicle events; drift is bounded for player-adjacent
+      pairs — PC-owned relationships are protected state (§7.1) and change
+      only via proposal + approval.
 - **Resource drift (§4.4).**
-  - *Inputs:* `item.owned.*` records (quantity, owner, location anchor),
-    `resclass.*` consumption/production rules, org supply state (§4.3),
-    window consumption events.
-  - *Outputs:* quantity/location adjustments (consumption, production,
-    spoilage, loss) as chronicle events; code owns resource state (§1.1);
-    org-level supply changes feed §3.6 resource-requirement checks (§7.2).
+    - _Inputs:_ `item.owned.*` records (quantity, owner, location anchor),
+      `resclass.*` consumption/production rules, org supply state (§4.3),
+      window consumption events.
+    - _Outputs:_ quantity/location adjustments (consumption, production,
+      spoilage, loss) as chronicle events; code owns resource state (§1.1);
+      org-level supply changes feed §3.6 resource-requirement checks (§7.2).
 - **Plot-thread review (§5.1/§5.2).**
-  - *Inputs:* open arc/thread records (status, clocks, deadlines), clock
-    deltas from the passes above, the window's chronicle range.
-  - *Outputs:* wake/stall/advance assessments as chronicle events; arc
-    advancement and thread resolution are proposals only — the safety
-    valves (§7.1) forbid the simulation resolving active plot threads
-    without consent.
+    - _Inputs:_ open arc/thread records (status, clocks, deadlines), clock
+      deltas from the passes above, the window's chronicle range.
+    - _Outputs:_ wake/stall/advance assessments as chronicle events; arc
+      advancement and thread resolution are proposals only — the safety
+      valves (§7.1) forbid the simulation resolving active plot threads
+      without consent.
 - **World-consistency checks.**
-  - *Inputs:* projected state at the window's end, the chronicle range,
-    the §1.2 dangling-reference report, upcoming `event.*` records.
-  - *Outputs:* GM-visible inconsistency flags (dead NPC at an event,
-    conflicting events on one date, broken scope assumptions) routed into
-    the §7.2 flag → proposal → apply flow; residual ones are flagged by
-    the reconcile stage (§9.2), never auto-applied.
+    - _Inputs:_ projected state at the window's end, the chronicle range,
+      the §1.2 dangling-reference report, upcoming `event.*` records.
+    - _Outputs:_ GM-visible inconsistency flags (dead NPC at an event,
+      conflicting events on one date, broken scope assumptions) routed into
+      the §7.2 flag → proposal → apply flow; residual ones are flagged by
+      the reconcile stage (§9.2), never auto-applied.
 
 ### 7.8 Orchestration, recovery & ID domains
 
@@ -1836,23 +1836,23 @@ stage contract (§9.4).
   setting; when off (or on failure), the UI degrades gracefully (no
   generated portraits; placeholder/initials fallback).
 - **Default module: Perchance-based (researched 2026-12-11).**
-  - `perchance.org/text-to-image-plugin` is a client-side plugin whose
-    engine is Perchance's hosted image-generation endpoint
-    (`image-generation.perchance.org/api/generate`, Stable Diffusion
-    based, free, no API key). `perchance.org/ai-portrait-generator` is
-    a generator *built on* that plugin (portrait-focused prompts/UI),
-    not a standalone library — so we leverage the engine, not import
-    the page.
-  - Integration approach: implement a provider adapter that talks to the
-    Perchance endpoint (porting the plugin's minimal request shape) as
-    the default implementation. Do not vendor the whole plugin — its
-    client code is coupled to Perchance's servers.
-  - Caveats: free hosted service with no SLA and no official external
-    API guarantee (community/MCP wrappers exist); image terms follow the
-    Stable Diffusion license that Perchance applies. Acceptable for a
-    default; the adapter interface exists precisely so another provider
-    (paid API, local Stable Diffusion) can replace it without touching
-    game state.
+    - `perchance.org/text-to-image-plugin` is a client-side plugin whose
+      engine is Perchance's hosted image-generation endpoint
+      (`image-generation.perchance.org/api/generate`, Stable Diffusion
+      based, free, no API key). `perchance.org/ai-portrait-generator` is
+      a generator _built on_ that plugin (portrait-focused prompts/UI),
+      not a standalone library — so we leverage the engine, not import
+      the page.
+    - Integration approach: implement a provider adapter that talks to the
+      Perchance endpoint (porting the plugin's minimal request shape) as
+      the default implementation. Do not vendor the whole plugin — its
+      client code is coupled to Perchance's servers.
+    - Caveats: free hosted service with no SLA and no official external
+      API guarantee (community/MCP wrappers exist); image terms follow the
+      Stable Diffusion license that Perchance applies. Acceptable for a
+      default; the adapter interface exists precisely so another provider
+      (paid API, local Stable Diffusion) can replace it without touching
+      game state.
 - **Game integration:** portrait/avatar prompts are composed from the
   character record (§4): long appearance description + typical attire +
   an art-style setting. Generated images are stored through the avatar
@@ -1895,130 +1895,130 @@ path / § ref. Every W entry's apply path runs through the §8.2
 contract; R entries state the query surface they read.
 
 - **Calendar & events (§3.4–§3.6).**
-  - `calendar_read_date` — R — current in-game date, formatted per the
-    calendar module's handle surface (§3.4).
-  - `event_list_for_day` — R — chronicle events for any day/scope via
-    the `(day, scope, type)` index (§3.5).
-  - `event_history_query` — R — cross-day history queries ("what
-    happened on day N in scope S", "events of type T this week")
-    (§3.5).
-  - `event_schedule_inspect` — R — planned events with scheduling
-    fields, prerequisites, resource requirements (§3.6).
-  - `event_create` — W — create a scheduled `event.*` record (flags,
-    module date, scope anchor); validated apply: §1.2 grammar +
-    dangling-ID resolution; chronicle event (§3.5).
-  - `event_set_flags` — W — set player-agreed/undecided/world/hidden
-    flags; apply: flag update on the event record + chronicle event;
-    hidden maps to the §1.6 visibility tag (§3.5).
-  - `event_reschedule` — W — change `scheduled_date`/`window`; apply:
-    §3.6 scheduling fields as a chronicle event.
+    - `calendar_read_date` — R — current in-game date, formatted per the
+      calendar module's handle surface (§3.4).
+    - `event_list_for_day` — R — chronicle events for any day/scope via
+      the `(day, scope, type)` index (§3.5).
+    - `event_history_query` — R — cross-day history queries ("what
+      happened on day N in scope S", "events of type T this week")
+      (§3.5).
+    - `event_schedule_inspect` — R — planned events with scheduling
+      fields, prerequisites, resource requirements (§3.6).
+    - `event_create` — W — create a scheduled `event.*` record (flags,
+      module date, scope anchor); validated apply: §1.2 grammar +
+      dangling-ID resolution; chronicle event (§3.5).
+    - `event_set_flags` — W — set player-agreed/undecided/world/hidden
+      flags; apply: flag update on the event record + chronicle event;
+      hidden maps to the §1.6 visibility tag (§3.5).
+    - `event_reschedule` — W — change `scheduled_date`/`window`; apply:
+      §3.6 scheduling fields as a chronicle event.
 - **Rules & checks (§3.2).**
-  - `rule_fetch_applicable` — R — fetch rule modules/checks applicable
-    to the current context (§3.2).
-  - `check_perform` — W — perform a check under a `rule.check.*`
-    record; code owns dice and stat state; apply: result recorded as a
-    chronicle event (§3.2).
-  - `tracker_read` — R — hard-stat tracker values keyed by
-    `rule.tracker.*` IDs (§3.2, §4.1).
-  - `tracker_update` — W — propose a tracked-stat change; apply:
-    code-owned stat state update + chronicle event (§3.2).
+    - `rule_fetch_applicable` — R — fetch rule modules/checks applicable
+      to the current context (§3.2).
+    - `check_perform` — W — perform a check under a `rule.check.*`
+      record; code owns dice and stat state; apply: result recorded as a
+      chronicle event (§3.2).
+    - `tracker_read` — R — hard-stat tracker values keyed by
+      `rule.tracker.*` IDs (§3.2, §4.1).
+    - `tracker_update` — W — propose a tracked-stat change; apply:
+      code-owned stat state update + chronicle event (§3.2).
 - **Lore (§3.1).**
-  - `lore_query` — R — static + evolving lore records by ID/topic/
-    scope anchor; visibility-filtered (§1.6) (§3.1).
-  - `lore_propose_edit` — W — GM-directed edit to the static tier or
-    an evolving-tier record; apply: chronicle event, atomic with its
-    state change (§3.1).
+    - `lore_query` — R — static + evolving lore records by ID/topic/
+      scope anchor; visibility-filtered (§1.6) (§3.1).
+    - `lore_propose_edit` — W — GM-directed edit to the static tier or
+      an evolving-tier record; apply: chronicle event, atomic with its
+      state change (§3.1).
 - **Locations & scopes (§3.3).**
-  - `scope_query` — R — scope kinds/instances, "everything in scope X"
-    as indexed lookups (§3.3).
-  - `scope_travel_check` — R — evaluate travel gates/conditions/costs
-    from `rule.*` records against scope state; code evaluates, rules
-    declare (§3.3).
+    - `scope_query` — R — scope kinds/instances, "everything in scope X"
+      as indexed lookups (§3.3).
+    - `scope_travel_check` — R — evaluate travel gates/conditions/costs
+      from `rule.*` records against scope state; code evaluates, rules
+      declare (§3.3).
 
 - **Characters (§4).**
-  - `char_query` — R — character records and field groups (§4.1);
-    visibility-filtered on GM-only fields/secrets (§1.6).
-  - `char_state_update` — W — location/health/status-flag changes;
-    apply: chronicle event, one committed unit (§4.1).
-  - `char_appearance_update` — W — short/long appearance, current
-    outfit; apply: chronicle event; long form feeds §8.1 image-gen
-    prompts (§4.1).
-  - `char_motivation_update` — W — motivation/goal changes driving
-    simulation behavior; apply: chronicle event (§4.1, §7).
-  - `edge_query` — R — relationship edges and derived views (family
-    trees, diplomacy webs) via recursive CTEs over the edge table
-    (§4.2, §6.3).
-  - `edge_upsert_retire` — W — create/update/retire typed `rel.edge.*`
-    records (kind, strength, direction); apply: chronicle events,
-    retirement tombstoned (§4.2, §1.8).
+    - `char_query` — R — character records and field groups (§4.1);
+      visibility-filtered on GM-only fields/secrets (§1.6).
+    - `char_state_update` — W — location/health/status-flag changes;
+      apply: chronicle event, one committed unit (§4.1).
+    - `char_appearance_update` — W — short/long appearance, current
+      outfit; apply: chronicle event; long form feeds §8.1 image-gen
+      prompts (§4.1).
+    - `char_motivation_update` — W — motivation/goal changes driving
+      simulation behavior; apply: chronicle event (§4.1, §7).
+    - `edge_query` — R — relationship edges and derived views (family
+      trees, diplomacy webs) via recursive CTEs over the edge table
+      (§4.2, §6.3).
+    - `edge_upsert_retire` — W — create/update/retire typed `rel.edge.*`
+      records (kind, strength, direction); apply: chronicle events,
+      retirement tombstoned (§4.2, §1.8).
 - **Organizations (§4.3).**
-  - `org_query` — R — org records, membership lists, cohesion level
-    (§4.3).
-  - `org_cohesion_update` — W — propose cohesion input/output changes;
-    apply: chronicle event; computation mapping stays simulation-side
-    (§4.3, §7).
+    - `org_query` — R — org records, membership lists, cohesion level
+      (§4.3).
+    - `org_cohesion_update` — W — propose cohesion input/output changes;
+      apply: chronicle event; computation mapping stays simulation-side
+      (§4.3, §7).
 - **Inventory (§4.4).**
-  - `inventory_query` — R — owned items by owner/scope; catalog-entry
-    lookup by `item.catalog.*` ID (§4.4).
-  - `item_transfer` — W — acquisition, consumption, transfer, loss;
-    apply: chronicle event updating quantity/owner/location; code owns
-    resource state (§4.4).
+    - `inventory_query` — R — owned items by owner/scope; catalog-entry
+      lookup by `item.catalog.*` ID (§4.4).
+    - `item_transfer` — W — acquisition, consumption, transfer, loss;
+      apply: chronicle event updating quantity/owner/location; code owns
+      resource state (§4.4).
 - **Narrative (§5).**
-  - `arc_query` — R — arc status/stakes/participants/linked events
-    (§5.1); visibility-filtered (§1.6).
-  - `arc_status_update` — W — arc status transitions (proposed →
-    active → resolved/abandoned); apply: chronicle event (§5.1).
-  - `thread_query` — R — threads, derived clock `filled` values,
-    deadline status vs the current in-game date (§5.2).
-  - `thread_progress` — W — advance a thread's clock; apply: append a
-    `thread.progress` increment event (corrections are compensating
-    events, never rewrites); `filled` stays a derived projection
-    (§5.2).
-  - `belief_query` — R — belief records by holder/subject/stance
-    (§5.3); believed-by views resolve pointers (§4.2).
-  - `belief_disclose` — W — append-only disclosure event naming holder,
-    subject, recipient; apply: chronicle event + belief records
-    (§5.3).
-  - `rep_query` — R — rep records by (holder, faction) with standing
-    projection (§5.4).
-  - `rep_adjust` — W — standing delta with evidence; apply: chronicle
-    event; standing is a derived projection (§5.4).
+    - `arc_query` — R — arc status/stakes/participants/linked events
+      (§5.1); visibility-filtered (§1.6).
+    - `arc_status_update` — W — arc status transitions (proposed →
+      active → resolved/abandoned); apply: chronicle event (§5.1).
+    - `thread_query` — R — threads, derived clock `filled` values,
+      deadline status vs the current in-game date (§5.2).
+    - `thread_progress` — W — advance a thread's clock; apply: append a
+      `thread.progress` increment event (corrections are compensating
+      events, never rewrites); `filled` stays a derived projection
+      (§5.2).
+    - `belief_query` — R — belief records by holder/subject/stance
+      (§5.3); believed-by views resolve pointers (§4.2).
+    - `belief_disclose` — W — append-only disclosure event naming holder,
+      subject, recipient; apply: chronicle event + belief records
+      (§5.3).
+    - `rep_query` — R — rep records by (holder, faction) with standing
+      projection (§5.4).
+    - `rep_adjust` — W — standing delta with evidence; apply: chronicle
+      event; standing is a derived projection (§5.4).
 
 - **Memory & recall (§6.4/§6.5).**
-  - `memory_recall` — R — semantic (embedding-similarity) recall over
-    episodic history and fixed knowledge; scene-biased retrieval
-    (§6.4).
-  - `memory_tier_query` — R — tier records: turn summaries, scene/arc
-    digests, distilled snapshots (§6.5).
-  - `memory_drill_down` — R — walk a summary record's provenance links
-    back to source chronicle ids (§6.5).
+    - `memory_recall` — R — semantic (embedding-similarity) recall over
+      episodic history and fixed knowledge; scene-biased retrieval
+      (§6.4).
+    - `memory_tier_query` — R — tier records: turn summaries, scene/arc
+      digests, distilled snapshots (§6.5).
+    - `memory_drill_down` — R — walk a summary record's provenance links
+      back to source chronicle ids (§6.5).
 - **Saves & versioning (§1.7, §7.4).**
-  - `save_list_checkpoints` — R — list `save.checkpoint.*` refs (per-
-    day pass checkpoints) and tags (§1.7, §7.4).
-  - `save_tag` — W — create a `save.tag.<slug>` named immutable ref at
-    a checkpoint; apply: ref record validated against the §1.2/§1.7
-    ref grammar.
-  - `save_branch` — W — fork a `save.branch.<slug>` what-if ref at a
-    day/chapter checkpoint; apply: ref record under the §1.7 ref
-    grammar (§7.4).
-  - `save_rewind` — W — move a ref back to a checkpoint + idempotent
-    replay of the divergent event range; apply: §9.2 recovery path
-    (§1.7).
-  - `save_regenerate` — W — bad-observation branch: discard a journaled
-    model output and re-invoke; apply: §9.2.
+    - `save_list_checkpoints` — R — list `save.checkpoint.*` refs (per-
+      day pass checkpoints) and tags (§1.7, §7.4).
+    - `save_tag` — W — create a `save.tag.<slug>` named immutable ref at
+      a checkpoint; apply: ref record validated against the §1.2/§1.7
+      ref grammar.
+    - `save_branch` — W — fork a `save.branch.<slug>` what-if ref at a
+      day/chapter checkpoint; apply: ref record under the §1.7 ref
+      grammar (§7.4).
+    - `save_rewind` — W — move a ref back to a checkpoint + idempotent
+      replay of the divergent event range; apply: §9.2 recovery path
+      (§1.7).
+    - `save_regenerate` — W — bad-observation branch: discard a journaled
+      model output and re-invoke; apply: §9.2.
 - **Pipeline & prompts (§6.1/§6.2/§6.7).**
-  - Per-turn summary + scene-tracker extraction are pipeline stages
-    (§6.1), not GM-proposed writes: each resolves its role → profile at
-    stage run (§6.7) and commits within the pass checkpoint (§9.2);
-    the scene-tracker schema versions with saves (§6.1, §6.3).
-  - `prompt_inspect` — R — itemized manifest of the assembled prompt:
-    layer/block, source ids, token usage, exactly as sent (§6.2,
-    §6.6).
-  - `prompt_config_select` — W — select/tune a prompt configuration
-    set within guardrails; apply: configuration record update,
-    versioned with the campaign (§6.2).
-  - `profile_query` — R — role → profile bindings and fallback
-    declarations (§6.7).
+    - Per-turn summary + scene-tracker extraction are pipeline stages
+      (§6.1), not GM-proposed writes: each resolves its role → profile at
+      stage run (§6.7) and commits within the pass checkpoint (§9.2);
+      the scene-tracker schema versions with saves (§6.1, §6.3).
+    - `prompt_inspect` — R — itemized manifest of the assembled prompt:
+      layer/block, source ids, token usage, exactly as sent (§6.2,
+      §6.6).
+    - `prompt_config_select` — W — select/tune a prompt configuration
+      set within guardrails; apply: configuration record update,
+      versioned with the campaign (§6.2).
+    - `profile_query` — R — role → profile bindings and fallback
+      declarations (§6.7).
 - **Image generation (§8.1).** No separate catalog entry — the
   image-generation module (§8.1) is invoked by the pipeline/UI, and
   portrait/avatar assignment follows the asset mechanism (§4.5).
@@ -2030,31 +2030,31 @@ contract: inspection controls are R; controls that start or settle
 state run on the §9 spine with their §-specified apply path.
 
 - **Simulation controls (§7.1/§7.2).**
-  - `tick_trigger` — start the day-rollover tick (or a multi-day
-    batched pass); the pass runs on the §9.1 spine with per-day
-    checkpoint refs (§7.1, §7.4).
-  - `tick_inspect` — R — pass lifecycle state (running/paused-for-
-    approval/failed/recovering/done, §9.1) and the post-tick report
-    (§7.1).
-  - `consistency_flag_resolve` — W — resolve residual inconsistencies
-    the reconcile stage flagged (§9.2 step 4) via a corrective
-    chronicle event; apply: the §9.2 reconcile path.
-  - `schedule_adjustment_review` — R — inspect proposed schedule
-    adjustments (broken prerequisites, §3.6); the GM applies or
-    rejects each through §7.2's propose → GM-applies flow.
+    - `tick_trigger` — start the day-rollover tick (or a multi-day
+      batched pass); the pass runs on the §9.1 spine with per-day
+      checkpoint refs (§7.1, §7.4).
+    - `tick_inspect` — R — pass lifecycle state (running/paused-for-
+      approval/failed/recovering/done, §9.1) and the post-tick report
+      (§7.1).
+    - `consistency_flag_resolve` — W — resolve residual inconsistencies
+      the reconcile stage flagged (§9.2 step 4) via a corrective
+      chronicle event; apply: the §9.2 reconcile path.
+    - `schedule_adjustment_review` — R — inspect proposed schedule
+      adjustments (broken prerequisites, §3.6); the GM applies or
+      rejects each through §7.2's propose → GM-applies flow.
 - **Chapter controls (§7.3).**
-  - `chapter_open` — W — open a chapter: the chronicle range between
-    two close boundaries begins; apply: chapter record + arc membership
-    as chronicle events (§7.3, §5.1 seam).
-  - `chapter_close` — W — manual close (or player-confirmed auto-
-    suggestion); apply: distills history, sets arc `chapter.*` refs,
-    emits the close chronicle event, and exposes the chapter-close
-    tag handle (§7.3, §7.4).
-  - `chapter_distill` — W — run the distillation pass over a closed
-    range (daily digests → chapter distillate → campaign bible);
-    apply: §6.5 tier transitions as §9.1 stages (§7.3).
-  - `checkpoint_list` — R — list save refs at chapter/day boundaries
-    (delegates to `save_list_checkpoints`, §8.3) (§7.4).
+    - `chapter_open` — W — open a chapter: the chronicle range between
+      two close boundaries begins; apply: chapter record + arc membership
+      as chronicle events (§7.3, §5.1 seam).
+    - `chapter_close` — W — manual close (or player-confirmed auto-
+      suggestion); apply: distills history, sets arc `chapter.*` refs,
+      emits the close chronicle event, and exposes the chapter-close
+      tag handle (§7.3, §7.4).
+    - `chapter_distill` — W — run the distillation pass over a closed
+      range (daily digests → chapter distillate → campaign bible);
+      apply: §6.5 tier transitions as §9.1 stages (§7.3).
+    - `checkpoint_list` — R — list save refs at chapter/day boundaries
+      (delegates to `save_list_checkpoints`, §8.3) (§7.4).
 
 ## 9. Orchestration: pipeline spine & recovery
 
@@ -2098,20 +2098,20 @@ Recovery is one executed, shared path — not a per-flow convention:
    physically never deleted; immutability is a hard invariant, and failed
    passes simply never commit; spike-verified crash/rollback semantics).
    The git-flavored vocabulary is the user-facing surface over this
-   mechanism: *staged* = the SQL transaction + DoltLite staging,
-   *committed* = `dolt_commit`, *rewind* = move back to a checkpoint ref
-   + replay chronicle from position, *fork* = branch ref at a checkpoint,
-   *regenerate* = bad-observation branch (discard + re-invoke). Replay
-   identity keys on content hashes (table hashes), never DoltLite commit
-   hashes (nondeterministic). Forward navigation is idempotent replay of
-   the divergent event range (§9.1 determinism). On failure a
-   shared `recover` helper restores the checkpoint and re-runs the pass
-   deterministically from the chronicle with journal re-injection.
+   mechanism: _staged_ = the SQL transaction + DoltLite staging,
+   _committed_ = `dolt_commit`, _rewind_ = move back to a checkpoint ref
+    - replay chronicle from position, _fork_ = branch ref at a checkpoint,
+      _regenerate_ = bad-observation branch (discard + re-invoke). Replay
+      identity keys on content hashes (table hashes), never DoltLite commit
+      hashes (nondeterministic). Forward navigation is idempotent replay of
+      the divergent event range (§9.1 determinism). On failure a
+      shared `recover` helper restores the checkpoint and re-runs the pass
+      deterministically from the chronicle with journal re-injection.
 3. **Journal re-injection.** Model outputs are journaled as observations
    (`{pass_id, step_seq, profile_id, input_hash, output, model, timestamp}`,
    append-only sidecar at the shared `journal/` root (§1.3)); replay re-injects recorded outputs
    instead of re-invoking models. Because replay would otherwise re-inject
-   a journaled *bad* output verbatim, passes also carry an explicit
+   a journaled _bad_ output verbatim, passes also carry an explicit
    **bad-observation branch**: discard the observation and re-invoke, or
    the GM resolves via a corrective event.
 4. **Reconcile.** Protected lists (player-agreed events, PC-owned state,
@@ -2133,7 +2133,7 @@ stacks, and incremental-computation rebuilds were evaluated as
 orchestration substrates and rejected (second source of truth; ops burden
 against the single-deployable-unit rule; shape mismatch; append-only
 inputs leave nothing to invalidate). The chronicle/journal design already
-*is* a journal/replay system — the spine only formalizes it. Research
+_is_ a journal/replay system — the spine only formalizes it. Research
 memos and the rejection rationale are summarized in the Decisions log
 (docs/architecture.md).
 
@@ -2199,8 +2199,7 @@ Open questions (tracked; resolved in tickets):
       spike confirmed atomic stage-then-commit, one-file storage for
       chronicle+state+graph+vec1, and working Rust integration; hand-
       rolled CAS-over-SQLite rejected (would rebuild versioning, diffing,
-      and vector storage by hand). T1 finalizes the concrete ref grammar
-      + how folder assets relate to refs.
+      and vector storage by hand). T1 finalizes the concrete ref grammar + how folder assets relate to refs.
 - [x] Chronicle schema & derived-state rebuild performance at millions of
       events — RESOLVED: incremental by design (user-confirmed 2026-12-11):
       event record {id=(pass_id,step_seq), day/date, scope, type, payload,
@@ -2330,23 +2329,23 @@ appendix records the reasoning.
 
 ### ST feature → our design mapping
 
-| SillyTavern input | Lesson | Where it lands |
-| --- | --- | --- |
-| Character card (desc, personality, scenario) | Always-in-context core definition, token-budget aware | Entity records + context assembly (§6) |
-| First message / alternate greetings | Opening defines style; variants as branch points | Campaign start message (§1–2) |
-| Example dialogue (mes_example) | Voice consistency via samples, evicted when full | Voice samples (§4) |
-| Character's Note / Author's Note | Depth-pinned persistent guidance | Prompt configurations injection positions (§6.2) |
-| Post-History Instructions | Final-instruction slot has high priority | §6.2 post-history slot |
-| World Info (keys, order, position, probability, inclusion groups, recursion) | Conditional, budgeted, ordered lore injection | Recall pipeline + context assembly (§6); activation config is an authoring input |
-| WI sources: global / character / persona / chat | Layered lore scopes | Baseline vs campaign vs per-entity lore |
-| Data Bank (resource docs) | Source documents backing lore | Resolved: no separate layer — database choice makes whole-document retrieval inherent to existing pipeline (§6, §10) |
-| Prompt manager + itemization | Configurable prompt building; inspect what was sent | Prompt configurations + inspection (§6.2) |
-| Macros {{char}} {{user}} {{time}} {{date}}, {{roll}} | Template variables incl. calendar-derived | §6.2 slots; calendar module (§3) |
-| Variables getvar/setvar (local/global/character/chat scope) | Lightweight bookkeeping without schema churn | Resolved: existing resources cover it — no separate variable store (§10) |
-| Personas (name/desc/avatar/lore) | User-side identity object | PC/persona setup (§1–2) |
-| Avatars (card + persona) | Portrait per entity | Avatar system (§4) |
-| API presets / connection settings | Per-role model + parameter wiring | Model profiles (§6) |
-| Talkativeness / group-chat shaping | N/A — single GM, no multi-char auto-order | Not adopted |
+| SillyTavern input                                                            | Lesson                                                | Where it lands                                                                                                       |
+| ---------------------------------------------------------------------------- | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Character card (desc, personality, scenario)                                 | Always-in-context core definition, token-budget aware | Entity records + context assembly (§6)                                                                               |
+| First message / alternate greetings                                          | Opening defines style; variants as branch points      | Campaign start message (§1–2)                                                                                        |
+| Example dialogue (mes_example)                                               | Voice consistency via samples, evicted when full      | Voice samples (§4)                                                                                                   |
+| Character's Note / Author's Note                                             | Depth-pinned persistent guidance                      | Prompt configurations injection positions (§6.2)                                                                     |
+| Post-History Instructions                                                    | Final-instruction slot has high priority              | §6.2 post-history slot                                                                                               |
+| World Info (keys, order, position, probability, inclusion groups, recursion) | Conditional, budgeted, ordered lore injection         | Recall pipeline + context assembly (§6); activation config is an authoring input                                     |
+| WI sources: global / character / persona / chat                              | Layered lore scopes                                   | Baseline vs campaign vs per-entity lore                                                                              |
+| Data Bank (resource docs)                                                    | Source documents backing lore                         | Resolved: no separate layer — database choice makes whole-document retrieval inherent to existing pipeline (§6, §10) |
+| Prompt manager + itemization                                                 | Configurable prompt building; inspect what was sent   | Prompt configurations + inspection (§6.2)                                                                            |
+| Macros {{char}} {{user}} {{time}} {{date}}, {{roll}}                         | Template variables incl. calendar-derived             | §6.2 slots; calendar module (§3)                                                                                     |
+| Variables getvar/setvar (local/global/character/chat scope)                  | Lightweight bookkeeping without schema churn          | Resolved: existing resources cover it — no separate variable store (§10)                                             |
+| Personas (name/desc/avatar/lore)                                             | User-side identity object                             | PC/persona setup (§1–2)                                                                                              |
+| Avatars (card + persona)                                                     | Portrait per entity                                   | Avatar system (§4)                                                                                                   |
+| API presets / connection settings                                            | Per-role model + parameter wiring                     | Model profiles (§6)                                                                                                  |
+| Talkativeness / group-chat shaping                                           | N/A — single GM, no multi-char auto-order             | Not adopted                                                                                                          |
 
 ### Gaps this analysis closed
 

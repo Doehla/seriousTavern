@@ -29,7 +29,11 @@ process, see [workflow.md](workflow.md).
   cut off `main`, per-story manifest rows, story-scoped checkpoint
   refs; `assets/` + `journal/` are shared content-hash-keyed roots.
   No HTTP surface yet — library-first; endpoints arrive with Phase 7
-  tooling.
+  tooling. Task 0004 (2026-12-12) added the `llm` module: `models.toml`
+  connection config (profiles + role wiring, atomic save-back), profile
+  registry with fallback chains, and the `LlmClient` wrapper over an
+  injectable transport (fake for tests/smoke, real HTTP) — library-first,
+  no pipeline consumer yet.
 
 ## Decisions
 
@@ -94,15 +98,15 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   reconcile against protected-list invariants. Adopted after two research
   memos comparing workflow engines, actors, tower middleware, statecharts,
   ACID-only, and salsa-style incremental computation; core insight: the
-  chronicle/folder design already *is* a journal/replay system, the spine
+  chronicle/folder design already _is_ a journal/replay system, the spine
   only formalizes it. Detail in [game_system.md](game_system.md) §9.
 
 - **2026-12-11 — Versioning vocabulary & checkpoint mechanics**
   (game_system.md §1–2, §9.2). Git-flavored vocabulary becomes the
-  user-facing surface for state versioning: *staged*/*committed* are
-  defined as the §9.2 stage-then-commit mechanism, *tag* = a save (named
-  immutable ref to a checkpoint), *branch* = what-if fork, *rewind* /
-  *regenerate* = §9 recovery operations; forward navigation = idempotent
+  user-facing surface for state versioning: _staged_/_committed_ are
+  defined as the §9.2 stage-then-commit mechanism, _tag_ = a save (named
+  immutable ref to a checkpoint), _branch_ = what-if fork, _rewind_ /
+  _regenerate_ = §9 recovery operations; forward navigation = idempotent
   replay of the divergent event range. Checkpoint mechanics: **DoltLite** — a version-controlled SQLite fork —
   holds chronicle + derived state + graph + vec1 embeddings in one prolly
   file with native atomic stage-then-commit, tags, and branches (adopted
@@ -215,6 +219,33 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   Regeneration (user decision 2026-12-12): commit after each turn
   finishes; regenerate = roll back one step (`dolt_reset --hard`) +
   re-invoke — turn-pipeline territory (§9.2), deferred to T5+.
+- **2026-12-12 — LLM connection config & client layer** (task 0004;
+  game_system.md §6.7 amended, user decisions). New app-level
+  `models.toml` (TOML, `toml` 0.8 crate — serde-native and small;
+  hand-rolling a TOML writer for atomic save-back is not worth it):
+  `[profiles.<name>]` records (base_url, model, wire format,
+  `api_key_env`, generation params, source class, optional fallback)
+    - `[roles]` role→profile wiring for the §6.7 roles. Discovery
+      extends the existing layering: `--models-config` CLI >
+      `ST_MODELS_CONFIG` env > `models.toml` beside the executable;
+      `Settings` stays flat, LLM config loads separately at startup.
+      Secrets policy: keys are env _references_ only, never inline (§6.7);
+      unset/empty ⇒ no auth header, never an error (local servers need no
+      key). Wire formats v1: OpenAI-compatible chat completions, text
+      completions, embeddings. Transport seam: `Transport` trait with fake
+      (tests/smoke) + real (`reqwest` 0.12, `default-features = false`,
+      features `json` + `rustls-tls` — rustls keeps the single-bundled-
+      executable goal free of OpenSSL system deps; recorded per the
+      heavy-dependency rule) impls; async WITHOUT `async-trait` (no repo
+      precedent — trait methods return a manual `BoxFuture`, impls
+      `Box::pin(async move {…})`). The `LlmClient` wrapper is injected into
+      pipeline/stage code as an argument (never constructed inside), so
+      fakes and real calls travel the same entry (user guidance). Fallback
+      chains live on profiles and are walked by the wrapper (first success
+      wins; all-fail → named `AllCandidatesFailed`). Save-back is a library
+      API (`save_atomic`: canonical rewrite via temp + fsync + rename;
+      comments not preserved) + smoke example; HTTP/UI save arrives with
+      the frontend phase.
 
 ## Open questions
 
@@ -222,5 +253,9 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   independent stores bootstrapped from identical inputs produce different
   commit hashes (engine-level `/dev/urandom` in doltlite's VFS; verified
   empirically during 0003-T3 QA). Consequence: never use commit hashes for
-  cross-store equality or dedupe — only for identity *within* one store.
+  cross-store equality or dedupe — only for identity _within_ one store.
+- HTTP timeout/retry policy: `HttpTransport` runs with reqwest defaults
+  (no timeout) — fine for the manual smoke path, but the pipeline phase
+  must add a timeout policy (and decide retry vs fallback-chain-only)
+  before LLM calls ride the turn pipeline.
   (New questions land here.)

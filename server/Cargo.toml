@@ -10,9 +10,15 @@ axum = "0.8"
 doltlite = "=0.51.19"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Outbound HTTP for the LLM client (task 0004 T4, §6.7): JSON + rustls
+# (no openssl); minimal feature set. Rationale in docs/architecture.md.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # Content-hash keying for immutable campaign assets (§1.3, T6 OQ-3):
 # small pure-Rust SHA-256; decision recorded in docs/architecture.md.
 sha2 = "0.10"
+# LLM model-config file (models.toml, game_system.md §6.7; task 0004):
+# serde-backed TOML parse/serialize; rationale in docs/architecture.md.
+toml = "0.8"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tower-http = { version = "0.6", features = ["fs"] }
 
