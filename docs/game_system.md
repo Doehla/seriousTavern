@@ -538,14 +538,16 @@ Recovery is one executed, shared path — not a per-flow convention:
 
 1. **ACID commit barrier.** A pass's database-side effects commit in a
    transaction; an in-flight failure aborts cleanly (first line).
-2. **Checkpoint + truncate.** Every pass declares its checkpoint
-   (campaign folder + chronicle position). On failure a shared `recover`
-   helper restores the folder, removes uncommitted events past the
-   checkpoint (the chronicle is *logically* append-only; physical cleanup
-   semantics — delete-uncommitted vs stage-then-commit — are a T1
-   decision), and re-runs the pass deterministically from the chronicle.
+2. **Checkpoint + stage-then-commit.** Every pass declares its checkpoint
+   (campaign folder + chronicle position). Events are staged in a SQLite
+   transaction and committed atomically at the phase barrier (user-confirmed
+   2026-12-11 — the chronicle is physically never deleted; immutability is
+   a hard invariant, and failed passes simply never commit). On failure a
+   shared `recover` helper restores the checkpoint and re-runs the pass
+   deterministically from the chronicle with journal re-injection.
 3. **Journal re-injection.** Model outputs are journaled as observations
-   (input hash, output, profile id); replay re-injects recorded outputs
+   (`{pass_id, step_seq, profile_id, input_hash, output, model, timestamp}`,
+   append-only sidecar in the campaign folder); replay re-injects recorded outputs
    instead of re-invoking models. Because replay would otherwise re-inject
    a journaled *bad* output verbatim, passes also carry an explicit
    **bad-observation branch**: discard the observation and re-invoke, or
@@ -600,8 +602,15 @@ Open questions (tracked; resolved in tickets):
       (user-confirmed 2026-12-11, §1–2); exact grammar + validation
       finalized in T1.
 - [ ] Checkpoint/snapshot mechanics for materialized campaign folders (T1)
-- [ ] Chronicle schema & derived-state rebuild performance at millions of
-      events (T1)
+      — user proposed git-style staged points (rollback + forward
+      navigation, AI-output regeneration); research in progress
+      (docs/tasks/research-git-style-state.md).
+- [x] Chronicle schema & derived-state rebuild performance at millions of
+      events — RESOLVED: incremental by design (user-confirmed 2026-12-11):
+      event record {id=(pass_id,step_seq), day/date, scope, type, payload,
+      visibility, provenance}, indexed (day,scope,type); derived state
+      rebuilds from last checkpoint + later events; full replay is a last
+      resort, not an operating mode.
 - [x] Campaign variable store (ST getvar/setvar lesson) — RESOLVED: not
       needed; existing resources already cover it (chronicle events,
       authoritative state, entity records). No separate variable store.
@@ -611,7 +620,11 @@ Open questions (tracked; resolved in tickets):
       the capability a Data Bank offers — is covered inherently by the
       existing retrieval pipeline (semantic lookup over lore/chronicle/
       state), packaged up from there. See the note in §6.
-- [ ] Calendar module handle surface & default implementation (T2)
+- [x] Calendar module handle surface & default implementation — RESOLVED:
+      standard surface as-is (user-confirmed 2026-12-11): structure
+      declaration, date arithmetic, day-rollover detection, formatting,
+      data-driven festival hooks; default implementation 7-day week /
+      12-month (§3).
 - [x] Graph store for relationship queries — RESOLVED: SqliteGraph, a
       lightweight SQLite-backed graph layer (recursive CTEs/views);
       relationship data lives in the character records (§4/§6).
@@ -623,11 +636,17 @@ Open questions (tracked; resolved in tickets):
       (user-confirmed 2026-12-11, §7.1) incl. multi-day batching.
 - [x] Tick replay mechanics — RESOLVED: subsumed by §9 (chronicle-
       checkpoint replay + journal re-injection + bad-observation branch).
-- [ ] Pass journal / LLM observation record shape (input hash, output,
-      profile id) & bad-observation handling (T1)
-- [ ] Chronicle truncation semantics for failed passes: delete-
-      uncommitted vs stage-then-commit (T1)
-- [ ] Checkpoint granularity for multi-day batched passes (T6)
+- [x] Pass journal / LLM observation record shape — RESOLVED: folder
+      sidecar + re-invoke adopted (user-confirmed 2026-12-11): append-only
+      journal {pass_id, step_seq, profile_id, input_hash, output, model,
+      timestamp} in the campaign folder (snapshotted with saves, prunable
+      once superseded); bad observation default = discard + re-invoke, GM
+      corrective event when load-bearing.
+- [x] Chronicle truncation semantics for failed passes — RESOLVED:
+      stage-then-commit adopted (user-confirmed 2026-12-11, §9.2);
+      git-style tooling may complement (research in progress).
+- [ ] Checkpoint granularity for multi-day batched passes (T6) — pending
+      git-style staging research.
 - [x] Chapter auto-suggest heuristics — RESOLVED: hybrid, scoped to
       longer arcs with natural seams, not scene/day scale (§7.3).
 - [x] Protected-list categories — RESOLVED: player-agreed events,
