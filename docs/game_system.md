@@ -57,12 +57,15 @@ Settled direction:
     vocabulary): a checkpoint is a campaign-folder snapshot + chronicle
     position; a **save (tag)** is a named, immutable ref to a checkpoint —
     chapter closes auto-tag; a **what-if branch** is a named ref that
-    forks at a checkpoint and continues independently. Folder snapshots
-    are content-addressed in SQLite (hash → bytes) so refs are cheap and
-    unchanged files dedupe; the chronicle stays the single authoritative
-    log (no second source of truth). DoltLite (version-controlled SQLite
-    fork) is under verification as a possible native implementation;
-    CAS-over-SQLite is the fallback — spike result revises this item.
+    forks at a checkpoint and continues independently. Mechanism (adopted
+    2026-12-11 after verification spike): **DoltLite** — a version-
+    controlled SQLite fork — holds chronicle, derived state, graph, and
+    embeddings in one file with native atomic stage-then-commit, tags,
+    and branches; the chronicle stays the single authoritative log (no
+    second source of truth). Replay/identity key on content hashes
+    (table hashes), never DoltLite commit hashes (nondeterministic);
+    T1 finalizes how folder assets (avatars, voice samples, journal
+    sidecars) relate to refs.
 - **Campaign creation inputs:** creating a campaign assembles it from
   baseline + player choices: baseline selection (provenance recorded),
   scope/setting declarations, player character (persona) setup, avatar
@@ -197,12 +200,18 @@ materialized campaign folders, chronicle schema, migration mechanics.
 
 ## 6. Runtime & memory (T5 — design pending)
 
-- **Store selection matrix:** per data type — SQLite (authoritative
-  state), vector store (recall over millions of chat points), **SqliteGraph**
-  (lightweight SQLite-backed graph layer for relationship traversal —
-  recursive CTEs/views; user-confirmed 2026-12-11; relationship data
-  itself lives in the character records, §4), derived views — each choice
-  justified.
+- **Store selection matrix:** per data type — **DoltLite** (adopted
+  2026-12-11 after verification spike): one versioned file holds
+  authoritative state, chronicle, graph tables, and embeddings — single
+  write path, atomic stage-then-commit across all of it; **vec1**
+  (DoltLite's built-in vector index) replaces a separate vector store,
+  so embeddings get versioning/rollback for free (flat index suffices
+  below ~512 vectors); **SqliteGraph** (lightweight SQLite-backed graph
+  layer for relationship traversal — recursive CTEs/views; user-
+  confirmed 2026-12-11; relationship data itself lives in the character
+  records, §4) runs as plain SQL over DoltLite; derived views — each
+  choice justified by T5. Stock-SQLite interop via ATTACH stays
+  read-mostly (one write txn touches one file-backed DB).
 - **Database-choice note (Data Bank lesson):** when selecting the
   database/stores (T5), ensure whole-document-style retrieval — what ST's
   Data Bank offers (querying large reference material on demand) — is
@@ -547,17 +556,20 @@ Recovery is one executed, shared path — not a per-flow convention:
 1. **ACID commit barrier.** A pass's database-side effects commit in a
    transaction; an in-flight failure aborts cleanly (first line).
 2. **Checkpoint + stage-then-commit.** Every pass declares its checkpoint
-   (campaign folder + chronicle position). Events are staged in a SQLite
-   transaction and committed atomically at the phase barrier (user-confirmed
-   2026-12-11 — the chronicle is physically never deleted; immutability is
-   a hard invariant, and failed passes simply never commit). The
-   git-flavored vocabulary is the user-facing surface over this
-   mechanism: *staged* = the SQLite transaction, *committed* = the
-   atomic barrier below, *rewind* = restore checkpoint + replay
-   chronicle from position, *fork* = branch ref at a checkpoint,
-   *regenerate* = bad-observation branch (discard + re-invoke).
-   Forward navigation is idempotent replay of the divergent event
-   range (§9.1 determinism). On failure a
+   (a DoltLite ref over the campaign store). Events are staged in a SQL
+   transaction and committed atomically at the phase barrier via
+   DoltLite's native `dolt_add` + `dolt_commit`, which commits data and
+   version together (user-confirmed 2026-12-11 — the chronicle is
+   physically never deleted; immutability is a hard invariant, and failed
+   passes simply never commit; spike-verified crash/rollback semantics).
+   The git-flavored vocabulary is the user-facing surface over this
+   mechanism: *staged* = the SQL transaction + DoltLite staging,
+   *committed* = `dolt_commit`, *rewind* = move back to a checkpoint ref
+   + replay chronicle from position, *fork* = branch ref at a checkpoint,
+   *regenerate* = bad-observation branch (discard + re-invoke). Replay
+   identity keys on content hashes (table hashes), never DoltLite commit
+   hashes (nondeterministic). Forward navigation is idempotent replay of
+   the divergent event range (§9.1 determinism). On failure a
    shared `recover` helper restores the checkpoint and re-runs the pass
    deterministically from the chronicle with journal re-injection.
 3. **Journal re-injection.** Model outputs are journaled as observations
@@ -617,14 +629,16 @@ Open questions (tracked; resolved in tickets):
       (user-confirmed 2026-12-11, §1–2); exact grammar + validation
       finalized in T1.
 - [x] Checkpoint/snapshot mechanics for materialized campaign folders —
-      RESOLVED (research verdict 2026-12-11): git-flavored vocabulary
-      (staged/committed/tag/branch/rewind/fork/regenerate) over the §9.2
-      stage-then-commit mechanism; saves = named immutable tags; what-if =
-      branch refs; folder snapshots content-addressed in SQLite (CAS) so
-      refs are cheap and unchanged files dedupe. DoltLite (version-
-      controlled SQLite fork) under verification spike as possible native
-      implementation; T1 finalizes CAS table shape + ref grammar (or the
-      DoltLite equivalent) after the spike.
+      RESOLVED (research verdict + DoltLite spike, 2026-12-11): git-
+      flavored vocabulary (staged/committed/tag/branch/rewind/fork/
+      regenerate) over the §9.2 stage-then-commit mechanism; saves =
+      named immutable tags; what-if = branch refs. Mechanism: DoltLite
+      (version-controlled SQLite fork) — adopted after a verification
+      spike confirmed atomic stage-then-commit, one-file storage for
+      chronicle+state+graph+vec1, and working Rust integration; hand-
+      rolled CAS-over-SQLite rejected (would rebuild versioning, diffing,
+      and vector storage by hand). T1 finalizes the concrete ref grammar
+      + how folder assets relate to refs.
 - [x] Chronicle schema & derived-state rebuild performance at millions of
       events — RESOLVED: incremental by design (user-confirmed 2026-12-11):
       event record {id=(pass_id,step_seq), day/date, scope, type, payload,
@@ -663,8 +677,9 @@ Open questions (tracked; resolved in tickets):
       once superseded); bad observation default = discard + re-invoke, GM
       corrective event when load-bearing.
 - [x] Chronicle truncation semantics for failed passes — RESOLVED:
-      stage-then-commit adopted (user-confirmed 2026-12-11, §9.2);
-      git-style tooling may complement (research in progress).
+      stage-then-commit adopted (user-confirmed 2026-12-11, §9.2) —
+      DoltLite-native via `dolt_commit` (failed passes never commit, so
+      nothing is truncated); git vocabulary is the user-facing surface.
 - [ ] Checkpoint granularity for multi-day batched passes (T6) — open;
       granularity decision must expose tag/branch handles at the chosen
       boundaries (per-day/per-phase; chapter close = tag).

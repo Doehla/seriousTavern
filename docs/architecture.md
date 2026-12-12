@@ -94,15 +94,23 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   defined as the §9.2 stage-then-commit mechanism, *tag* = a save (named
   immutable ref to a checkpoint), *branch* = what-if fork, *rewind* /
   *regenerate* = §9 recovery operations; forward navigation = idempotent
-  replay of the divergent event range. Checkpoint mechanics:
-  content-addressed folder snapshots in SQLite (hand-rolled CAS; hash →
-  bytes, named refs, unchanged files dedupe; snapshots only — never a
-  second authoritative store), zero new crates; imbl for O(1) in-memory
-  derived-state checkpoints. Real git as runtime storage rejected (git-
-  HEAD-vs-DB dual record, binary chronicle, dep weight); Dolt rejected
-  (Go engine, auto-commit granularity); DoltLite (beta SQLite fork with
-  native version control + built-in vec1) under verification spike —
-  CAS remains the fallback until the spike verdict.
+  replay of the divergent event range. Checkpoint mechanics: **DoltLite** — a version-controlled SQLite fork —
+  holds chronicle + derived state + graph + vec1 embeddings in one prolly
+  file with native atomic stage-then-commit, tags, and branches (adopted
+  2026-12-11 after verification spike: CONDITIONAL PASS); imbl retained
+  for O(1) in-memory derived-state roots. Real git as runtime storage
+  rejected (git-HEAD-vs-DB dual record, binary chronicle, dep weight);
+  Dolt rejected (Go engine, auto-commit granularity); hand-rolled CAS-
+  over-SQLite rejected as the native mechanism (would rebuild versioning,
+  diffing, and vector storage by hand — retained only as fallback). New
+  runtime dependency recorded per the heavy-dependency rule: official
+  dolthub crate (Apache-2.0, ~weekly releases), adopted for native
+  git-flavored versioning + built-in vec1 vector index. Adoption
+  conditions: replay/identity keyed on content hashes (DoltLite commit
+  hashes are nondeterministic); crate patched for the vec1 build flag
+  until upstream enables it; beta storage format v12 + single-writer
+  model accepted; ATTACH/stock-SQLite interop read-mostly (one write txn
+  = one file); ~1.6× durable-write cost — immaterial at turn volumes.
 
 ## Open questions
 
