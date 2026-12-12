@@ -2128,7 +2128,9 @@ dependencies.
 1. **Foundations (§1–2):** stable IDs (§1.2), materialized campaign
    lifecycle + creation inputs (§1.3–1.4), chronicle (§1.5), visibility
    (§1.6), DoltLite store + checkpoint mechanics (§1.7), migrations
-   (§1.8) — everything depends on it.
+   (§1.8), and the minimal §9 flow runner (§9.1–9.3 — pulled forward
+   from Phase 5 per user decision 2026-12-11; later phases extend it) —
+   everything depends on it.
 2. **World & lore (§3):** rule repository (§3.2), scope hierarchy
    (§3.3), calendar module (§3.4), events + scheduling data (§3.5–3.6);
    static lore rides §1.3 materialization. Depends on: foundations.
@@ -2143,8 +2145,9 @@ dependencies.
    pipeline (§6.1), prompt configurations (§6.2), recall/embeddings
    (§6.4), compression tiers (§6.5), context assembly (§6.6), profiles
    (§6.7). Depends on: §1.5/§1.7 + the record types to store and
-   recall; the §9 flow module lands with its first consumer here and is
-   shared infrastructure thereafter.
+   recall; the §9 flow module (landed minimal in Phase 1) gains its
+   first consumer here — the per-turn pipeline — plus journal
+   re-injection wiring; shared infrastructure thereafter.
 6. **Simulation & chapters (§7):** day-rollover tick (§7.1), schedule
    adjustments (§7.2), chapters (§7.3), per-day checkpointing (§7.4),
    LOD/budgets + anchoring + bookkeeping (§7.5–7.7). Depends on: all
