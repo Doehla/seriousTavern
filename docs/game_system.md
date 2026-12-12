@@ -1779,25 +1779,27 @@ store (§1.7), and all respect protected-list invariants (§7.1, §9.2).
   per the §1.2 extensibility clause — the mechanism `cal` (§3.4) and
   `pred`/`resclass` (§3.6) already use.
 
-## 8. Tooling surface (T7 — design pending)
+## 8. Tooling surface (T7 — complete)
 
-- AI-GM tool catalog per subsystem: read/query tools and propose-write
-  tools; every write goes through `request → validate → apply`.
-- Write paths reuse the pipeline spine's stage shape (§9):
-  `request → validate → apply` is itself a 3-step pipeline; the tool
-  catalog is designed on the same stage contract (T7).
-- Simulation controls: trigger/inspect tick, resolve consistency flags,
-  review proposed schedule adjustments.
-- Chapter controls: open/close/distill, list checkpoints.
-- Calendar/rule tools: fetch rules, perform checks under rules, hard-stat
-  trackers feeding checks; query events for any day.
-- Per-turn pipeline stages (summary + scene-tracker extraction) wired to
-  model profiles; scene-tracker schema versioned with saves; default
-  scene-tracker schema embedded (§6.1) with UI-selectable schema
-  configuration.
+The AI-GM tool surface: a tool catalog per subsystem — read/query tools
+and propose-write tools; every write goes through
+`request → validate → apply`, itself a 3-step pipeline on the §9.1
+stage contract (§9.4).
+
+- **Subsection map:** §8.1 image-generation module (pluggable, UI
+  toggle); §8.2 tool contract & conventions; §8.3 tool catalog (grouped
+  by subsystem); §8.4 simulation & chapter controls.
+- Catalog coverage: calendar & events (§3.4/§3.5), rules & checks
+  (§3.2), lore (§3.1), locations/scopes (§3.3), characters, orgs &
+  inventory (§4), narrative state (§5), memory & recall (§6.4/§6.5),
+  saves & versioning (§1.7), simulation & chapter controls (§8.4),
+  pipeline & prompts (§6.1/§6.2/§6.7), image generation (§8.1 pointer).
+- Per-turn pipeline stages (summary + scene-tracker extraction) wired
+  to model profiles; scene-tracker schema versioned with saves;
+  default schema embedded (§6.1) with UI-selectable schema
+  configuration (§8.3 pipeline group).
 - Prompt configuration: inspect assembled prompt itemization (§6.2);
-  select/tune prompt configurations within guardrails.
-- Image generation: see the image-generation module below (§8.1).
+  select/tune prompt configurations within guardrails (§8.3).
 
 ### 8.1 Image-generation module (pluggable; UI toggle)
 
@@ -1829,6 +1831,203 @@ store (§1.7), and all respect protected-list invariants (§7.1, §9.2).
   an art-style setting. Generated images are stored through the avatar
   asset mechanism (§4) — campaign folder, snapshotted with saves — and
   can be regenerated or replaced by authored assets.
+
+### 8.2 Tool contract & conventions
+
+Two tool classes, one authority model (§1.1 — AI proposes; code
+disposes):
+
+- **READ/QUERY tools (R).** Pure reads over the campaign store (§1.7):
+  no side effects, no chronicle entries, no checkpoint impact. Results
+  are filtered through the §1.6 visibility layer — GM-only content is
+  present in the store and filtered from player-facing results, never
+  absent (§1.1).
+- **PROPOSE-WRITE tools (W).** Every mutation flows
+  `request → validate → apply`: the AI-GM proposes a typed request;
+  deterministic code validates it (ID grammar §1.2, reference
+  resolution under the dangling-ID policy §1.2, visibility and
+  protected-list invariants §7.1); code applies it as a chronicle
+  event (§1.5) inside the pass's staged commit (§9.2). The AI never
+  writes state directly.
+- **Propose-write IS the stage pipeline.** Each W tool's
+  `request → validate → apply` path is a 3-step pass on the §9.1
+  spine: named pure stages returning `(context, effects)`; validation
+  is code-owned per the authority model; a failure surfaces as a pass
+  outcome with a restore checkpoint and recovers via the shared §9.2
+  path.
+- **Declarations.** Every catalog entry declares its validated apply
+  path and the § that specifies the data it touches. Tool results
+  feeding GM context ride the §6.6 layered assembly; tool errors
+  surface as structured findings (named step + reason), never silent.
+
+### 8.3 Tool catalog
+
+Tools are grouped by subsystem. Each entry: `tool_name` (snake_case,
+§1.2 style) — purpose — class (R read/query, W propose-write) — apply
+path / § ref. Every W entry's apply path runs through the §8.2
+contract; R entries state the query surface they read.
+
+- **Calendar & events (§3.4–§3.6).**
+  - `calendar_read_date` — R — current in-game date, formatted per the
+    calendar module's handle surface (§3.4).
+  - `event_list_for_day` — R — chronicle events for any day/scope via
+    the `(day, scope, type)` index (§3.5).
+  - `event_history_query` — R — cross-day history queries ("what
+    happened on day N in scope S", "events of type T this week")
+    (§3.5).
+  - `event_schedule_inspect` — R — planned events with scheduling
+    fields, prerequisites, resource requirements (§3.6).
+  - `event_create` — W — create a scheduled `event.*` record (flags,
+    module date, scope anchor); validated apply: §1.2 grammar +
+    dangling-ID resolution; chronicle event (§3.5).
+  - `event_set_flags` — W — set player-agreed/undecided/world/hidden
+    flags; apply: flag update on the event record + chronicle event;
+    hidden maps to the §1.6 visibility tag (§3.5).
+  - `event_reschedule` — W — change `scheduled_date`/`window`; apply:
+    §3.6 scheduling fields as a chronicle event.
+- **Rules & checks (§3.2).**
+  - `rule_fetch_applicable` — R — fetch rule modules/checks applicable
+    to the current context (§3.2).
+  - `check_perform` — W — perform a check under a `rule.check.*`
+    record; code owns dice and stat state; apply: result recorded as a
+    chronicle event (§3.2).
+  - `tracker_read` — R — hard-stat tracker values keyed by
+    `rule.tracker.*` IDs (§3.2, §4.1).
+  - `tracker_update` — W — propose a tracked-stat change; apply:
+    code-owned stat state update + chronicle event (§3.2).
+- **Lore (§3.1).**
+  - `lore_query` — R — static + evolving lore records by ID/topic/
+    scope anchor; visibility-filtered (§1.6) (§3.1).
+  - `lore_propose_edit` — W — GM-directed edit to the static tier or
+    an evolving-tier record; apply: chronicle event, atomic with its
+    state change (§3.1).
+- **Locations & scopes (§3.3).**
+  - `scope_query` — R — scope kinds/instances, "everything in scope X"
+    as indexed lookups (§3.3).
+  - `scope_travel_check` — R — evaluate travel gates/conditions/costs
+    from `rule.*` records against scope state; code evaluates, rules
+    declare (§3.3).
+
+- **Characters (§4).**
+  - `char_query` — R — character records and field groups (§4.1);
+    visibility-filtered on GM-only fields/secrets (§1.6).
+  - `char_state_update` — W — location/health/status-flag changes;
+    apply: chronicle event, one committed unit (§4.1).
+  - `char_appearance_update` — W — short/long appearance, current
+    outfit; apply: chronicle event; long form feeds §8.1 image-gen
+    prompts (§4.1).
+  - `char_motivation_update` — W — motivation/goal changes driving
+    simulation behavior; apply: chronicle event (§4.1, §7).
+  - `edge_query` — R — relationship edges and derived views (family
+    trees, diplomacy webs) via recursive CTEs over the edge table
+    (§4.2, §6.3).
+  - `edge_upsert_retire` — W — create/update/retire typed `rel.edge.*`
+    records (kind, strength, direction); apply: chronicle events,
+    retirement tombstoned (§4.2, §1.8).
+- **Organizations (§4.3).**
+  - `org_query` — R — org records, membership lists, cohesion level
+    (§4.3).
+  - `org_cohesion_update` — W — propose cohesion input/output changes;
+    apply: chronicle event; computation mapping stays simulation-side
+    (§4.3, §7).
+- **Inventory (§4.4).**
+  - `inventory_query` — R — owned items by owner/scope; catalog-entry
+    lookup by `item.catalog.*` ID (§4.4).
+  - `item_transfer` — W — acquisition, consumption, transfer, loss;
+    apply: chronicle event updating quantity/owner/location; code owns
+    resource state (§4.4).
+- **Narrative (§5).**
+  - `arc_query` — R — arc status/stakes/participants/linked events
+    (§5.1); visibility-filtered (§1.6).
+  - `arc_status_update` — W — arc status transitions (proposed →
+    active → resolved/abandoned); apply: chronicle event (§5.1).
+  - `thread_query` — R — threads, derived clock `filled` values,
+    deadline status vs the current in-game date (§5.2).
+  - `thread_progress` — W — advance a thread's clock; apply: append a
+    `thread.progress` increment event (corrections are compensating
+    events, never rewrites); `filled` stays a derived projection
+    (§5.2).
+  - `belief_query` — R — belief records by holder/subject/stance
+    (§5.3); believed-by views resolve pointers (§4.2).
+  - `belief_disclose` — W — append-only disclosure event naming holder,
+    subject, recipient; apply: chronicle event + belief records
+    (§5.3).
+  - `rep_query` — R — rep records by (holder, faction) with standing
+    projection (§5.4).
+  - `rep_adjust` — W — standing delta with evidence; apply: chronicle
+    event; standing is a derived projection (§5.4).
+
+- **Memory & recall (§6.4/§6.5).**
+  - `memory_recall` — R — semantic (embedding-similarity) recall over
+    episodic history and fixed knowledge; scene-biased retrieval
+    (§6.4).
+  - `memory_tier_query` — R — tier records: turn summaries, scene/arc
+    digests, distilled snapshots (§6.5).
+  - `memory_drill_down` — R — walk a summary record's provenance links
+    back to source chronicle ids (§6.5).
+- **Saves & versioning (§1.7, §7.4).**
+  - `save_list_checkpoints` — R — list `save.checkpoint.*` refs (per-
+    day pass checkpoints) and tags (§1.7, §7.4).
+  - `save_tag` — W — create a `save.tag.<slug>` named immutable ref at
+    a checkpoint; apply: ref record validated against the §1.2/§1.7
+    ref grammar.
+  - `save_branch` — W — fork a `save.branch.<slug>` what-if ref at a
+    day/chapter checkpoint; apply: ref record under the §1.7 ref
+    grammar (§7.4).
+  - `save_rewind` — W — move a ref back to a checkpoint + idempotent
+    replay of the divergent event range; apply: §9.2 recovery path
+    (§1.7).
+  - `save_regenerate` — W — bad-observation branch: discard a journaled
+    model output and re-invoke; apply: §9.2.
+- **Pipeline & prompts (§6.1/§6.2/§6.7).**
+  - Per-turn summary + scene-tracker extraction are pipeline stages
+    (§6.1), not GM-proposed writes: each resolves its role → profile at
+    stage run (§6.7) and commits within the pass checkpoint (§9.2);
+    the scene-tracker schema versions with saves (§6.1, §6.3).
+  - `prompt_inspect` — R — itemized manifest of the assembled prompt:
+    layer/block, source ids, token usage, exactly as sent (§6.2,
+    §6.6).
+  - `prompt_config_select` — W — select/tune a prompt configuration
+    set within guardrails; apply: configuration record update,
+    versioned with the campaign (§6.2).
+  - `profile_query` — R — role → profile bindings and fallback
+    declarations (§6.7).
+- **Image generation (§8.1).** No separate catalog entry — the
+  image-generation module (§8.1) is invoked by the pipeline/UI, and
+  portrait/avatar assignment follows the asset mechanism (§4.5).
+
+### 8.4 Simulation & chapter controls
+
+Control surface over the §7 flows, expressed with the same §8.2
+contract: inspection controls are R; controls that start or settle
+state run on the §9 spine with their §-specified apply path.
+
+- **Simulation controls (§7.1/§7.2).**
+  - `tick_trigger` — start the day-rollover tick (or a multi-day
+    batched pass); the pass runs on the §9.1 spine with per-day
+    checkpoint refs (§7.1, §7.4).
+  - `tick_inspect` — R — pass lifecycle state (running/paused-for-
+    approval/failed/recovering/done, §9.1) and the post-tick report
+    (§7.1).
+  - `consistency_flag_resolve` — W — resolve residual inconsistencies
+    the reconcile stage flagged (§9.2 step 4) via a corrective
+    chronicle event; apply: the §9.2 reconcile path.
+  - `schedule_adjustment_review` — R — inspect proposed schedule
+    adjustments (broken prerequisites, §3.6); the GM applies or
+    rejects each through §7.2's propose → GM-applies flow.
+- **Chapter controls (§7.3).**
+  - `chapter_open` — W — open a chapter: the chronicle range between
+    two close boundaries begins; apply: chapter record + arc membership
+    as chronicle events (§7.3, §5.1 seam).
+  - `chapter_close` — W — manual close (or player-confirmed auto-
+    suggestion); apply: distills history, sets arc `chapter.*` refs,
+    emits the close chronicle event, and exposes the chapter-close
+    tag handle (§7.3, §7.4).
+  - `chapter_distill` — W — run the distillation pass over a closed
+    range (daily digests → chapter distillate → campaign bible);
+    apply: §6.5 tier transitions as §9.1 stages (§7.3).
+  - `checkpoint_list` — R — list save refs at chapter/day boundaries
+    (delegates to `save_list_checkpoints`, §8.3) (§7.4).
 
 ## 9. Orchestration: pipeline spine & recovery
 
@@ -1923,14 +2122,38 @@ memos and the rejection rationale are summarized in the Decisions log
 
 ## 10. Roadmap & open questions
 
-Implementation phasing (draft — T7 finalizes):
+Implementation phasing (FINAL — T7): foundation before subsystems;
+each phase references the design sections that specify it and its
+dependencies.
 
-1. Foundations (IDs, chronicle, versioning) — everything depends on it.
-2. World + entities (lore, calendar, characters, orgs, inventory).
-3. Narrative (arcs, threads, beliefs, reputation).
-4. Runtime & memory (stores, recall, context assembly, profiles).
-5. Simulation loop & chapters.
-6. Tooling surface completion + UX.
+1. **Foundations (§1–2):** stable IDs (§1.2), materialized campaign
+   lifecycle + creation inputs (§1.3–1.4), chronicle (§1.5), visibility
+   (§1.6), DoltLite store + checkpoint mechanics (§1.7), migrations
+   (§1.8) — everything depends on it.
+2. **World & lore (§3):** rule repository (§3.2), scope hierarchy
+   (§3.3), calendar module (§3.4), events + scheduling data (§3.5–3.6);
+   static lore rides §1.3 materialization. Depends on: foundations.
+3. **Entities (§4):** characters (§4.1), relationship edges (§4.2),
+   orgs + cohesion (§4.3), inventory (§4.4), assets + voice samples
+   (§4.5–4.6). Depends on: foundations + §3 anchors (scopes, rules,
+   resource classes).
+4. **Narrative (§5):** arcs (§5.1), threads/clocks (§5.2), beliefs
+   (§5.3), reputation (§5.4). Depends on: §3 scheduling data + §4
+   entities.
+5. **Runtime & memory (§6):** store selection matrix (§6.3), per-turn
+   pipeline (§6.1), prompt configurations (§6.2), recall/embeddings
+   (§6.4), compression tiers (§6.5), context assembly (§6.6), profiles
+   (§6.7). Depends on: §1.5/§1.7 + the record types to store and
+   recall; the §9 flow module lands with its first consumer here and is
+   shared infrastructure thereafter.
+6. **Simulation & chapters (§7):** day-rollover tick (§7.1), schedule
+   adjustments (§7.2), chapters (§7.3), per-day checkpointing (§7.4),
+   LOD/budgets + anchoring + bookkeeping (§7.5–7.7). Depends on: all
+   prior phases (ticks read §3–§5 state; chapters distill §6 tiers).
+7. **Tooling & UX completion (§8):** tool contract + catalog
+   (§8.2–8.3), simulation/chapter controls (§8.4), image-generation
+   module (§8.1). Depends on: every subsystem — tools are the surface
+   over them.
 
 Open questions (tracked; resolved in tickets):
 
@@ -1990,14 +2213,22 @@ Open questions (tracked; resolved in tickets):
       stage-then-commit adopted (user-confirmed 2026-12-11, §9.2) —
       DoltLite-native via `dolt_commit` (failed passes never commit, so
       nothing is truncated); git vocabulary is the user-facing surface.
-- [ ] Checkpoint granularity for multi-day batched passes (T6) — open;
-      granularity decision must expose tag/branch handles at the chosen
-      boundaries (per-day/per-phase; chapter close = tag).
+- [x] Checkpoint granularity for multi-day batched passes (T6) —
+      RESOLVED: per-day granularity (§7.4) — one checkpoint ref per
+      simulated in-game day, committed at that day's phase barrier;
+      chapter close exposes a tag handle, day boundaries expose
+      branch/rewind handles (§1.7 ref grammar).
 - [x] Chapter auto-suggest heuristics — RESOLVED: hybrid, scoped to
       longer arcs with natural seams, not scene/day scale (§7.3).
 - [x] Protected-list categories — RESOLVED: player-agreed events,
       PC-owned state, canon anchors (§7.1); enforcement mechanics remain
       T6 design.
+- [ ] Tool permission tiers — OPEN (surfaced by T7 tool design): §8
+      defines GM-facing tool classes, but player-facing vs GM-facing
+      permission tiers (which controls a player may invoke directly —
+      e.g., save/rewind vs tick trigger) are not yet specified;
+      candidate resolution: gate §8.4 controls through the §1.6
+      visibility layer plus a player/GM authority split.
 
 ## Appendix A: design inputs from research
 
