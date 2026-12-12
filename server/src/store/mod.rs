@@ -244,7 +244,15 @@ CREATE TABLE IF NOT EXISTS save_refs (
     commit_hash TEXT NOT NULL,
     content_hashes TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS chronicle_day_scope_type ON chronicle (day, scope, type);
 ";
+
+/// T4 convergence index (OQ-2): the `(day, scope, type)` recall access
+/// pattern. Also part of [`BOOTSTRAP_DDL`]; [`Store::ensure_chronicle_index`]
+/// re-runs it idempotently on every open/create so store files created
+/// before the index existed converge without a migration framework.
+const CHRONICLE_INDEX_DDL: &str =
+    "CREATE INDEX IF NOT EXISTS chronicle_day_scope_type ON chronicle (day, scope, type)";
 
 /// The campaign store: owns one DoltLite connection (single-writer, see the
 /// module docs).
@@ -296,6 +304,7 @@ impl Store {
                 &[],
             )
             .map_err(|e| StoreError::Sql(e.message))?;
+        store.ensure_chronicle_index()?;
         Ok(store)
     }
 
@@ -314,7 +323,18 @@ impl Store {
         if found > 1 {
             return Err(StoreError::SchemaTooNew { found });
         }
+        store.ensure_chronicle_index()?;
         Ok(store)
+    }
+
+    /// Idempotent convergence step (OQ-2 ruling B): ensure the chronicle
+    /// recall index exists, so stores created before it joined
+    /// [`BOOTSTRAP_DDL`] converge on open without a migration framework.
+    fn ensure_chronicle_index(&self) -> Result<(), StoreError> {
+        self.conn
+            .execute(CHRONICLE_INDEX_DDL, &[])
+            .map(|_| ())
+            .map_err(|e| StoreError::Sql(e.message))
     }
 
     /// Read the schema version from the manifest row (OQ-7).
@@ -401,6 +421,15 @@ impl Store {
         self.conn
             .execute(&sql, &vals)
             .map(|_| ())
+            .map_err(|e| StoreError::Sql(e.message))
+    }
+
+    /// Read-only passthrough for concept modules (T4 chronicle queries):
+    /// one SELECT with bound params. Writes go through [`Store::apply_write`]
+    /// inside a staged transaction; this is the read channel only.
+    pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<doltlite::Row>, StoreError> {
+        self.conn
+            .query(sql, params)
             .map_err(|e| StoreError::Sql(e.message))
     }
 
