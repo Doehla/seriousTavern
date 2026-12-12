@@ -165,7 +165,9 @@ materialized campaign folders, chronicle schema, migration mechanics.
   Presentation layer, not authoritative state; kept consistent with the
   appearance description. Portrait images (the record field above) use
   this same asset mechanism: the UI pulls the portrait and displays it
-  next to text spoken by that character.
+  next to text spoken by that character. Portraits can also be generated
+  via the image-generation module (§8.1) from the long appearance
+  description.
 - **Voice samples:** short authored example dialogue per character
   (SillyTavern mes_example lesson) conditioning the narration model on
   each character's speaking style; retrieved on appearance rather than
@@ -360,6 +362,38 @@ move events along.
   model profiles; scene-tracker schema versioned with saves.
 - Prompt configuration: inspect assembled prompt itemization (§6.2);
   select/tune prompt configurations within guardrails.
+- Image generation: see the image-generation module below (§8.1).
+
+### 8.1 Image-generation module (pluggable; UI toggle)
+
+- **Pluggable module,** same philosophy as the calendar module (§3): a
+  standard handle surface — `generateImage(prompt, options) → asset` —
+  with swappable provider implementations. Enabled/disabled via a UI
+  setting; when off (or on failure), the UI degrades gracefully (no
+  generated portraits; placeholder/initials fallback).
+- **Default module: Perchance-based (researched 2026-12-11).**
+  - `perchance.org/text-to-image-plugin` is a client-side plugin whose
+    engine is Perchance's hosted image-generation endpoint
+    (`image-generation.perchance.org/api/generate`, Stable Diffusion
+    based, free, no API key). `perchance.org/ai-portrait-generator` is
+    a generator *built on* that plugin (portrait-focused prompts/UI),
+    not a standalone library — so we leverage the engine, not import
+    the page.
+  - Integration approach: implement a provider adapter that talks to the
+    Perchance endpoint (porting the plugin's minimal request shape) as
+    the default implementation. Do not vendor the whole plugin — its
+    client code is coupled to Perchance's servers.
+  - Caveats: free hosted service with no SLA and no official external
+    API guarantee (community/MCP wrappers exist); image terms follow the
+    Stable Diffusion license that Perchance applies. Acceptable for a
+    default; the adapter interface exists precisely so another provider
+    (paid API, local Stable Diffusion) can replace it without touching
+    game state.
+- **Game integration:** portrait/avatar prompts are composed from the
+  character record (§4): long appearance description + typical attire +
+  an art-style setting. Generated images are stored through the avatar
+  asset mechanism (§4) — campaign folder, snapshotted with saves — and
+  can be regenerated or replaced by authored assets.
 
 ## 9. Roadmap & open questions
 
