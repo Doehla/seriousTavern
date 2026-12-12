@@ -6,6 +6,7 @@
 pub mod cli;
 pub mod config;
 pub mod health;
+pub mod ids;
 
 use std::path::PathBuf;
 
