@@ -112,12 +112,26 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   model accepted; ATTACH/stock-SQLite interop read-mostly (one write txn
   = one file); ~1.6× durable-write cost — immaterial at turn volumes.
 
+- **2026-12-11 — Tick checkpoint granularity: per-day** (game_system.md
+  §7.4). Day-rollover simulation commits one DoltLite checkpoint per
+  simulated in-game day (never per-phase, never per-step): per-day is the
+  smallest unit users reason about, keeps save/branch handles meaningful,
+  and bounds replay cost. Handle exposure: chapter close exposes a tag
+  (§7.3); per-day boundaries expose branch/rewind handles; multi-day
+  batched passes issue day-scoped pass ids so checkpoint refs stay unique
+  under the §1.2 ID grammar and replay-reproducible.
+
+- **2026-12-11 — Tool surface contract: read/query vs propose-write**
+  (game_system.md §8.2). The AI-GM tool catalog splits into pure READ/QUERY
+  tools (no side effects; results filtered by chronicle visibility rules)
+  and PROPOSE-WRITE tools whose every mutation flows through the §9.1
+  request→validate→apply stage pipeline — deterministic code owns
+  validation; LLM-facing tools only propose. Every write tool declares its
+  validated apply path; the catalog covers all design subsystems plus
+  simulation & chapter controls (§8.4). Open follow-up tracked in
+  game_system.md §10: player-vs-GM tool permission tiers.
+
 ## Open questions
 
-- **Database:** task 0001 discovery established the direction is
-  multi-store, not a single database: an SQLite-class relational store for
-  authoritative game state, plus a vector/embedding store for semantic recall
-  of large chat histories; store selection made per data type. Persisted
-  records also need schema versioning + migrations — shipped baselines must
-  survive app updates and old campaigns must keep loading. Final decision
-  lands with task 0001's design; record the choice in the Decisions log above.
+(none — the database-shape question is resolved: see the versioning &
+checkpoint-mechanics entry above; new questions land here.)

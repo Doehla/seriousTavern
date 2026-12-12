@@ -1,13 +1,12 @@
 # Serious Tavern — Game State & Context Management System
 
-**Status: design in progress** (task `0001-game-state-system-design`).
-This living document records the design agreements made so far. Sections
-marked "design pending" are being fleshed out ticket-by-ticket; everything
-else is settled direction that the detailed design must honor.
+**Status: design complete** (2026-12-11; sections T1–T7 all landed and
+user-signed-off). This living document is the authoritative design record
+for the game-state & context-management system; implementation phasing
+lives in §10.
 
-Companion state: `docs/tasks/0001-game-state-system-design.md` (ticket
-checklist T1–T7; gitignored flow state) and the Decisions log in
-`docs/architecture.md`.
+Companion state: the Decisions log in `docs/architecture.md` (adoption
+records for the foundational choices this design rests on).
 
 ## 0. Product model & ground rules
 
