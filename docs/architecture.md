@@ -131,6 +131,19 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   simulation & chapter controls (§8.4). Open follow-up tracked in
   game_system.md §10: player-vs-GM tool permission tiers.
 
+- **2026-12-12 — T3 store-layer implementation rulings** (task 0002;
+  refines the DoltLite adoption above). `doltlite` pinned exactly
+  (`=0.51.19`) — the beta format (v12) is guarded by an exact-version
+  reader that refuses too-new files with named reasons. Schema version
+  lives as a key-value row IN the manifest table (no separate table).
+  The save_refs registry drops the design's `created` column (no
+  wall-clock source without new deps; identity is content hashes, §4).
+  `rewind()` = resolve + `dolt_reset('--hard', commit)` content
+  truncation — checkout deferred to fork ops (tag checkout detaches
+  HEAD; branch checkout moves future checkpoints). The checkpoint
+  barrier's COMMIT is caller-driven (`Store::checkpoint`), not the
+  flow executor's.
+
 ## Open questions
 
 (none — the database-shape question is resolved: see the versioning &

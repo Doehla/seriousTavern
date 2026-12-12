@@ -69,6 +69,15 @@ pub trait EffectExecutor {
     /// Perform one effect. Err ⇒ the pass fails at this step.
     fn execute(&mut self, pass_id: &str, step_seq: usize, effect: &Effect)
     -> Result<(), FlowError>;
+
+    /// Restore hook (T3, OQ-2/OQ-3 ruling): [`crate::flow::recover`] calls
+    /// this before replaying a failed pass — truncate divergent state so
+    /// replay starts from the pass's checkpoint (§9.2). Default no-op keeps
+    /// runners and test executors unchanged; `DoltStoreExecutor` overrides
+    /// (abort stale txn + rewind to the checkpoint ref).
+    fn restore(&mut self, _pass_id: &str) -> Result<(), FlowError> {
+        Ok(())
+    }
 }
 
 // --- outcomes, lifecycle, errors ----------------------------------------------
@@ -261,14 +270,34 @@ pub fn recover<C>(
 ) -> Outcome<C> {
     match failed {
         Outcome::Failed(Failure {
+            step,
+            step_seq,
+            error,
             checkpoint:
                 Checkpoint {
                     pass_id,
                     at_step,
                     context,
                 },
-            ..
-        }) if at_step < pass.stages.len() => execute(pass, &pass_id, context, at_step, executor),
+        }) if at_step < pass.stages.len() => {
+            // T3 hook (OQ-2): truncate divergent state before replay (§9.2).
+            // A restore failure passes the failed outcome through unchanged
+            // (total, like the arm below): replaying over divergent state is
+            // worse than not replaying.
+            if executor.restore(&pass_id).is_err() {
+                return Outcome::Failed(Failure {
+                    step,
+                    step_seq,
+                    error,
+                    checkpoint: Checkpoint {
+                        pass_id,
+                        at_step,
+                        context,
+                    },
+                });
+            }
+            execute(pass, &pass_id, context, at_step, executor)
+        }
         other => other,
     }
 }

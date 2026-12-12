@@ -8,6 +8,7 @@ pub mod config;
 pub mod flow;
 pub mod health;
 pub mod ids;
+pub mod store;
 
 use std::path::PathBuf;
 
