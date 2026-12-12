@@ -165,6 +165,15 @@ materialized campaign folders, chronicle schema, migration mechanics.
 - **Recall pipeline:** turn event → salience filter → buckets → compression
   → scene-aware retrieval. NPC "soul" records (goals, voice, boundaries,
   relationships, secrets, memory hooks) survive compression.
+- **Retrieval strategy — semantic, not keyword-triggered (reference):**
+  recall uses semantic (embedding-similarity) retrieval over episodic
+  history and fixed knowledge. SillyTavern's World Info instead uses
+  keyword/regex triggers with insertion order, position, probability, and
+  recursion (see Appendix B). We deliberately choose semantic retrieval:
+  authors write lore once and the pipeline decides relevance at runtime,
+  instead of hand-tuning trigger keys. Revisit only if keyword-triggered
+  injection proves necessary (e.g., precise mechanical rules that must
+  fire on exact terms).
 - **Context assembly (layered, budgeted):** stable rules layer → compressed
   memory snapshot (scenes/NPCs/plot threads/world facts) → per-turn state
   (active PCs, inventory, time, today's events). Fits configurable token
@@ -336,10 +345,16 @@ Open questions (tracked; resolved in tickets):
       materialized campaign folders (T1)
 - [ ] Chronicle schema & derived-state rebuild performance at millions of
       events (T1)
-- [ ] Campaign variable store for GM bookkeeping (ST getvar/setvar
-      lesson) — in or out? If in: scope & chronicle integration (T5)
+- [x] Campaign variable store (ST getvar/setvar lesson) — RESOLVED: not
+      needed; existing resources already cover it (chronicle events,
+      authoritative state, entity records). No separate variable store.
 - [ ] Source-document/archive layer for lore provenance (ST Data Bank
-      lesson) — in or out? (T2/T3)
+      lesson) — in or out? ST's Data Bank is a per-chat library of raw
+      reference documents (world bibles, maps, item lists) uploaded by
+      the user; they are chunked and retrieved on demand like lore, but
+      kept as whole documents for provenance ("where did this fact come
+      from?"). Question for us: do we ship raw source documents alongside
+      baseline lore, or is authored lore sufficient? (T2/T3)
 - [ ] Calendar module handle surface & default implementation (T2)
 - [ ] Graph store needed for relationship queries, or SQL + views enough?
       (T5)
@@ -430,7 +445,7 @@ appendix records the reasoning.
 | Data Bank (resource docs) | Source documents backing lore | Open question (§9) |
 | Prompt manager + itemization | Configurable prompt building; inspect what was sent | Prompt configurations + inspection (§6.2) |
 | Macros {{char}} {{user}} {{time}} {{date}}, {{roll}} | Template variables incl. calendar-derived | §6.2 slots; calendar module (§3) |
-| Variables getvar/setvar (local/global/character/chat scope) | Lightweight bookkeeping without schema churn | Open question (§9) |
+| Variables getvar/setvar (local/global/character/chat scope) | Lightweight bookkeeping without schema churn | Resolved: existing resources cover it — no separate variable store (§9) |
 | Personas (name/desc/avatar/lore) | User-side identity object | PC/persona setup (§1–2) |
 | Avatars (card + persona) | Portrait per entity | Avatar system (§4) |
 | API presets / connection settings | Per-role model + parameter wiring | Model profiles (§6) |
@@ -444,7 +459,10 @@ appendix records the reasoning.
 - Campaign start message / creation-input assembly was unspecified → §1–2.
 - Avatar system was absent → §4.
 - Voice samples (character speaking-style conditioning) were absent → §4.
-- Deliberately not adopted yet (open questions): variable store, Data-Bank
-  source documents, WI-style keyword-triggered injection mechanics (our
-  recall pipeline uses semantic retrieval instead; revisit if keyword
-  triggers prove necessary).
+- Deliberately not adopted: WI-style keyword-triggered injection —
+  recorded explicitly in §6 (semantic retrieval is our default; keyword
+  triggers only if they prove necessary).
+- Resolved: campaign variable store (getvar/setvar) — existing resources
+  (chronicle, authoritative state, entity records) already cover the
+  bookkeeping it provided; no separate store (§9).
+- Still open: Data-Bank source documents (open question §9).
