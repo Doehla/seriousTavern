@@ -36,7 +36,10 @@ conventions change. For the development process, see [workflow.md](workflow.md).
   per concept, with a narrow public API (`config`, `cli`, `health`, ...).
 - Compose concept modules into **logic pipelines**: small, explicit steps
   that act on what they need. Pipelines import concept modules; concept
-  modules do not import each other casually.
+  modules do not import each other casually. Multi-step flows follow the
+  shared `flow` convention (docs/game_system.md §9): named stages over a
+  typed context returning `(context, Vec<Effect>)`, one small runner, one
+  shared recovery path — no hidden control flow, no framework.
 - `src/lib.rs` — `create_app(settings) -> Router` is the single app factory:
   side-effect free, so tests can build isolated instances. Everything hangs
   off it. `src/main.rs` stays a thin binary shell: parse args, load

@@ -332,6 +332,8 @@ Design properties:
   topics feed recall salience.
 - **Model roles:** summary and tracker extraction run on configurable
   model profiles (dedicated roles, or shared with the summarization role).
+- **Orchestration:** expressed on the pipeline spine & recovery (§9) —
+  this is the spine's first concrete consumer.
 
 ### 6.2 Prompt configurations & inspection
 
@@ -419,6 +421,8 @@ Design requirements:
   and display a short "what your character knows/notices" digest. Things
   the character has declared knowledge of are shown; GM-only outputs are
   not.
+- **Orchestration:** the tick is the pipeline spine's flagship flow (§9);
+  T6 decides checkpoint granularity inside multi-day batched passes.
 
 ### 7.2 Schedule adjustments (user-confirmed: propose → GM applies)
 
@@ -453,6 +457,9 @@ move events along.
 
 - AI-GM tool catalog per subsystem: read/query tools and propose-write
   tools; every write goes through `request → validate → apply`.
+- Write paths reuse the pipeline spine's stage shape (§9):
+  `request → validate → apply` is itself a 3-step pipeline; the tool
+  catalog is designed on the same stage contract (T7).
 - Simulation controls: trigger/inspect tick, resolve consistency flags,
   review proposed schedule adjustments.
 - Chapter controls: open/close/distill, list checkpoints.
@@ -497,7 +504,86 @@ move events along.
   asset mechanism (§4) — campaign folder, snapshotted with saves — and
   can be regenerated or replaced by authored assets.
 
-## 9. Roadmap & open questions
+## 9. Orchestration: pipeline spine & recovery
+
+Cross-cutting objective (adopted 2026-12-11 after two rounds of design
+research — user-approved): every multi-step flow — the per-turn pipeline
+(§6.1), the day-rollover tick (§7.1), the `request → validate → apply`
+write path (§8), and save/restore — is expressed as an **explicit,
+ordered pipeline of named, individually testable steps over a typed pass
+context**, executed by one small shared runner: a hand-rolled `flow`
+module (~150 LOC, zero new dependencies — deliberately not a workflow
+engine). Flows read top-to-bottom as the ordered series of events they
+are; no hidden control flow.
+
+### 9.1 Stage contract
+
+- A **pass** is an ordered sequence of named stages over a typed context
+  value. Each stage is pure: it takes the context and returns
+  `(context, Vec<Effect>)` — effects (model calls, store writes, asset
+  emission) are values the runner performs, keeping stages individually
+  testable and the observation journal a first-class value.
+- The runner returns an inspectable **pass outcome**: success, or failure
+  at a named step with a restore checkpoint.
+- Passes expose a typed lifecycle — running, paused-for-approval, failed,
+  recovering, done — so pause/approval states (cut-off replies, approval
+  of protected-list changes) are first-class, not special cases.
+- Event ids are deterministic (`(pass_id, step_seq)`), sufficient for
+  single-process replay; stronger claim-before-effect idempotency only if
+  T6 shows it is needed.
+
+### 9.2 Recovery: shifting back to a clean final state
+
+Recovery is one executed, shared path — not a per-flow convention:
+
+1. **ACID commit barrier.** A pass's database-side effects commit in a
+   transaction; an in-flight failure aborts cleanly (first line).
+2. **Checkpoint + truncate.** Every pass declares its checkpoint
+   (campaign folder + chronicle position). On failure a shared `recover`
+   helper restores the folder, removes uncommitted events past the
+   checkpoint (the chronicle is *logically* append-only; physical cleanup
+   semantics — delete-uncommitted vs stage-then-commit — are a T1
+   decision), and re-runs the pass deterministically from the chronicle.
+3. **Journal re-injection.** Model outputs are journaled as observations
+   (input hash, output, profile id); replay re-injects recorded outputs
+   instead of re-invoking models. Because replay would otherwise re-inject
+   a journaled *bad* output verbatim, passes also carry an explicit
+   **bad-observation branch**: discard the observation and re-invoke, or
+   the GM resolves via a corrective event.
+4. **Reconcile.** Protected lists (player-agreed events, PC-owned state,
+   canon anchors — §7.1) are enforced as invariants at step boundaries,
+   and a final reconcile stage flags residual inconsistencies for GM
+   resolution instead of silently applying changes.
+
+Layered recovery order: database transaction → checkpoint restore +
+truncation → journal re-injection → reconcile (post-commit). A
+convergence test (failed pass → recover → clean final state) guards the
+shared path.
+
+### 9.3 Scope guard
+
+The spine is a convention plus a ~150-line module, not a framework: no
+plugin registries, no dynamic dispatch, no hidden scheduling.
+Workflow/durable-execution engines, actor systems, tower-style middleware
+stacks, and incremental-computation rebuilds were evaluated as
+orchestration substrates and rejected (second source of truth; ops burden
+against the single-deployable-unit rule; shape mismatch; append-only
+inputs leave nothing to invalidate). The chronicle/folder design already
+*is* a journal/replay system — the spine only formalizes it. Research
+memos and the rejection rationale are summarized in the Decisions log
+(docs/architecture.md).
+
+### 9.4 Consumers
+
+- §6.1 per-turn pipeline — first concrete consumer (T5).
+- §7.1 day-rollover tick — flagship flow; T6 decides checkpoint
+  granularity inside multi-day batched passes (per-phase/per-day, never
+  per-step, so one failure cannot lose the whole window).
+- §8 tooling surface — `request → validate → apply` is itself a 3-step
+  pipeline; the tool catalog reuses the same stage shape (T7).
+- Save/restore and campaign creation flows.
+
+## 10. Roadmap & open questions
 
 Implementation phasing (draft — T7 finalizes):
 
@@ -534,9 +620,14 @@ Open questions (tracked; resolved in tickets):
       configurable in the UI; candidate schemas validated + versioned
       with saves.
 - [x] Tick phase ordering — RESOLVED: detection-first ordering adopted
-      (user-confirmed 2026-12-11, §7.1) incl. multi-day batching; exact
-      replay mechanics remain T6 design.
-- [ ] Tick replay mechanics (idempotent event-sourced rerun) (T6)
+      (user-confirmed 2026-12-11, §7.1) incl. multi-day batching.
+- [x] Tick replay mechanics — RESOLVED: subsumed by §9 (chronicle-
+      checkpoint replay + journal re-injection + bad-observation branch).
+- [ ] Pass journal / LLM observation record shape (input hash, output,
+      profile id) & bad-observation handling (T1)
+- [ ] Chronicle truncation semantics for failed passes: delete-
+      uncommitted vs stage-then-commit (T1)
+- [ ] Checkpoint granularity for multi-day batched passes (T6)
 - [x] Chapter auto-suggest heuristics — RESOLVED: hybrid, scoped to
       longer arcs with natural seams, not scene/day scale (§7.3).
 - [x] Protected-list categories — RESOLVED: player-agreed events,
@@ -622,10 +713,10 @@ appendix records the reasoning.
 | Post-History Instructions | Final-instruction slot has high priority | §6.2 post-history slot |
 | World Info (keys, order, position, probability, inclusion groups, recursion) | Conditional, budgeted, ordered lore injection | Recall pipeline + context assembly (§6); activation config is an authoring input |
 | WI sources: global / character / persona / chat | Layered lore scopes | Baseline vs campaign vs per-entity lore |
-| Data Bank (resource docs) | Source documents backing lore | Resolved: no separate layer — database choice makes whole-document retrieval inherent to existing pipeline (§6, §9) |
+| Data Bank (resource docs) | Source documents backing lore | Resolved: no separate layer — database choice makes whole-document retrieval inherent to existing pipeline (§6, §10) |
 | Prompt manager + itemization | Configurable prompt building; inspect what was sent | Prompt configurations + inspection (§6.2) |
 | Macros {{char}} {{user}} {{time}} {{date}}, {{roll}} | Template variables incl. calendar-derived | §6.2 slots; calendar module (§3) |
-| Variables getvar/setvar (local/global/character/chat scope) | Lightweight bookkeeping without schema churn | Resolved: existing resources cover it — no separate variable store (§9) |
+| Variables getvar/setvar (local/global/character/chat scope) | Lightweight bookkeeping without schema churn | Resolved: existing resources cover it — no separate variable store (§10) |
 | Personas (name/desc/avatar/lore) | User-side identity object | PC/persona setup (§1–2) |
 | Avatars (card + persona) | Portrait per entity | Avatar system (§4) |
 | API presets / connection settings | Per-role model + parameter wiring | Model profiles (§6) |
@@ -644,7 +735,7 @@ appendix records the reasoning.
   triggers only if they prove necessary).
 - Resolved: campaign variable store (getvar/setvar) — existing resources
   (chronicle, authoritative state, entity records) already cover the
-  bookkeeping it provided; no separate store (§9).
+  bookkeeping it provided; no separate store (§10).
 - Resolved: Data-Bank source documents — no separate layer; the T5
   database choice must make that retrieval capability inherent to the
-  existing pipeline (§6, §9).
+  existing pipeline (§6, §10).

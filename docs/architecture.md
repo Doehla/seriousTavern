@@ -73,6 +73,21 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   auditable option for agent-written UI. Conventions in
   [code_typescript.md](code_typescript.md).
 
+- **2026-12-11 — Orchestration: pipeline spine & recovery** (game_system.md
+  §9). Every multi-step flow (per-turn pipeline, day-rollover tick,
+  request→validate→apply writes, save/restore) is expressed as an explicit
+  ordered pipeline of named pure stages over a typed pass context — stages
+  return `(context, Vec<Effect>)`; one small runner performs effects. One
+  hand-rolled `flow` module (~150 LOC, zero new crates; deliberately not a
+  workflow engine). Recovery is one shared executed path: ACID commit
+  barrier → checkpoint restore + truncation → journal re-injection (LLM
+  outputs journaled as observations, with a bad-observation branch) →
+  reconcile against protected-list invariants. Adopted after two research
+  memos comparing workflow engines, actors, tower middleware, statecharts,
+  ACID-only, and salsa-style incremental computation; core insight: the
+  chronicle/folder design already *is* a journal/replay system, the spine
+  only formalizes it. Detail in [game_system.md](game_system.md) §9.
+
 ## Open questions
 
 - **Database:** task 0001 discovery established the direction is
