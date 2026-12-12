@@ -53,8 +53,16 @@ Settled direction:
     retroactively changed.
   - Each campaign records the baseline version it was created from
     (provenance for migrations and "what's new" comparisons).
-  - Saves/checkpoints = snapshots of the campaign folder + chronicle
-    position; chapter boundaries are natural checkpoints.
+  - Saves/checkpoints = **named refs over checkpoints** (git-flavored
+    vocabulary): a checkpoint is a campaign-folder snapshot + chronicle
+    position; a **save (tag)** is a named, immutable ref to a checkpoint —
+    chapter closes auto-tag; a **what-if branch** is a named ref that
+    forks at a checkpoint and continues independently. Folder snapshots
+    are content-addressed in SQLite (hash → bytes) so refs are cheap and
+    unchanged files dedupe; the chronicle stays the single authoritative
+    log (no second source of truth). DoltLite (version-controlled SQLite
+    fork) is under verification as a possible native implementation;
+    CAS-over-SQLite is the fallback — spike result revises this item.
 - **Campaign creation inputs:** creating a campaign assembles it from
   baseline + player choices: baseline selection (provenance recorded),
   scope/setting declarations, player character (persona) setup, avatar
@@ -542,7 +550,14 @@ Recovery is one executed, shared path — not a per-flow convention:
    (campaign folder + chronicle position). Events are staged in a SQLite
    transaction and committed atomically at the phase barrier (user-confirmed
    2026-12-11 — the chronicle is physically never deleted; immutability is
-   a hard invariant, and failed passes simply never commit). On failure a
+   a hard invariant, and failed passes simply never commit). The
+   git-flavored vocabulary is the user-facing surface over this
+   mechanism: *staged* = the SQLite transaction, *committed* = the
+   atomic barrier below, *rewind* = restore checkpoint + replay
+   chronicle from position, *fork* = branch ref at a checkpoint,
+   *regenerate* = bad-observation branch (discard + re-invoke).
+   Forward navigation is idempotent replay of the divergent event
+   range (§9.1 determinism). On failure a
    shared `recover` helper restores the checkpoint and re-runs the pass
    deterministically from the chronicle with journal re-injection.
 3. **Journal re-injection.** Model outputs are journaled as observations
@@ -601,10 +616,15 @@ Open questions (tracked; resolved in tickets):
 - [x] ID grammar — RESOLVED: `<domain>.<kind>.<slug>` adopted
       (user-confirmed 2026-12-11, §1–2); exact grammar + validation
       finalized in T1.
-- [ ] Checkpoint/snapshot mechanics for materialized campaign folders (T1)
-      — user proposed git-style staged points (rollback + forward
-      navigation, AI-output regeneration); research in progress
-      (docs/tasks/research-git-style-state.md).
+- [x] Checkpoint/snapshot mechanics for materialized campaign folders —
+      RESOLVED (research verdict 2026-12-11): git-flavored vocabulary
+      (staged/committed/tag/branch/rewind/fork/regenerate) over the §9.2
+      stage-then-commit mechanism; saves = named immutable tags; what-if =
+      branch refs; folder snapshots content-addressed in SQLite (CAS) so
+      refs are cheap and unchanged files dedupe. DoltLite (version-
+      controlled SQLite fork) under verification spike as possible native
+      implementation; T1 finalizes CAS table shape + ref grammar (or the
+      DoltLite equivalent) after the spike.
 - [x] Chronicle schema & derived-state rebuild performance at millions of
       events — RESOLVED: incremental by design (user-confirmed 2026-12-11):
       event record {id=(pass_id,step_seq), day/date, scope, type, payload,
@@ -645,8 +665,9 @@ Open questions (tracked; resolved in tickets):
 - [x] Chronicle truncation semantics for failed passes — RESOLVED:
       stage-then-commit adopted (user-confirmed 2026-12-11, §9.2);
       git-style tooling may complement (research in progress).
-- [ ] Checkpoint granularity for multi-day batched passes (T6) — pending
-      git-style staging research.
+- [ ] Checkpoint granularity for multi-day batched passes (T6) — open;
+      granularity decision must expose tag/branch handles at the chosen
+      boundaries (per-day/per-phase; chapter close = tag).
 - [x] Chapter auto-suggest heuristics — RESOLVED: hybrid, scoped to
       longer arcs with natural seams, not scene/day scale (§7.3).
 - [x] Protected-list categories — RESOLVED: player-agreed events,

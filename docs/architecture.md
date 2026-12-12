@@ -88,6 +88,22 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   chronicle/folder design already *is* a journal/replay system, the spine
   only formalizes it. Detail in [game_system.md](game_system.md) §9.
 
+- **2026-12-11 — Versioning vocabulary & checkpoint mechanics**
+  (game_system.md §1–2, §9.2). Git-flavored vocabulary becomes the
+  user-facing surface for state versioning: *staged*/*committed* are
+  defined as the §9.2 stage-then-commit mechanism, *tag* = a save (named
+  immutable ref to a checkpoint), *branch* = what-if fork, *rewind* /
+  *regenerate* = §9 recovery operations; forward navigation = idempotent
+  replay of the divergent event range. Checkpoint mechanics:
+  content-addressed folder snapshots in SQLite (hand-rolled CAS; hash →
+  bytes, named refs, unchanged files dedupe; snapshots only — never a
+  second authoritative store), zero new crates; imbl for O(1) in-memory
+  derived-state checkpoints. Real git as runtime storage rejected (git-
+  HEAD-vs-DB dual record, binary chronicle, dep weight); Dolt rejected
+  (Go engine, auto-commit granularity); DoltLite (beta SQLite fork with
+  native version control + built-in vec1) under verification spike —
+  CAS remains the fallback until the spike verdict.
+
 ## Open questions
 
 - **Database:** task 0001 discovery established the direction is
