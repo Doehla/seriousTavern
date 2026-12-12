@@ -752,15 +752,237 @@ parallel mechanisms:
   are consumed by `rule.check.*` from the §3.2 rule repository — entities
   plug into the rule system by stable ID, never by embedded logic.
 
-## 5. Narrative state (T4 — design pending)
+## 5. Narrative state (T4 — complete)
 
-- **Long-term arcs:** plot threads with status, stakes, scheduled beats.
-- **Short-term threads/quests:** progress clocks (size/filled, Blades-style)
-  and deadlines, computable from the chronicle.
-- **Knowledge & belief:** "who knows what" — evidence-bound beliefs, scoped
-  notes, disclosure state; controls hidden-event revelation pacing and
-  prevents NPCs knowing secrets they shouldn't.
-- **Reputation/standing:** per faction; feeds org cohesion and NPC behavior.
+The narrative layer records what the story is doing: long-term plot
+arcs, short-term threads/quests with progress clocks and deadlines, the
+knowledge/belief system ("who knows what"), and reputation/standing.
+Everything here is **data shape only** — all §5 records are tables in
+the single DoltLite campaign store (§1.7), every mutation is a chronicle
+event applied under `request → validate → apply` (§1.1, §1.5), and every
+record carries a §1.6 visibility tag. Simulation consumption (how ticks
+adjust deadlines, how revelations are paced, how NPC decisions weigh
+standing) belongs to §7/T6 — §5 defines what is stored, never how it is
+computed.
+
+### 5.1 Long-term arcs
+
+- **Purpose.** Arcs are the long-term plot frame — storylines spanning
+  many scenes and threads (`arc.plot.the-siege-of-redmere`-style IDs;
+  the `arc` domain is registered in §1.2, kinds registered per baseline).
+  They give the campaign a durable record of what the story is *about*,
+  distinct from the per-commitment tracking of threads (§5.2).
+- **Fields:**
+  - *status* — the arc's lifecycle state (proposed/active/resolved/
+    abandoned — enum values registered per baseline); status changes are
+    chronicle events (§1.5), never in-place field edits;
+  - *stakes* — what the arc is about: references to `scope.*` IDs
+    (§3.3), `org.*`/`char.*` IDs (§4), and/or state conditions by `pred`
+    ID (§3.6 registration) — never prose-only stakes;
+  - *participants* — explicit ordered reference lists of `char.*`/`org.*`
+    IDs, never positional (§1.2);
+  - *linked events* — the arc's chronicle footprint: references to
+    chronicle records by `(pass_id, step_seq)` (§1.2's chronicle
+    addressing exception) and/or planned `event.*` IDs (§3.5) that serve
+    as scheduled beats; "everything that advanced arc X" is a chronicle
+    query, not a second list;
+  - *scope anchor* — optional `scope.*` reference (§3.3), the same
+    anchoring pattern §4.2 edges use.
+- **Visibility.** Arc records carry §1.6 visibility tags: GM-only
+  scaffolding arcs are present and tagged, never absent (§1.1);
+  player-facing arcs surface in reports filtered through §1.6 (§7.1).
+- **Chapters seam (§7.3 — T6-owned).** Chapters — structural groupings
+  of arcs/beats into playable units — are owned by §7.3/T6 and are not
+  defined here. §5 defines only the seam: an arc record may reference a
+  `chapter.*` ID (domain registered in §1.2) when one exists; T6 defines
+  what a chapter is, how beats group into it, and how chapters pace
+  simulation. No chapter mechanics live in §5.
+- **Mutations are events.** Arc creation, status changes, participant
+  joins/leaves, and stake updates are chronicle events under
+  `request → validate → apply` (§1.1, §1.5); retired arcs are tombstoned
+  (§1.8) and references to them report as "retired" (§1.2).
+
+### 5.2 Threads & quests
+
+- **Purpose.** Threads are short-term, player-facing commitments —
+  quests, favors, investigations (`thread.quest.smuggler-run`-style IDs;
+  the `thread` domain is registered in §1.2, kinds registered per
+  baseline). Each thread carries a progress clock and, optionally, a
+  deadline.
+- **Fields:**
+  - *objective* — the completion condition: state conditions by `pred`
+    ID (§3.6 registration), chronicle events that must occur, or both —
+    machine-checkable, never prose alone;
+  - *giver & participants* — ordered reference lists of `char.*`/`org.*`
+    IDs (§1.2, never positional);
+  - *clock* — a Blades-style progress clock, computable from the
+    chronicle (below);
+  - *deadline* — optional, expressed through the §3.5/§3.6 scheduling
+    mechanics (below);
+  - *status* — open/complete/failed/abandoned (enum registered per
+    baseline); status changes are chronicle events (§1.5).
+- **Progress clocks — computable from the chronicle.** A clock is
+  `{size, filled}` — total segments vs filled — with no hidden mutable
+  counter:
+  - `size` is an authored constant on the thread record (set at creation;
+    changes are chronicle events);
+  - progress is recorded as chronicle events of a registered type
+    (`thread.progress` — §1.5 types are extensible by registration),
+    each carrying an **increment** — `(thread ID, segments gained,
+    evidence)` — never a cumulative snapshot; corrections and undo are
+    recorded as further compensating events (a negative increment),
+    never by rewriting the log;
+  - the current `filled` value is a **derived projection**: the sum of
+    segment increments across the thread's linked progress events —
+    rebuildable from the log (§1.1 event sourcing); the materialized
+    value is disposable, the log is authoritative;
+  - every filled segment therefore carries provenance into a chronicle
+    record — no counter the log cannot explain.
+- **Deadlines via §3.5/§3.6 mechanics.** A deadline reuses the §3.6
+  scheduling-field shape (`scheduled_date` + `window`, in the calendar
+  module's date type, §3.4) as data on the thread record, or links to a
+  planned `event.*` record (§3.5) whose date serves as the deadline —
+  referenced by stable ID, never embedded. Deadline status (on-track vs
+  overdue) is a derived view computed against the current in-game date;
+  the comparison and adjustment algorithms belong to §7.2 (T6) — §5
+  stores the data, not the computation.
+- **Mutations are events.** Thread creation, progress, completion,
+  failure, and deadline changes are chronicle events under
+  `request → validate → apply` (§1.1, §1.5); retired threads are
+  tombstoned (§1.8), references report as "retired" (§1.2).
+
+### 5.3 Knowledge & belief
+
+- **Purpose.** Belief records are per-character and per-org epistemic
+  state — "who knows what" — the mechanism that keeps NPCs from acting
+  on secrets they never learned and paces hidden-event revelation
+  (§1.6 consumers; §7.1 report filtering). The `belief` domain is
+  already registered in §1.2 (§4.2 stores only pointers to belief
+  records; §5 owns the records).
+- **Record shape.** Each `belief.*` record carries:
+  - *subject* — what is believed: a chronicle record reference
+    (`(pass_id, step_seq)`, §1.2's chronicle addressing exception), a
+    relationship edge (`rel.edge.*`, §4.2), an entity (`char.*`/`org.*`/
+    `item.*`), a reputation record (`rep.*`, §5.4), or a state condition
+    by `pred` ID (§3.6) — belief is always anchored to something
+    addressable;
+  - *holder* — the `char.*` or `org.*` ID whose epistemic state this
+    is; org-level beliefs ("the guild knows the shipment was diverted")
+    are first-class;
+  - *stance* — held/disbelieved/uncertain (enum registered per
+    baseline);
+  - *evidence* — an ordered reference list of chronicle record ids
+    grounding the belief, each carrying its own provenance tag
+    (observed/simulated/authored, §1.5); evidence links are append-only
+    — new evidence appends records or links, never edits old ones;
+  - *scope anchor* — optional `scope.*` reference (§3.3) — "known in
+    region X" — the same anchoring pattern §4.2 edges use.
+- **Truth vs belief.** The same split §4.2 applies to edges: truth
+  lives in the referenced record (the event, the edge), belief lives in
+  the holder record — an NPC can act on a false belief. §4.2's
+  believed-by sets are query views over belief records whose subject is
+  that edge (§4 stores the pointer, §5 owns the record; both resolve
+  under the §1.2 dangling-ID policy).
+- **Hidden-event revelation without retroactive edits.**
+  - Hidden events exist as chronicle records tagged GM-only (§1.6; the
+    §3.5 hidden flag maps onto that tag) — present and tagged, never
+    absent (§1.1);
+  - Revelation is **append-only**: a disclosure event appends a new
+    chronicle record and creates/updates holder belief records pointing
+    at the hidden event's id — the underlying record is never edited,
+    so pacing is controlled solely by when disclosure is proposed (AI
+    proposes, code disposes, §1.1);
+  - Replay safety: belief state is a projection over an append-only
+    record set (§1.5), so rewinding replays disclosure history exactly
+    (§1.7) — no secret leaks through a partially replayed edit.
+- **Disclosure state.** Belief records carry §1.6 visibility tags
+  (GM-only vs player-facing), and telling is itself a chronicle event:
+  a disclosure event names holder, subject, and recipient and applies
+  under `request → validate → apply` (§1.1). Player-facing reports are
+  filtered through these tags (§7.1) — no parallel secret copies (§1.6).
+- **Mutations are events.** Every belief gain, loss, stance change, and
+  disclosure is a chronicle event (§1.5); belief records live in the
+  campaign store (§1.7) like every other §5 record.
+
+### 5.4 Reputation & standing
+
+- **Purpose.** Reputation records capture standing keyed by
+  (entity, faction org) — how a `char.*` or `org.*` is regarded by a
+  given faction (`rep` domain registered in §1.2). Reputation makes
+  "the guild trusts you" a queryable fact, not prose.
+- **Record shape.** One `rep.*` record per (holder, faction) pair:
+  - *holder* — the `char.*` or `org.*` ID whose reputation is at
+    stake;
+  - *faction* — the `org.*` ID whose view is measured (§4.3 orgs);
+  - *standing* — a graded numeric score; the current value is a
+    **derived projection** — a disposable materialized value (§1.1),
+    recomputable from the recorded delta history;
+  - *delta history* — the chronicle events that moved standing, each
+    with evidence (the causing chronicle record, `(pass_id, step_seq)`)
+    and a provenance tag (§1.5) — no hidden counter the log cannot
+    explain, the same principle as §5.2's clocks;
+  - uniqueness: exactly one **live** record per (holder, faction) pair
+    — a new faction is a new record, never a new field on an old one;
+    a retired record is tombstoned (§1.8), and a later record for the
+    same pair (e.g., a re-formed faction) takes a fresh slug — retired
+    IDs are never reused (§1.2).
+- **Visibility.** rep records carry §1.6 tags: GM-only records for
+  hidden faction opinions; player-facing records surface what a
+  character knows of their own standing. Belief about reputation is
+  itself a belief: a character's belief about their standing is a
+  `belief.*` record (§5.3) whose subject is a `rep.*` record — true
+  standing and believed standing stay separate.
+- **Cohesion seam (§4.3).** §4.3 defines cohesion as reading
+  per-faction standing by `rep.*` ID; this section owns the reputation
+  side of that seam: rep records are queryable by faction org id and
+  the current standing projection is the input cohesion reads. The
+  cohesion computation itself (inputs → level, e.g. cohesive → strained
+  → fractured) stays simulation-side per §4.3/§7 — §5 adds nothing to
+  it and defines no new entity kinds (§4.3's "no second mechanism"
+  clause).
+- **Mutations are events.** Standing changes are chronicle events with
+  delta + evidence under `request → validate → apply` (§1.1, §1.5);
+  retired reputations are tombstoned (§1.8), references report as
+  "retired" (§1.2).
+
+### 5.5 Expressiveness check (§1.1)
+
+Every §5 subsystem maps cleanly onto §1 primitives — no parallel
+mechanisms:
+
+- **IDs:** arcs, threads, beliefs, and reputations all use the §1.2
+  grammar with registered domains (`arc`, `thread`, `belief`, `rep`);
+  kinds register per baseline; `chapter.*` references point at the §7.3
+  seam (T6-owned); stable references only, no positional references
+  anywhere (§1.2).
+- **Storage:** all §5 data — arc records, thread records, clock
+  progress events, belief records, evidence links, rep records — lives
+  as tables/records in the single DoltLite campaign store (§1.7); no
+  second store, no side files.
+- **History:** every mutation — arc status, thread progress, belief
+  gain/disclosure, rep deltas — is a chronicle event applied under
+  `request → validate → apply` (§1.1, §1.5); clocks, deadline status,
+  and standing are derived projections rebuildable from the log
+  (§1.1 event sourcing), never hidden mutable counters.
+- **Visibility:** hidden-event revelation is append-only disclosure
+  under §1.6 tags on records already present (§1.1; the §3.5 hidden
+  flag maps onto that tag); belief and rep reports are filtered through
+  the visibility layer (§1.6 consumers, §7.1) — no parallel secret
+  copies.
+- **§3 anchors:** deadlines reuse the §3.6 scheduling-field shape
+  (`scheduled_date`/`window`) with the §3.4 calendar date type;
+  completion conditions and arc stakes reference `pred` state
+  conditions (§3.6 registration); scope anchors use `scope.*` (§3.3);
+  scheduled beats are planned `event.*` records (§3.5).
+- **§4 anchors:** §4.2 believed-by pointers resolve to belief records
+  owned here (§4 stores the pointer, §5 owns the record); participants
+  and faction endpoints are `char.*`/`org.*` references (§4.1, §4.3);
+  reputation is the §4.3 cohesion input by `rep.*` ID — the seam is
+  defined from both sides, and cohesion computation stays simulation-
+  side.
+- **No simulation:** §5 stores data shapes only — deadline-overrun
+  detection, revelation pacing, NPC decisions weighing standing, and
+  cohesion's consumption of reputation are §7/T6 concerns.
 
 ## 6. Runtime & memory (T5 — design pending)
 
