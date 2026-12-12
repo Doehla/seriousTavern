@@ -50,6 +50,26 @@ conventions change. For the development process, see [workflow.md](workflow.md).
   (`#[derive(Serialize)]` / `Deserialize`) — the shapes live in code, not
   in docs.
 
+## Module layout
+
+- Default is one file per module (`foo.rs`). Convert to a directory module
+  (`foo/mod.rs` + `foo/*.rs`) when a file exceeds ~400 lines or holds two
+  or more distinct concerns. An inline `#[cfg(test)] mod tests` counts
+  toward the limit; extract large test modules into a sibling `tests.rs`
+  file within the directory.
+- `mod.rs` holds only the module's shared surface: submodule declarations,
+  small shared items, and re-exports that preserve the public API. No
+  business logic in `mod.rs`.
+- Re-exports keep the crate's public surface stable: internal restructuring
+  must not change what `use serious_tavern::<module>::<item>` resolves to —
+  callers, including `server/tests/`, stay untouched.
+- One concern per file. Split by struct: each significant struct and its
+  impl blocks live in their own file together with supporting code
+  (constructors, validation, row conversions); free functions live with the
+  struct or concern they serve.
+- File names: lowercase snake_case, named after the primary item they
+  contain. No catch-all `utils.rs` / `helpers.rs` / `misc.rs`.
+
 ## Established patterns (follow these)
 
 - Settings resolve in layers: defaults < `serious-tavern.env` beside the
