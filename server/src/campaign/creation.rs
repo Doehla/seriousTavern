@@ -1,0 +1,63 @@
+//! Creation input (§1.3): [`CreationInput`] with its validation
+//! (grammar via `valid_segment`; selections ride [`Selections`]).
+
+use super::baseline::Selections;
+use super::errors::{CampaignError, valid_segment};
+
+// --- creation input (0003-T4: story on the shared store) ------------------------
+
+/// Caller-supplied story-creation request. The baseline lives on `main`
+/// (bootstrap committed it, §1.3), so the input carries no baseline path —
+/// creation validates against the store's baseline manifest rows.
+#[derive(Debug, Clone)]
+pub struct CreationInput {
+    /// Story id: §1.2 kebab-case slug (store story-name rules); doubles as
+    /// the story branch name (story identity = branch, no registry table).
+    pub story_id: String,
+    /// Human-readable story name (manifest `story.name`).
+    pub name: String,
+    /// Module selections; each value must be a non-empty word segment
+    /// (§1.2 word grammar — selection values are not branch names, so they
+    /// do not follow the store's kebab-case story-name rules).
+    pub selections: Selections,
+    /// Opening narration for `create#0`; must be non-empty.
+    pub start_message: String,
+}
+
+impl CreationInput {
+    /// §1.4: every input check happens BEFORE story manifest rows are
+    /// written and the branch is committed. Story ids go through the
+    /// store's story-name validator (single source of truth); selection
+    /// values use the word-segment grammar.
+    pub(super) fn validate(&self) -> Result<(), CampaignError> {
+        crate::store::validate_story_name(&self.story_id)
+            .map_err(|e| CampaignError::Invalid(e.to_string()))?;
+        if self.name.trim().is_empty() {
+            return Err(CampaignError::Invalid("story name is empty".into()));
+        }
+        if self.start_message.trim().is_empty() {
+            return Err(CampaignError::Invalid("start message is empty".into()));
+        }
+        for (field, value) in self.selections.iter() {
+            if value.trim().is_empty() || !valid_segment(value) {
+                return Err(CampaignError::Invalid(format!(
+                    "selection `{field}` = `{value}` invalid"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Selections {
+    /// (manifest key suffix, value) pairs in stable order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            ("ruleset", self.ruleset.as_str()),
+            ("prompt_config", self.prompt_config.as_str()),
+            ("calendar_module", self.calendar_module.as_str()),
+            ("scene_tracker", self.scene_tracker.as_str()),
+        ]
+        .into_iter()
+    }
+}
