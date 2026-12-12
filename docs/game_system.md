@@ -28,72 +28,248 @@ checklist T1–T7; gitignored flow state) and the Decisions log in
   histories, selective per data type. Schema versioning + migrations from
   day one.
 
-## 1–2. Foundations (T1 — design pending)
+## 1–2. Foundations (T1 — complete)
 
-Settled direction:
+The foundation every subsystem builds on: identity, canonical state,
+history, visibility, versioning, and migrations. Later sections inherit
+these rules and extend them only by adding domains/kinds (§1.2) or
+passes (§9) — never with parallel mechanisms.
 
-- **Stable namespaced IDs** for every entity — grammar **adopted**
-  (user-confirmed 2026-12-11): `<domain>.<kind>.<slug>`
-  (`char.npc.jane-doe`, `lore.item.silver-key`, `event.*`, `org.*` …),
-  assigned at authoring time, immutable once shipped in a baseline,
-  stable across campaign materialization; exact grammar + validation
-  finalized in T1. References are by ID, never array indices or
-  positions. Explicit dangling-ID policy.
-- **Materialized campaign lifecycle (replaces delta-only storage):**
-  the shipped baseline (campaign template) is immutable and read-only. At
-  campaign creation its content is **materialized — copied into a per-game
-  campaign folder** — and from then on the campaign's files are the single
-  canonical, mutable record for that game. This eliminates dual records
-  ("baseline's Amelia" vs "the campaign's Amelia") that could feed
-  conflicting inputs to the AI: after materialization there is exactly one
+### 1.1 Design principles
+
+- **AI proposes; code disposes.** Every state change originates as an AI
+  tool proposal; deterministic code validates and applies it
+  (`request → validate → apply`, §0/§8). Code owns state; the AI never
+  writes state directly.
+- **One canonical record.** A materialized campaign's files are the
+  single canonical mutable record for that game (§1.3); the chronicle
+  is the single immutable log (§1.5). No dual records, no second source
+  of truth — materialization exists precisely to kill the "baseline's
+  Amelia vs the campaign's Amelia" conflict.
+- **Event sourcing.** History is an append-only chronicle; current state
+  is a derived projection, rebuildable from it (§1.5). Projections are
+  disposable; the log is authoritative.
+- **Deterministic identity.** Event ids are deterministic
+  (`(pass_id, step_seq)`, §9.1); replay/recovery identity keys on
+  content hashes (`dolt_hashof_table`, stable across processes), never
+  DoltLite commit hashes (nondeterministic — §9.2).
+- **Stable references.** Everything is referenced by stable namespaced
+  ID (§1.2) — never array indices or positions.
+- **Versioned by default.** State changes are staged then committed
+  atomically at checkpoint barriers (§9.2); the user-facing vocabulary is
+  git-flavored (tag = save, branch = what-if fork, rewind/regenerate =
+  recovery ops — §1.7).
+- **Visibility is cross-cutting.** Every entity and event carries
+  GM-only vs player-facing visibility (§1.6); nothing is secret by
+  omission.
+- **Minimal footprint.** One backend process; one versioned store file
+  per campaign (§6); the `doltlite` crate is the sole new runtime
+  dependency (rationale in the Decisions log, docs/architecture.md);
+  `imbl` is the pre-approved persistent structure for in-memory roots
+  (§1.5).
+
+Expressiveness check: every subsystem in §3–§5 is expressible on these
+primitives — calendar/rules/lore as baseline content materialized at
+creation (§1.3) with stable IDs (§1.2) and module handles (§3);
+characters/orgs/inventory as entity records referencing catalog items
+and typed edges by ID (§4); arcs/threads/clocks as state derived from
+the chronicle (§1.5, §5); knowledge/reputation/protected lists as
+derived state under the visibility layer (§1.6, §5, §7.1).
+
+### 1.2 Stable namespaced IDs
+
+Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
+
+- **Form:** `<domain>.<kind>.<slug>` — three dot-separated segments
+  (`char.npc.jane-doe`, `lore.item.silver-key`, `item.catalog.ration`,
+  `event.scheduled.harvest-fair`, `org.guild.thieves-market` …):
+  - `domain` — registered subsystem namespace: `char`, `org`, `item`,
+    `lore`, `loc`, `scope`, `rule`, `event`, `arc`, `thread`, `belief`,
+    `rep`, `chapter`, `prompt`, `profile`, `save`. Domains are
+    extensible by registration; existing domains are never repurposed.
+  - `kind` — entity class within the domain (`npc`/`pc` under `char`;
+    `catalog`/`owned` under `item`; `scheduled` under `event`; …).
+  - `slug` — kebab-case identifier, unique within `(domain, kind)`.
+- **Validation:** each segment matches `^[a-z][a-z0-9_]*$`, except
+  `slug`, which matches kebab-case `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`;
+  the triple `(domain, kind, slug)` is unique per campaign store.
+  Validation runs at authoring/creation time and again at apply time.
+- **Lifecycle:** assigned at authoring time (baseline content) or
+  creation time (campaign content); **immutable once shipped** in a
+  baseline and stable across campaign materialization — Game A and
+  Game B materialize identical IDs. Campaign-created entities use the
+  same grammar; code assigns the ID at creation (derived from the
+  creating pass, §9.1). Renames are chronicle events, not ID changes.
+- **Chronicle records are the exception by design:** event records are
+  addressed by the deterministic system id `(pass_id, step_seq)`
+  (§1.5/§9.1), not by the ID grammar — they are log entries, not
+  referenced entities. Authored/planned events (calendar events,
+  protected-list entries) are entities and use `event.*` IDs.
+- **No positional references anywhere:** entity lists are never
+  referenced by index/offset; order is either inherent (chronicle
+  sequence, `step_seq`) or stored as an explicit ordered reference list
+  of IDs.
+- **Dangling-ID policy (two-pass resolve):** at apply time, a write
+  whose references do not resolve is rejected by validation with the
+  missing ID named; at load/rebuild time, pass 1 loads all entities and
+  pass 2 resolves references, collecting unresolved ones into a
+  GM-visible dangling-reference report — never silently dropped, never
+  fatal to the loader. Retired content is tombstoned (§1.8); retired
+  IDs are never reused, and references to tombstones are reported as
+  "retired" (distinct from "missing").
+
+### 1.3 Materialized campaign lifecycle
+
+- The shipped baseline (campaign template) is immutable and read-only.
+  At campaign creation its content is **materialized — copied into a
+  per-game campaign folder** — and from then on the campaign's files
+  are the single canonical, mutable record for that game (replaces
+  delta-only storage). This eliminates dual records ("baseline's
+  Amelia" vs "the campaign's Amelia") that could feed conflicting
+  inputs to the AI: after materialization there is exactly one
   canonical record per entity.
-  - "Game A" and "Game B" materialize from the same shipped baseline and
-    diverge independently; a newer app version ships a newer baseline that
-    only *new* campaigns materialize from — existing campaigns are never
-    retroactively changed.
-  - Each campaign records the baseline version it was created from
-    (provenance for migrations and "what's new" comparisons).
-  - Saves/checkpoints = **named refs over checkpoints** (git-flavored
-    vocabulary): a checkpoint is a campaign-folder snapshot + chronicle
-    position; a **save (tag)** is a named, immutable ref to a checkpoint —
-    chapter closes auto-tag; a **what-if branch** is a named ref that
-    forks at a checkpoint and continues independently. Mechanism (adopted
-    2026-12-11 after verification spike): **DoltLite** — a version-
-    controlled SQLite fork — holds chronicle, derived state, graph, and
-    embeddings in one file with native atomic stage-then-commit, tags,
-    and branches; the chronicle stays the single authoritative log (no
-    second source of truth). Replay/identity key on content hashes
-    (table hashes), never DoltLite commit hashes (nondeterministic);
-    T1 finalizes how folder assets (avatars, voice samples, journal
-    sidecars) relate to refs.
+- **Campaign folder** — the unit of materialization, versioned as a
+  unit (mechanism: §1.7):
+  - the **campaign store** — one DoltLite prolly file holding chronicle
+    + derived state + graph tables + vec1 embeddings (§6); one write
+    transaction touches one file-backed DB;
+  - `assets/` — avatar/portrait images, voice samples: presentation
+    assets stored content-hash-keyed; assignment is state (a store
+    record referencing the hash), pixels are assets (§4);
+  - `journal/` — append-only pass-journal sidecars (§9.2), stored
+    content-hash-keyed;
+  - a **manifest** held inside the campaign store (versioned with it —
+    no second record): campaign identity, baseline provenance,
+    `schema_version`, selections (rule set, prompt configuration,
+    calendar module, scene-tracker schema), ref index.
+- **Game A / Game B:** materialize from the same shipped baseline and
+  diverge independently; a newer app version ships a newer baseline
+  that only *new* campaigns materialize from — existing campaigns are
+  never retroactively changed.
+- **Provenance:** each campaign records the baseline version it was
+  created from (manifest) — for migrations and "what's new"
+  comparisons.
+- The **creation flow** is a pass on the §9 pipeline spine (§9.4):
+  materialize → validate → apply, atomic with the chronicle's opening
+  event (§1.4).
+
+### 1.4 Campaign creation inputs & start message
+
 - **Campaign creation inputs:** creating a campaign assembles it from
   baseline + player choices: baseline selection (provenance recorded),
-  scope/setting declarations, player character (persona) setup, avatar
-  assets, rule-set selection, prompt-configuration selection, and the
-  campaign start message (below).
+  scope/setting declarations (calendar module, scope hierarchy), player
+  character (persona) setup, avatar assets, rule-set selection,
+  prompt-configuration selection, scene-tracker schema selection
+  (default embedded, §6.1), and the campaign start message (below).
+  The flow is a §9 pass (§1.3); every input is validated against the
+  ID grammar and the baseline's manifest before materialization
+  completes.
 - **Campaign start message:** the opening message that kicks off the
-  world — sets the initial scene, tone, and narrative voice. Authored by
-  the player/GM or AI-generated from campaign state and player-reviewed
-  before use. Delivered once at campaign start (SillyTavern first-message
-  lesson: the opening defines style/length more than anything else);
-  opening variants may exist as alternatives/branch points. Seeds the
-  initial scene-tracker state and the chronicle's opening event.
-- **Immutable event chronicle (event sourcing):** append-only log of
-  events is the audit trail and recall source; campaign files are the
-  materialized working state, kept in sync transactionally with event
-  application (`request → validate → apply` appends the event *and* updates
-  the files). A cheap runtime store holds turn state. Every write carries
-  provenance (observed / simulated / authored).
-- **Visibility layer:** cross-cutting on every entity — GM-only vs
-  player-facing. Drives hidden events, secret lore, belief disclosure, and
-  the post-tick report filtering.
-- **Save engineering:** `schema_version` + append-only single-step
-  migration chain; never reuse retired IDs; tombstone map for removed
-  content; tagged formats skip unknown fields; refuse too-new saves
-  cleanly.
+  world — sets the initial scene, tone, and narrative voice. Authored
+  by the player/GM or AI-generated from campaign state and
+  player-reviewed before use. Delivered once at campaign start
+  (SillyTavern first-message lesson: the opening defines style/length
+  more than anything else). Opening variants may exist as
+  alternatives/branch points — what-if branches from the opening
+  checkpoint (§1.7). Seeds the initial scene-tracker state (§6.1) and
+  the chronicle's opening event (§1.5) — the first record of the
+  campaign's history.
 
-Open for T1: concrete ID grammar, checkpoint/snapshot mechanics for
-materialized campaign folders, chronicle schema, migration mechanics.
+### 1.5 Event chronicle & event sourcing
+
+- **Append-only chronicle.** The chronicle is the immutable event log —
+  the audit trail and recall source for the whole game (§0). Current state
+  is a derived projection, rebuildable from the log (§1.1): projections are
+  disposable, the log is authoritative. The chronicle is physically never
+  deleted; immutability is a hard invariant (§9.2).
+- **Settled record schema** (incremental-by-design): every record
+  carries `{id, day/date, scope, type, payload, visibility, provenance}`.
+  - `id` — deterministic `(pass_id, step_seq)` (§9.1), not an ID-grammar
+    entity id (§1.2);
+  - `day/date` — in-game calendar day (§3 calendar module); `scope` — the
+    scope the event belongs to (§1.2 `scope` domain);
+  - `type` — event kind, extensible by registration;
+  - `payload` — the change itself;
+  - `visibility` — GM-only vs player-facing (§1.6);
+  - `provenance` — observed / simulated / authored (every write carries it).
+  Records are indexed by `(day, scope, type)` for recall queries.
+- **Rebuild strategy.** Rebuild derived state from the last checkpoint
+  (§1.7) and replay only the divergent range; full replay from genesis is
+  the last resort, not the norm (§9.2).
+- **Failed passes never commit.** Stage-then-commit (§9.2) means a failed
+  pass simply never reaches `dolt_commit` — DoltLite-native truncation; no
+  rollback surgery on the log.
+- **Runtime split.** A cheap runtime store holds ephemeral turn state;
+  the campaign store holds the materialized working state (§1.3). Sync is
+  transactional with event application: `request → validate → apply`
+  (§0/§8) appends the event *and* updates store records in one committed
+  unit; content-hash-keyed assets and journal files (§1.3, §1.7) are
+  immutable — they are only ever added by hash, never updated in place.
+- **In-memory derived state.** `imbl` persistent structures back the O(1)
+  in-memory derived-state roots; the store file remains the durable record
+  (§1.7).
+
+### 1.6 Visibility layer
+
+- **Cross-cutting on every entity and event:** each carries a visibility
+  tag — GM-only vs player-facing (§1.1). Nothing is secret by omission:
+  hidden content is present and tagged, never absent (§1.1).
+- **Consumers.** The layer drives hidden events, secret lore, belief
+  disclosure, and post-tick report filtering (§5, §7.1): derived state and
+  reports are filtered through visibility tags rather than storing
+  parallel secret copies.
+
+### 1.7 Checkpoint & snapshot mechanics (DoltLite)
+
+- **DoltLite is the versioned-store foundation** (core T1 deliverable):
+  the official dolthub Rust crate (beta; SQLite 3.55 base; prolly-tree
+  storage). ONE file per campaign holds chronicle + derived state + graph
+  tables + vec1 embeddings (§6). `doltlite` is the sole new runtime
+  dependency (rationale in the Decisions log, docs/architecture.md);
+  `imbl` is for in-memory roots only (§1.5).
+- **Stage-then-commit per §9.2:** *staged* = SQL transaction + `dolt_add`
+  staging; *committed* = `dolt_commit` at checkpoint barriers — atomic and
+  crash-safe (spike-verified). Every pass declares its checkpoint: a
+  DoltLite ref over the campaign store.
+- **User-facing git vocabulary** (user-facing surface over this
+  mechanism): *tag* = save (a named immutable ref to a checkpoint),
+  *branch* = what-if fork, *rewind* = move a ref back to a checkpoint +
+  idempotent replay of the divergent event range, *regenerate* =
+  discard + re-invoke (bad-observation branch, §9.2). Forward navigation =
+  replay of the divergent range.
+- **Replay/recovery identity keys on CONTENT hashes** —
+  `dolt_hashof_table`, stable across processes. DoltLite commit hashes are
+  nondeterministic: never use them as identity (§1.1, §9.2).
+- **Ref grammar (finalized):** refs extend §1.2 by adding kinds under the
+  registered `save` domain — never a parallel mechanism:
+  `save.checkpoint.<slug>` (pass checkpoint; slug derived deterministically
+  from the pass id, §9.1, so checkpoint refs are reproducible across
+  replay), `save.tag.<slug>` (a save — named immutable ref to a checkpoint),
+  `save.branch.<slug>` (a what-if fork). Slugs and uniqueness follow §1.2
+  validation rules; no positional references anywhere.
+- **Folder-asset relationship:** `assets/` and `journal/` files (§1.3) are
+  stored content-hash-keyed; the store record references the hash —
+  assignment is state, pixels are assets (§4). Snapshots are
+  content-addressed, so unchanged files dedupe across checkpoints; the
+  store file is versioned as a unit with the campaign folder (§1.3).
+- **Constraints:** one write transaction touches one file-backed DB
+  (ATTACH interop is read-mostly); format v12 is frozen-but-beta —
+  exact-version readers; durable writes run ~1.6× slower than stock
+  SQLite — immaterial at turn-based volumes.
+
+### 1.8 Migrations & retirement
+
+- **Schema versioning:** `schema_version` lives in the manifest (§1.3);
+  migrations are an append-only single-step chain — never reuse retired
+  IDs (§1.2).
+- **Tombstones:** removed content is tombstoned (map in the store);
+  references to tombstones are reported as "retired" — distinct from
+  "missing" in the dangling-reference report (§1.2 policy).
+- **Format tolerance:** tagged formats skip unknown fields (forward
+  compatibility); too-new saves are refused cleanly with a named reason,
+  never partially loaded.
+- **Baseline provenance** for Game A/B divergence is already recorded per
+  campaign in the manifest (§1.3).
 
 ## 3. World & lore (T2 — design pending)
 
