@@ -10,6 +10,7 @@ pub mod flow;
 pub mod health;
 pub mod ids;
 pub mod store;
+pub mod visibility;
 
 use std::path::PathBuf;
 

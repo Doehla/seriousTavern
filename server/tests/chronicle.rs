@@ -1,6 +1,7 @@
-//! T4 integration suite: chronicle append/query/history, effect round-trip
+//! T4/T5 integration suite: chronicle append/query/history, effect round-trip
 //! through the flow runner, replay determinism, the failed-pass zero-row
-//! guarantee, and rebuild-from-checkpoint equality (§1.5, §4 identity).
+//! guarantee, and rebuild-from-checkpoint equality (§1.5, §4 identity);
+//! plus the visibility layer (audience filtering, §1.6).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,8 +13,8 @@ use serious_tavern::chronicle::{
     self, ChronicleError, ChronicleRecord, Provenance, RecordFilter, Visibility,
 };
 use serious_tavern::flow::{self, Effect, FlowError, Outcome, Pass, Stage};
-use serious_tavern::store::Store;
 use serious_tavern::store::executor::DoltStoreExecutor;
+use serious_tavern::store::{Store, StoreWrite, WriteOp};
 
 /// Test-scoped temp store file: unique per test (pid + counter + label),
 /// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
@@ -113,6 +114,7 @@ fn append_then_query_by_day_scope_type() {
             day: None,
             scope: None,
             rtype: None,
+            visibility: None,
         },
         None,
     )
@@ -134,6 +136,7 @@ fn append_then_query_by_day_scope_type() {
             day: Some(1),
             scope: None,
             rtype: None,
+            visibility: None,
         },
         None,
     )
@@ -145,6 +148,7 @@ fn append_then_query_by_day_scope_type() {
             day: None,
             scope: Some("town"),
             rtype: None,
+            visibility: None,
         },
         None,
     )
@@ -156,6 +160,7 @@ fn append_then_query_by_day_scope_type() {
             day: Some(1),
             scope: Some("town"),
             rtype: Some("greet"),
+            visibility: None,
         },
         None,
     )
@@ -169,6 +174,7 @@ fn append_then_query_by_day_scope_type() {
             day: None,
             scope: None,
             rtype: None,
+            visibility: None,
         },
         Some(2),
     )
@@ -225,6 +231,7 @@ fn append_effect_roundtrip_through_executor() {
             day: None,
             scope: None,
             rtype: None,
+            visibility: None,
         },
         None,
     )
@@ -471,4 +478,214 @@ fn rebuild_rejects_duplicate_ids_in_batch() {
         1,
         "committed state must survive the rejected rebuild"
     );
+}
+
+// --- T5: visibility layer (§1.6) -------------------------------------------------
+
+/// Audience-ceiling filtering: player audience sees player-facing records
+/// only; GM audience sees everything; unfiltered recall is unchanged; and
+/// the hidden row stays PRESENT in the table (§1.1 nothing secret by
+/// omission — the layer filters, it never deletes).
+#[test]
+fn player_audience_excludes_gm_records_gm_audience_sees_all() {
+    let tmp = TempStore::new("t5-audience");
+    let store = tmp.create();
+    let mut gm = rec("pass-a", 0, 1, "town", "secret");
+    gm.visibility = Visibility::Gm;
+    let player = rec("pass-a", 1, 1, "town", "greet");
+    chronicle::append(&store, &gm).expect("append gm");
+    chronicle::append(&store, &player).expect("append player");
+
+    let to_player = chronicle::query(
+        &store,
+        &RecordFilter {
+            day: None,
+            scope: None,
+            rtype: None,
+            visibility: Some(Visibility::Player),
+        },
+        None,
+    )
+    .expect("player query");
+    assert_eq!(ids(&to_player), vec![("pass-a".to_string(), 1)]);
+
+    let to_gm = chronicle::query(
+        &store,
+        &RecordFilter {
+            day: None,
+            scope: None,
+            rtype: None,
+            visibility: Some(Visibility::Gm),
+        },
+        None,
+    )
+    .expect("gm query");
+    assert_eq!(
+        ids(&to_gm),
+        vec![("pass-a".to_string(), 0), ("pass-a".to_string(), 1)]
+    );
+
+    // No audience filter = whole table (pre-T5 behavior unchanged).
+    let unfiltered = chronicle::query(
+        &store,
+        &RecordFilter {
+            day: None,
+            scope: None,
+            rtype: None,
+            visibility: None,
+        },
+        None,
+    )
+    .expect("unfiltered query");
+    assert_eq!(unfiltered.len(), 2);
+
+    // Nothing secret by omission: the GM row is still physically present.
+    store
+        .checkpoint("pass-a", "t5 barrier")
+        .expect("checkpoint");
+    assert_eq!(
+        raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"),
+        2,
+        "hidden content is present and tagged, never absent (§1.1)"
+    );
+}
+
+/// Every visibility variant survives an append → query round-trip through
+/// the store (TEXT forms pinned by the chronicle unit test).
+#[test]
+fn visibility_tags_round_trip_through_store() {
+    let tmp = TempStore::new("t5-roundtrip");
+    let store = tmp.create();
+    for (step_seq, vis) in [(0usize, Visibility::Gm), (1, Visibility::Player)] {
+        let mut r = rec("pass-rt", step_seq, 1, "town", "tagged");
+        r.visibility = vis;
+        chronicle::append(&store, &r).expect("append");
+    }
+    let rows = chronicle::query(
+        &store,
+        &RecordFilter {
+            day: None,
+            scope: None,
+            rtype: None,
+            visibility: None,
+        },
+        None,
+    )
+    .expect("query");
+    assert_eq!(rows.len(), 2);
+    for r in &rows {
+        let expected = if r.step_seq == 0 {
+            Visibility::Gm
+        } else {
+            Visibility::Player
+        };
+        assert_eq!(r.visibility, expected, "tag must round-trip exactly");
+    }
+}
+
+/// The single predicate (`visible_to_audience`, T5 OQ-3) must agree with
+/// the SQL audience filter on the same data — one source of truth for
+/// future report/derived-state consumers (§1.6, §5, §7.1).
+#[test]
+fn predicate_matches_query_filter() {
+    // Pure 2×2 truth table: a record is visible to an audience iff it is
+    // at least as public as the audience (Gm < Player restriction order).
+    for tag in [Visibility::Gm, Visibility::Player] {
+        for audience in [Visibility::Gm, Visibility::Player] {
+            assert_eq!(
+                tag.visible_to_audience(audience),
+                tag >= audience,
+                "predicate must mirror the derived restriction order"
+            );
+        }
+    }
+    assert!(Visibility::Gm.visible_to_audience(Visibility::Gm));
+    assert!(!Visibility::Gm.visible_to_audience(Visibility::Player));
+    assert!(Visibility::Player.visible_to_audience(Visibility::Gm));
+    assert!(Visibility::Player.visible_to_audience(Visibility::Player));
+
+    // Store agreement: query results equal the predicate-filtered set.
+    let tmp = TempStore::new("t5-predicate");
+    let store = tmp.create();
+    let mut gm = rec("pass-p", 0, 1, "town", "x");
+    gm.visibility = Visibility::Gm;
+    chronicle::append(&store, &gm).expect("append gm");
+    chronicle::append(&store, &rec("pass-p", 1, 1, "town", "x")).expect("append player");
+    let all = chronicle::query(
+        &store,
+        &RecordFilter {
+            day: None,
+            scope: None,
+            rtype: None,
+            visibility: None,
+        },
+        None,
+    )
+    .expect("query all");
+    for audience in [Visibility::Gm, Visibility::Player] {
+        let rows = chronicle::query(
+            &store,
+            &RecordFilter {
+                day: None,
+                scope: None,
+                rtype: None,
+                visibility: Some(audience),
+            },
+            None,
+        )
+        .expect("audience query");
+        let expected: Vec<(String, usize)> = all
+            .iter()
+            .filter(|r| r.visibility.visible_to_audience(audience))
+            .map(|r| (r.pass_id.clone(), r.step_seq))
+            .collect();
+        assert_eq!(
+            ids(&rows),
+            expected,
+            "SQL filter must match the Rust predicate for {audience:?}"
+        );
+    }
+}
+
+/// MINOR-1 regression (T5 review): OQ-6 strictness lives on the READ
+/// path. A row whose visibility TEXT is unknown — written behind the
+/// enum, e.g. by a future migration or a hand-edited store — must be a
+/// hard error on recall, never silently dropped. The shared `parse` is
+/// Option-only; chronicle maps `None` → `InvalidVisibility`.
+#[test]
+fn unknown_visibility_text_is_a_strict_read_error() {
+    let tmp = TempStore::new("t5-strict");
+    let store = tmp.create();
+    // Raw insert bypassing chronicle::append validation (the only way to
+    // get an out-of-enum tag past the writer).
+    store
+        .apply_write(&StoreWrite {
+            table: "chronicle".to_string(),
+            op: WriteOp::Insert,
+            row: json!({
+                "id": "pass-x#0",
+                "pass_id": "pass-x",
+                "step_seq": 0,
+                "day": 1,
+                "scope": "town",
+                "type": "greet",
+                "payload": "{}",
+                "visibility": "bogus",
+                "provenance": "observed",
+            }),
+        })
+        .expect("raw insert");
+    assert!(matches!(
+        chronicle::query(
+            &store,
+            &RecordFilter {
+                day: None,
+                scope: None,
+                rtype: None,
+                visibility: None,
+            },
+            None,
+        ),
+        Err(ChronicleError::InvalidVisibility { .. })
+    ));
 }

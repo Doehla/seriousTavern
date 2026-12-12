@@ -31,31 +31,11 @@ use doltlite::Value;
 
 // --- enums (OQ-6: strict typed enums with serde) --------------------------------
 
-/// Visibility tier (§1.6): what an event is allowed to surface to.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Visibility {
-    /// Game-master only.
-    Gm,
-    /// Player-facing.
-    Player,
-}
-
-impl Visibility {
-    /// Parse the stored TEXT form; unknown strings are a [`ChronicleError`]
-    /// (strict — OQ-6 keeps the enum exhaustive, never stringly-typed).
-    pub fn parse(raw: &str) -> Result<Visibility, ChronicleError> {
-        // The stored TEXT is the bare lowercase form (see
-        // `visibility_to_text`) — not JSON-quoted.
-        match raw {
-            "gm" => Ok(Visibility::Gm),
-            "player" => Ok(Visibility::Player),
-            _ => Err(ChronicleError::InvalidVisibility {
-                value: raw.to_string(),
-            }),
-        }
-    }
-}
+// Visibility is cross-cutting (§1.6, T5 OQ-1): the shared module owns the
+// type and chronicle re-exports it, so T4's API is unchanged. Strictness
+// lives HERE — the shared `parse` is error-free (Option); every chronicle
+// read path maps `None` to `InvalidVisibility` (OQ-6 unchanged).
+pub use crate::visibility::Visibility;
 
 /// Event provenance (§1.5): where a record came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -209,14 +189,6 @@ impl From<StoreError> for ChronicleError {
 
 // --- row conversion ---------------------------------------------------------------
 
-/// TEXT form of a [`Visibility`] (matches the serde lowercase rename).
-fn visibility_to_text(v: Visibility) -> &'static str {
-    match v {
-        Visibility::Gm => "gm",
-        Visibility::Player => "player",
-    }
-}
-
 /// TEXT form of a [`Provenance`] (matches the serde lowercase rename).
 fn provenance_to_text(p: Provenance) -> &'static str {
     match p {
@@ -239,7 +211,7 @@ fn record_row(record: &ChronicleRecord) -> serde_json::Value {
         "type": record.rtype,
         "payload": serde_json::to_string(&record.payload)
             .expect("payload pre-validated by validate()"),
-        "visibility": visibility_to_text(record.visibility),
+        "visibility": record.visibility.as_text(),
         "provenance": provenance_to_text(record.provenance),
     })
 }
@@ -276,6 +248,13 @@ fn row_to_record(row: &doltlite::Row) -> Result<ChronicleRecord, ChronicleError>
     let payload_text = text(6)?;
     let payload: serde_json::Value = serde_json::from_str(&payload_text)
         .map_err(|e| ChronicleError::Store(StoreError::Sql(format!("payload is not JSON: {e}"))))?;
+    // OQ-6 strictness: unknown visibility TEXT is a hard error here (the
+    // shared parse is Option-only; chronicle owns the strictness).
+    let visibility_text = text(7)?;
+    let visibility =
+        Visibility::parse(&visibility_text).ok_or(ChronicleError::InvalidVisibility {
+            value: visibility_text,
+        })?;
     Ok(ChronicleRecord {
         pass_id,
         step_seq,
@@ -283,7 +262,7 @@ fn row_to_record(row: &doltlite::Row) -> Result<ChronicleRecord, ChronicleError>
         scope: text(4)?,
         rtype: text(5)?,
         payload,
-        visibility: Visibility::parse(&text(7)?)?,
+        visibility,
         provenance: Provenance::parse(&text(8)?)?,
     })
 }
@@ -301,6 +280,12 @@ pub struct RecordFilter {
     pub scope: Option<&'static str>,
     /// Exact event-type match (open vocabulary, §1.5).
     pub rtype: Option<&'static str>,
+    /// Audience ceiling (T5 OQ-2): a record is returned iff its tag is
+    /// visible to this audience (`Visibility::visible_to_audience` —
+    /// `record.visibility >= audience` under the `Gm < Player` order).
+    /// Player audience sees player-facing records only; GM sees all;
+    /// `None` = no visibility filtering (whole table, pre-T5 behavior).
+    pub visibility: Option<Visibility>,
 }
 
 impl RecordFilter {
@@ -320,6 +305,13 @@ impl RecordFilter {
         if let Some(rtype) = self.rtype {
             conds.push("type = ?".to_string());
             params.push(Value::Text(rtype.to_string()));
+        }
+        if let Some(audience) = self.visibility {
+            // Audience ceiling: return records at least as public as the
+            // audience. `visibility >= ?` mirrors the Rust-side predicate
+            // (`Visibility::visible_to_audience`) exactly.
+            conds.push("visibility >= ?".to_string());
+            params.push(Value::Text(audience.as_text().to_string()));
         }
         let clause = if conds.is_empty() {
             String::new()
@@ -562,7 +554,7 @@ mod tests {
                 format!("\"{text}\""),
                 "serde form must be the quoted lowercase text"
             );
-            assert_eq!(visibility_to_text(v), text);
+            assert_eq!(v.as_text(), text);
             assert_eq!(Visibility::parse(text).expect("parse"), v);
         }
         for (p, text) in [
@@ -578,14 +570,28 @@ mod tests {
             assert_eq!(provenance_to_text(p), text);
             assert_eq!(Provenance::parse(text).expect("parse"), p);
         }
-        // Strictness: unknown TEXT is a hard error (OQ-6).
-        assert!(matches!(
-            Visibility::parse("public"),
-            Err(ChronicleError::InvalidVisibility { .. })
-        ));
+        // Shared parse is error-free by design (T5 OQ-1): unknown TEXT is
+        // `None`; chronicle's strictness maps it to `InvalidVisibility` on
+        // its read paths (OQ-6).
+        assert_eq!(Visibility::parse("public"), None);
+        assert_eq!(Visibility::parse("unit-test"), None);
         assert!(matches!(
             Provenance::parse("unit-test"),
             Err(ChronicleError::InvalidProvenance { .. })
         ));
+        // NIT-1 pin (T5 review): the stored TEXT forms must sort
+        // lexicographically in the same order as the derived `Ord` — the
+        // chronicle SQL audience filter (`visibility >= ?`) relies on this
+        // invariant (see visibility.rs `as_text`).
+        let variants = [Visibility::Gm, Visibility::Player];
+        for a in variants {
+            for b in variants {
+                assert_eq!(
+                    a < b,
+                    a.as_text() < b.as_text(),
+                    "TEXT order must mirror enum order"
+                );
+            }
+        }
     }
 }
