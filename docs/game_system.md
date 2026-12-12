@@ -1339,7 +1339,23 @@ configurable **profile** record in the campaign store (§6.3).
   output feeds §7.1 date-change detection and presence/anchoring inputs;
   its topics feed recall salience (§6.4).
 
-## 7. Simulation loop & chapters (T6 — design pending; direction settled)
+## 7. Simulation loop & chapters (T6 — complete)
+
+The simulation loop advances the world between and beneath player
+sessions. The day-rollover tick (§7.1) is the flagship flow on the §9
+spine; schedule adjustments (§7.2) land §3.6's deferred adjustment
+algorithm; chapters (§7.3) close and distill periods of history.
+Everything below lives as records/tables in the ONE versioned campaign
+store (§1.7); mutations are chronicle events (§1.5); visibility is
+tagged (§1.6); every multi-step flow is named pure stages returning
+`(context, effects)` on the §9.1 spine, recovered via the shared §9.2
+path.
+
+- **Subsection map:** §7.1 day-rollover tick; §7.2 schedule adjustments
+  (propose → GM applies); §7.3 chapters & distillation; §7.4 tick
+  checkpointing & the granularity decision; §7.5 simulation fidelity
+  (LOD) & budgets; §7.6 player anchoring & provenance; §7.7 bookkeeping
+  passes (inputs/outputs); §7.8 orchestration, recovery & ID domains.
 
 ### 7.1 Day-rollover tick (user-confirmed)
 
@@ -1373,9 +1389,29 @@ code passes first, LLM narrative passes second):
 
 Design requirements:
 
-- **Idempotent/replayable ticks** — crash mid-tick, rerun, same result
-  (event-sourced replay). Multi-day skip/catch-up semantics defined
-  explicitly.
+- **Idempotent/replayable ticks** — crash mid-tick, rerun, same result:
+  - the tick declares its checkpoint as a DoltLite ref
+    (`save.checkpoint.<slug>`, slug derived deterministically from the
+    pass id, §1.7); the day's writes are staged in a SQL transaction and
+    committed atomically at the phase barrier (`dolt_add` + `dolt_commit`,
+    §9.2) — a failed phase simply never commits (§1.5);
+  - recovery reruns the shared §9.2 path: restore the checkpoint, replay
+    the chronicle range, and re-inject journaled model observations
+    (`{pass_id, step_seq, profile_id, input_hash, output, …}`) instead of
+    re-invoking models — replay identity keys on content hashes, never
+    DoltLite commit hashes (§1.7); a bad simulated output takes the
+    bad-observation branch (discard + re-invoke, §9.2);
+  - rerunning a tick from its checkpoint reproduces the same events
+    because inputs (chronicle range, journaled observations, store state
+    at the checkpoint) are fixed — event ids are deterministic
+    `(pass_id, step_seq)` (§9.1).
+- **Multi-day skip/catch-up semantics:** skipping days (or catching up
+  after absence) is the same mechanism as a normal tick — one batched
+  pass per window (below), with one checkpoint per simulated day (§7.4;
+  the batched pass issues day-scoped pass ids so each day's checkpoint
+  ref stays unique and deterministic): a failure mid-window loses only
+  the failed day, and the rerun replays
+  the window deterministically from the last good day checkpoint.
 - **Multi-day batching (user-confirmed):** when advancing several days at
   once (e.g., skipping a week), process all days in a single batched pass
   — one sweep over orgs/NPCs/bookkeeping across the whole window — rather
@@ -1406,11 +1442,15 @@ Design requirements:
   show the *steps* being taken to increment world state (feedback that
   things are happening) while their outputs stay hidden; once outputs are
   determined, run an **awareness check** against the PC's knowledge/beliefs
-  and display a short "what your character knows/notices" digest. Things
-  the character has declared knowledge of are shown; GM-only outputs are
-  not.
-- **Orchestration:** the tick is the pipeline spine's flagship flow (§9);
-  T6 decides checkpoint granularity inside multi-day batched passes.
+  (§5.3 belief records: holder, stance, evidence) and display a short
+  "what your character knows/notices" digest — the "what changed while you
+  were away" report. Things the character has declared knowledge of are
+  shown; GM-only outputs are not. The digest is filtered through the §1.6
+  visibility tags and §5.3 disclosure state — no parallel secret copies —
+  and each shown item traces to its chronicle record (§1.5).
+- **Orchestration:** the tick is the pipeline spine's flagship flow (§9,
+  §7.8); checkpoint granularity inside multi-day batched passes is
+  decided in §7.4 (per-day).
 
 ### 7.2 Schedule adjustments (user-confirmed: propose → GM applies)
 
@@ -1418,12 +1458,63 @@ When simulation invalidates a scheduled event, the tick **flags the
 inconsistency and proposes an adjustment with reasoning**; the AI-GM applies
 it as a recorded, justified change. No silent auto-cascades.
 
+This section owns the adjustment *algorithm* deferred by §3.6 (which
+defines the data shape only). Authority model throughout:
+`request → validate → apply` (§1.1) — AI proposes, deterministic code
+disposes.
+
+- **Calendar dependency inspection (tick phase 5).** The tick reads §3.6
+  scheduling fields (`scheduled_date`, `window`, prerequisites, resource
+  requirements) for events due or falling inside the simulated window and
+  evaluates each prerequisite against current projected state: `pred`
+  state predicates, referenced `event.*` ids, `item.*`/`resclass.*`
+  resource checks (§4.4 inventory is the resource-state source), and scope
+  conditions (§3.3). Date/window comparisons run through the calendar
+  module's date arithmetic (§3.4) — consumers never special-case a
+  concrete calendar.
+- **Detection.** A broken prerequisite, a window violation, or a resource
+  shortfall raises an **inconsistency flag** (GM-visible, carried as a
+  chronicle record, §1.5) — flags are never auto-applied.
+- **Proposal shape.** Each adjustment proposal carries: the target event
+  id; the proposed change (new `scheduled_date`/window, prerequisite
+  substitution, resource substitution); the reasoning — the broken
+  prerequisite plus evidence chronicle ids; and the **computed dependent
+  set** (events whose §3.6 prerequisites reference the target — a cascade
+  is proposed as one bundle, never auto-applied event-by-event).
+- **Validate.** Deterministic code validates every proposal before apply:
+  ID grammar and dangling-reference policy (§1.2), date/window arithmetic
+  (§3.4), resource quantities against §4.4 records, and protected-list
+  invariants (§7.1) — player-agreed events (§3.5 flags) require player
+  confirmation before their adjustment may apply.
+- **Apply.** The AI-GM (or the player, for protected items) applies an
+  accepted proposal as a recorded, justified change: one committed unit
+  (§1.5 runtime split) that appends the chronicle event (carrying the
+  reasoning and evidence links, provenance `authored`/`simulated`) and
+  updates the event record's scheduling fields (§3.6). Rejected proposals
+  remain flags — the log records both the proposal and its disposition.
+- **World-consistency checks share this flow.** Non-schedule
+  inconsistencies (a dead NPC referenced by an event, conflicting events
+  on one date, dangling references from the §1.2 load report) are raised
+  by the bookkeeping passes (§7.7) as the same flag → proposal →
+  `request → validate → apply` flow; the final reconcile stage (§9.2)
+  flags residual ones for GM resolution instead of silently applying
+  changes.
+
 ### 7.3 Chapters (user-confirmed: manual close + auto-suggest)
 
 A chapter closes a period of history and distills it (e.g., spring semester
 → summer closes spring semester). Goal: context management + bookmarks to
 move events along.
 
+- **Membership & pacing (completes the §5.1 seam).** A chapter is defined
+  as the chronicle range between two close boundaries; beats and arcs group
+  into it by membership — any arc whose events fall inside the range
+  belongs to that chapter, and the close pass sets each such arc's
+  `chapter.*` ref (§5.1) to the closing chapter, where it remains as a
+  permanent pointer. Pacing ruling: chapters manage memory and bookmarks,
+  they do not gate simulation — the day-rollover tick runs unchanged
+  across chapter boundaries, and a close never pauses or conditions the
+  loop.
 - **Close triggers:** player/GM can close manually; the system also
   **auto-suggests** close-worthy moments — scoped to **longer arcs with
   natural seams** (semester end, arc resolved), not scene- or day-scale
@@ -1440,6 +1531,253 @@ move events along.
   natural save points and natural branch points (ties into the baseline /
   campaign divergence model). Closed content stays retrievable via recall,
   just not hot in context.
+- **Close flow (manual + auto-suggest, both player-confirmed).** Auto-
+  suggest evaluates seam candidates — arc resolved (§5.1 status), term-end
+  markers from the calendar module's festival/hook points (§3.4), clusters
+  of completed threads (§5.2) — and emits a close *suggestion*; an actual
+  close requires explicit player confirmation (the pass sits in
+  paused-for-approval, §9.1). Manual close skips detection but runs the
+  same close pipeline.
+- **Close is a stage on the spine.** The chapter-close pass is named pure
+  stages returning `(context, effects)` (§9.1): collect chronicle range →
+  distill → commit checkpoint + tag → archive; recovery rides the shared
+  §9.2 path (a failed distillation never commits — the lower tiers stay
+  intact, §6.5).
+- **Distillation pipeline (rides §6.5 tier transitions).** Chapter close
+  promotes Tier 1 turn summaries and Tier 2 scene/arc digests over the
+  chapter's chronicle range into Tier 3 distilled snapshots (per-scope
+  world-fact digests, campaign-bible entries); summarization-model calls
+  are effects resolved through the §6.7 role→profile wiring. Provenance is
+  preserved: every distillate record references the source chronicle ids
+  it derives from (§6.5), so recall can always drill from distillate to
+  raw records.
+- **Hierarchy mapping.** raw chronicle = Tier 0; daily digests = the 1→2
+  transition run at the day-rollover tick (§6.5, §7.1); chapter distillate
+  = Tier 3; campaign bible = persistent Tier 3 records (static facts that
+  survive chapter close and feed assembly Layers 1–2, §6.6). Higher tiers
+  feed context assembly; all tiers remain recall-queryable.
+- **State-vs-history rule, concretized.** Only *history* distills — what
+  happened; *state* survives — what is true now. Live state (relationship
+  edges §4.2, org cohesion §4.3, inventories §4.4, beliefs §5.3,
+  reputation §5.4) is never distilled away or archived. Acceptance shape:
+  chapter close yields a distillate + a checkpoint, archived detail stays
+  queryable, and live state survives intact.
+- **Bookmark handles (ties to §7.4).** Chapter close commits a checkpoint
+  ref (`save.checkpoint.*`, §1.7) and writes a named tag (`save.tag.*`) —
+  the tag handle for the boundary; the checkpoint doubles as a fork point
+  for what-if branches (`save.branch.*`). Rewind/regenerate map onto the
+  §9.2 vocabulary over the same refs.
+- **Retrieval of closed content.** Closed chapters are never deleted —
+  the chronicle is physically never deleted (§1.5) and records stay in
+  the store; retrieval reuses the single §6.4 recall pipeline over the
+  `(day, scope, type)` index with distillate drill-down (§6.5). Closed
+  content is simply not *hot* in Layer 2 assembly anymore (§6.6).
+
+### 7.4 Tick checkpointing & granularity decision (T6 — §9.4 acceptance)
+
+The §9.4 seam leaves checkpoint granularity inside multi-day batched
+passes to T6 (per-phase or per-day, never per-step). **Decision:
+per-day granularity** — one checkpoint ref per simulated in-game day,
+committed atomically at that day's phase barrier.
+
+- **Rationale.**
+  - Per-day aligns recovery with the user-facing unit ("the world as of
+    day N"), the calendar module's day type (§3.4), and the daily-digest
+    tier transition (§6.5, §7.1 phase 6) — one coherent artifact per day.
+  - Journal re-injection (§9.2) already makes re-running a day cheap:
+    journaled observations are replayed instead of re-invoking models, so
+    per-phase checkpoints would buy little recovery precision.
+  - Per-phase refs would multiply ref bookkeeping ~7× per day (a week
+    skip ≈ 49+ refs) with no user-visible benefit — refs are stable,
+    non-positional handles (§1.2), and a flood of micro-refs degrades the
+    tag/branch UX rather than helping it.
+  - Within a day the pass still stage-then-commits (§9.2): a crash mid-day
+    never commits a partial day (ACID barrier), and the rerun replays only
+    the failed day from the last good day checkpoint — "one failure cannot
+    lose the whole window" (§9.4) holds at day granularity.
+- **Handle exposure (acceptance criterion).**
+  - *Chapter close* exposes a **tag** handle: `save.tag.<slug>` — a named
+    immutable ref to the chapter-close checkpoint (§1.7, §7.3).
+  - *Per-day boundaries* expose **branch/rewind** handles: each day
+    checkpoint (`save.checkpoint.<slug>`, slug derived deterministically
+    from the pass id) is a legal fork point for `save.branch.<slug>`
+    what-if branches and a rewind target. Multi-day batched passes
+    (§7.1) issue **day-scoped pass ids** — one per simulated in-game day,
+    incorporating the date — so each day yields a unique deterministic
+    checkpoint ref under §1.2 uniqueness, and replays reproduce the same
+    refs.
+- **Recovery ops map onto §9.2 vocabulary over these refs:** *tag* = save
+  (named immutable ref), *branch* = what-if fork at a day/chapter
+  checkpoint, *rewind* = move a ref back to a checkpoint + idempotent
+  replay of the divergent event range, *regenerate* = bad-observation
+  branch (discard a journaled output + re-invoke). Replay identity keys on
+  content hashes, never DoltLite commit hashes (§1.7).
+
+### 7.5 Simulation fidelity (LOD) & budgets
+
+Simulation attention is tiered by salience and bounded by configurable
+budgets — the §6.6 "budgets are config, not code" principle applied to
+world simulation. Fidelity is always bounded: the tick degrades fidelity,
+never correctness (anchoring §7.6, protected lists §7.1).
+
+- **Fidelity tiers (LOD).**
+  - *Player-adjacent — compressed-day pass:* entities the player
+    interacted with or that share the player's scope that day get
+    simulation attention as a **compressed day** (key decisions, state
+    deltas, belief updates) — never full scene-level detail; the player's
+    own day is live-played by the per-turn pipeline (§6.1), not simulated.
+  - *Active-thread entities:* threads/arcs with advancing clocks, due
+    deadlines, or open obligations (§5.1/§5.2) get prioritized simulation
+    attention within their allocation.
+  - *Background world:* advances abstractly via clocks, plans, and
+    org-level batch passes — deterministic bookkeeping (§7.7) plus
+    occasional batched organization simulation; no per-entity model calls.
+- **Budgets are config.** Per-tick LLM budget and per-tier allocation
+  live in the prompt-configuration record (§6.2, §6.6 — versioned with the
+  campaign, tunable within guardrails); the simulation role's profile is
+  wired per §6.7 (role → profile resolved at stage run). Tier selection
+  is deterministic: anchored and active-thread entities are simulated
+  first; the budget cap decides how far down the salience order the tick
+  reaches.
+- **Overflow policy.** When the budget binds, the tick demotes the
+  lowest-salience items to a lower LOD tier (or to deterministic
+  bookkeeping only) — never mid-item silent truncation (§6.6); demotions
+  are recorded so the report and audits can explain what was simulated
+  how.
+- **Itemized simulation manifest.** Every tick emits an itemized record —
+  entity, tier, budget consumed, profile binding, source ids — mirroring
+  the assembly manifest pattern (§6.6), keeping simulation debuggable and
+  giving the post-tick report (§7.1) its step list.
+
+### 7.6 Player anchoring & provenance
+
+- **Anchoring rule (acceptance criterion): simulation must never
+  contradict player-observed events.** Mechanically:
+  - Observed events are immutable simulation inputs: chronicle records in
+    the window carrying provenance `observed` (§1.5) are fixed context for
+    every simulation stage — the log is authoritative (§1.1), so simulation
+    reasons over them and never rewrites them.
+  - **Anchored entities:** entities the player interacted with that day
+    (presence output of the scene tracker, §6.7 acceptance seam; chronicle
+    records of player activity) are anchored. Simulated writes touching an
+    anchored entity are validated against the day's observed records under
+    `request → validate → apply` (§1.1); a contradicting write is rejected
+    at validation and the pass re-plans or flags the conflict for GM
+    resolution — it never lands silently.
+  - Distant entities may diverge freely, but must stay consistent with the
+    observed world state (e.g., a background org cannot act on knowledge
+    its members never gained — belief gating, §5.3); the reconcile stage
+    (§9.2) flags residual inconsistencies instead of silently applying
+    fixes.
+  - Anchoring composes with the safety valves: protected lists (§7.1 —
+    player-agreed events, PC-owned state, canon anchors) are enforced as
+    invariants at step boundaries (§9.2); ticks may *propose* changes to
+    protected items that need approval.
+- **Provenance flags on every tick write.** Every chronicle record the
+  tick emits carries its provenance tag — `simulated` (world-pass output),
+  `observed` (player-visible event), or `authored` (GM/player decision)
+  (§1.5 schema). Consequences:
+  - "why did this happen" audits: every simulated delta traces to its
+    `(pass_id, step_seq)`, journaled observation, and evidence ids (§9.2);
+  - downstream consumers key on provenance: the awareness check (§5.3)
+    weighs evidence by tag, the post-tick report filters by visibility
+    (§1.6, §7.1), and chapter distillation (§7.3) preserves the tags it
+    summarizes.
+
+### 7.7 Bookkeeping passes (inputs/outputs)
+
+Deterministic bookkeeping runs inside the tick (phase 3) and the multi-day
+batch window; every pass is a named pure stage (§9.1) with explicit
+inputs and outputs — outputs are chronicle events (§1.5) or proposals,
+never silent mutations. All passes read and write the single campaign
+store (§1.7), and all respect protected-list invariants (§7.1, §9.2).
+
+- **Deadlines & clocks advance (§5.2).**
+  - *Inputs:* open `thread.*` records (clock `size`, deadline via §3.6
+    scheduling fields or a linked `event.*`), `thread.progress` increment
+    events in the window, the current calendar-module date (§3.4).
+  - *Outputs:* recomputed `filled` projection (sum of increments — derived
+    and disposable, §5.2), deadline status (on-track/overdue) as a derived
+    view, and status-change events: completion checked against objective
+    `pred` conditions, overdue flags, failure/abandonment proposals.
+- **Obligations, promises & favors come due.**
+  - *Inputs:* open commitment records — obligations are thread-shaped
+    commitments, a registered kind under the `thread` domain (§5.2 kinds
+    are registered per baseline; no new ID domain needed), carrying the
+    same deadline fields; window chronicle events that satisfy or break
+    objectives.
+  - *Outputs:* due/overdue flags and fulfillment proposals as chronicle
+    events; unmet obligations feed plot-thread review (below) and the §7.2
+    flag flow.
+- **Information propagation (§5.3).**
+  - *Inputs:* window chronicle events (visibility tags, scope anchors),
+    the `rel.edge.*` table (§4.2 — edge kind/strength), `belief.*` holder
+    records (§5.3).
+  - *Outputs:* rumor-spread proposals along relationship edges —
+    disclosure events appending belief records for holders whose scope
+    anchor and edge tie make them plausible hearers; append-only, so
+    replay reproduces propagation exactly (§5.3).
+- **Relationship drift (§4.2).**
+  - *Inputs:* `rel.edge.*` records (kind, strength, evolution series) and
+    the window's interactions involving the endpoints (observed +
+    simulated chronicle records).
+  - *Outputs:* edge evolution entries (kind/strength changes with in-game
+    dates, §4.2) as chronicle events; drift is bounded for player-adjacent
+    pairs — PC-owned relationships are protected state (§7.1) and change
+    only via proposal + approval.
+- **Resource drift (§4.4).**
+  - *Inputs:* `item.owned.*` records (quantity, owner, location anchor),
+    `resclass.*` consumption/production rules, org supply state (§4.3),
+    window consumption events.
+  - *Outputs:* quantity/location adjustments (consumption, production,
+    spoilage, loss) as chronicle events; code owns resource state (§1.1);
+    org-level supply changes feed §3.6 resource-requirement checks (§7.2).
+- **Plot-thread review (§5.1/§5.2).**
+  - *Inputs:* open arc/thread records (status, clocks, deadlines), clock
+    deltas from the passes above, the window's chronicle range.
+  - *Outputs:* wake/stall/advance assessments as chronicle events; arc
+    advancement and thread resolution are proposals only — the safety
+    valves (§7.1) forbid the simulation resolving active plot threads
+    without consent.
+- **World-consistency checks.**
+  - *Inputs:* projected state at the window's end, the chronicle range,
+    the §1.2 dangling-reference report, upcoming `event.*` records.
+  - *Outputs:* GM-visible inconsistency flags (dead NPC at an event,
+    conflicting events on one date, broken scope assumptions) routed into
+    the §7.2 flag → proposal → apply flow; residual ones are flagged by
+    the reconcile stage (§9.2), never auto-applied.
+
+### 7.8 Orchestration, recovery & ID domains
+
+- **Stages on the spine.** The day-rollover tick, multi-day batched
+  passes, chapter close, and schedule-adjustment application are all
+  passes on the §9 pipeline spine: ordered sequences of named,
+  individually testable pure stages returning `(context, effects)`
+  (§9.1), executed by the one hand-rolled `flow` runner (§9.3 — no
+  framework, no hidden scheduling). Pass lifecycle states are first-class
+  (§9.1): the tick's pause for cut-off reply completion, protected-list
+  approvals (§7.1), and chapter-close confirmation (§7.3) are all
+  paused-for-approval — never special cases.
+- **Recovery: one shared path.** All §7 flows recover via §9.2 only —
+  ACID commit barrier → checkpoint restore + truncation → journal
+  re-injection (with the bad-observation branch) → reconcile against
+  protected-list invariants. No per-flow recovery conventions; the
+  convergence test (failed pass → recover → clean final state) guards the
+  shared path (§9.2).
+- **One store, evented, visible.** Every §7 record — thread clocks,
+  beliefs, edges, event scheduling fields, chapter distillates,
+  checkpoints — lives in the ONE DoltLite campaign store (§1.7); every
+  mutation is a chronicle event (§1.5); hidden content is present and
+  tagged, never absent (§1.6). No parallel mechanisms anywhere in §7.
+- **ID domains: all reused, none new (flagged).** T6 needs no new domain
+  registrations: chapters use `chapter` (registered §1.2); checkpoints,
+  tags, and branches use the `save` domain's ref grammar (§1.7);
+  obligations are thread kinds (§5.2, registered per baseline);
+  simulation artifacts that are log entries rather than referenced
+  entities use the chronicle `(pass_id, step_seq)` addressing (§1.2
+  exception). If future tick work needs entity-like records, they register
+  per the §1.2 extensibility clause — the mechanism `cal` (§3.4) and
+  `pred`/`resclass` (§3.6) already use.
 
 ## 8. Tooling surface (T7 — design pending)
 
