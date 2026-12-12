@@ -309,7 +309,8 @@ impl Store {
     }
 
     /// Open an existing campaign store: v12 guard + schema-version check
-    /// (`> 1` refused with the named reason; never a partial load, §1.8).
+    /// (`> SUPPORTED_SCHEMA_VERSION` refused with the named reason; never
+    /// a partial load, §1.8).
     pub fn open(path: &Path) -> Result<Store, StoreError> {
         if !path.exists() {
             return Err(StoreError::Io(std::io::Error::new(
@@ -320,7 +321,7 @@ impl Store {
         Self::guard_format(path)?;
         let store = Self::connect(path)?;
         let found = store.schema_version()?;
-        if found > 1 {
+        if found > crate::migrations::SUPPORTED_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew { found });
         }
         store.ensure_chronicle_index()?;

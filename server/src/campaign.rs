@@ -146,6 +146,8 @@ pub struct Baseline {
 }
 
 /// Wire shape of baseline.json; `content_hash` is computed, not stored.
+/// Format tolerance (§1.8): unknown fields are skipped by serde's default
+/// — do NOT add `deny_unknown_fields` (pinned by tests/migrations.rs).
 #[derive(Deserialize)]
 struct BaselineFile {
     version: u32,
