@@ -271,45 +271,251 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
 - **Baseline provenance** for Game A/B divergence is already recorded per
   campaign in the manifest (§1.3).
 
-## 3. World & lore (T2 — design pending)
+## 3. World & lore (T2 — complete)
 
-- **Two-tier lore (runtime):**
-  - *Static* — present with every story of the game (part of the universe);
-    lives in the baseline, materialized into campaigns at creation.
-  - *Evolving* — changes through the story (relationships, territories,
-    reputations); lives in campaign state.
-  - *Note (user-confirmed):* "versioned" lore (content introduced per
-    app version) is not a runtime tier — it is baseline packaging: an app
-    version ships baseline content, new campaigns materialize it at
-    creation, in-progress campaigns are unaffected.
-- **Locations/places — layered, campaign-defined scope:** a generic scope
-  hierarchy is *data, not schema*. Campaigns declare their own scope kinds
-  and labels (fantasy: plane → world → region → settlement → site; sci-fi:
-  sector → planet → settlement → …). Locations anchor to scopes;
-  characters/orgs/events anchor to locations. Cross-scope travel (planes,
-  planets) is governed by rules.
-- **Calendar — pluggable module:** the calendar system is a module with a
-  standard handle surface that all functionality depends on: date-structure
-  declaration (epochs, weeks, months, years, day length), date arithmetic,
-  day-rollover detection (the tick trigger), formatting/rendering
-  (in-fiction + player-friendly), festival/hook points. Concrete systems
-  are declared implementations of that surface. **Default: 7-day week,
-  12-month system.** Fantasy calendars are alternative declarations/
-  implementations.
-- **Calendar events:** day-scoped events; querying other days. Event flags:
-  **player-agreed, undecided, world event, hidden (storyteller-only)**.
-- **Event dependencies:** events/tasks carry prerequisites and resource
-  conditions so the simulation loop can detect when a scheduled event stops
-  making sense (e.g., supply line disrupted → construction completion date
-  must shift).
-- **Rule system & rule repository:** rules are versioned data modules —
-  check rules (dice rolls, skill checks, opposed rolls), hard-stat trackers
-  that feed checks, and resolution procedures. A **rule repository** ships
-  in the baseline (immutable, like lore); campaigns materialize with a
-  selected rule set and may extend it with campaign-authored rules. Rules
-  are referenced by stable ID; the AI-GM fetches applicable rules via tools
-  and performs checks under them (code owns dice and stat state). Rule
-  modules version with the baseline's migration chain.
+World-side subsystems: two-tier lore, the rule repository, the
+campaign-defined scope hierarchy (locations), the pluggable calendar
+module, and the event model (flags + dependency/scheduling data). All
+of it builds on the §1 foundations — stable IDs (§1.2),
+materialization (§1.3), the chronicle (§1.5), visibility (§1.6), the
+DoltLite campaign store (§1.7) — with no parallel mechanisms; §3.7
+demonstrates the §1.1 expressiveness check for every subsystem here.
+
+### 3.1 Two-tier lore
+
+Lore is content about the world: places, items, histories, customs,
+secrets. Two runtime tiers, distinguished by *origin and mutability
+policy* — after materialization both tiers live as records in the
+campaign store (§1.3); the tier is a field on the record, not a second
+storage location.
+
+- **Static tier — the universe's fixed points.** Ships with the
+  baseline; materialized into the campaign at creation (§1.3) like all
+  baseline content. Present in every story of the game; changed only by
+  deliberate GM-directed edits — themselves AI proposals under
+  `request → validate → apply` (§1.1) recorded in the chronicle (§1.5)
+  — never by ordinary play.
+- **Evolving tier — what play changes.** Relationships, territorial
+  control, reputations, discoveries: campaign-mutable lore created and
+  edited through play as proposals (§1.1), applied atomically with
+  their chronicle events (§1.5).
+- **"Versioned" means baseline packaging — never per-edit versioning**
+  (user-confirmed). The lifecycle answers three questions:
+  - *What ships:* the baseline ships the static tier — immutable,
+    read-only content (§1.3), copied per campaign at creation.
+  - *What each app version adds:* a new app version ships a new
+    baseline with added/updated static lore; only *new* campaigns
+    materialize from it — in-progress campaigns are untouched (§1.3).
+    Baseline provenance (which baseline a campaign was created from) is
+    recorded in the manifest (§1.3, §1.8).
+  - *What play evolves:* the evolving tier — per-campaign records in
+    the campaign store, diverging independently per campaign (Game A /
+    Game B, §1.3).
+- **Lore records.** `lore.*` IDs (§1.2 — e.g., `lore.item.silver-key`;
+  kinds such as `entry`/`item`/`topic` registered per baseline). Each
+  record carries body/payload, scope/location anchors (§3.3), a
+  visibility tag (§1.6), and a tier marker (static/evolving). Secret
+  lore is present and tagged GM-only — never absent (§1.1, §1.6).
+- **Storage.** Lore rows are tables in the campaign store (§1.7);
+  baseline provenance distinguishes materialized-static from
+  campaign-authored records (§1.3).
+
+### 3.2 Rule repository
+
+Rules are **versioned baseline data modules** shipped with the
+baseline and materialized with the campaign like all baseline content
+(§1.3). Rules are data records in the campaign store (§1.7), not code
+paths: code provides the evaluation machinery, rules declare content.
+
+- **Rule content kinds** (kinds under the registered `rule` domain,
+  §1.2):
+  - *Check rules* (`rule.check.*`) — dice rolls, skill checks, opposed
+    rolls: what is rolled, against what, with which modifiers.
+  - *Hard-stat trackers* (`rule.tracker.*`) — tracked stats that feed
+    checks; code owns stat state (§1.1), rules declare what is tracked.
+  - *Resolution procedures* (`rule.procedure.*`) — ordered resolution
+    steps for conflicts and complex outcomes.
+- **Modules are records:** `rule.module.<slug>` groups rules under a
+  named set (combat, exploration, …); every rule record references its
+  module by stable ID. Module membership is data (a referencing field),
+  never positional order (§1.2).
+- **Selection + extension:** at creation the player selects rule
+  modules (§1.4 — rule-set selection; recorded in the manifest, §1.3);
+  selected modules materialize into the campaign store. Campaigns may
+  **extend** with campaign-authored rules using the same grammar
+  (§1.2 lifecycle — code assigns IDs at creation); extensions carry
+  campaign provenance (§1.3) so baseline and campaign rules remain
+  distinguishable.
+- **References are stable IDs, never positional** (§1.1, §1.2): a
+  check referencing a tracker or another check names `rule.*` IDs; the
+  two-pass dangling-ID policy (§1.2) applies at apply time and at
+  load/rebuild.
+- **Versioning:** rule modules ship and version with the baseline's
+  migration chain (§1.8) — again baseline packaging, no per-edit
+  versioning (§3.1).
+- **Consumption:** the AI-GM fetches applicable rules via tools (§8)
+  and performs checks under them; code owns dice and stat state
+  (§1.1 — AI proposes, code disposes).
+
+### 3.3 Locations & scope hierarchy
+
+Location is a **campaign-defined scope hierarchy expressed as data** —
+data, not schema. Campaigns declare their own scope kinds and labels at
+creation (§1.4 — scope/setting declarations); the hierarchy is stored
+as records in the campaign store (§1.7).
+
+- **Scope kinds are declared data:** each campaign declares its scope
+  kinds and labels (fantasy: plane → world → region → settlement →
+  site; sci-fi: sector → planet → settlement → …). Kind declarations
+  reference their parent kind by stable ID — the hierarchy tree is
+  data, never hard-coded.
+- **Scope instances are records** with `scope.*` IDs (§1.2 — e.g.,
+  `scope.plane.materi`, `scope.settlement.tharren`), each referencing
+  its parent scope instance by ID.
+- **Entities/events anchor to scopes via stable IDs:** characters,
+  orgs, items, and events reference the scope/location they belong to
+  by ID — the §1.5 chronicle record schema already carries a `scope`
+  field. Queries like "everything in scope X" are indexed lookups on
+  the store, never positional tree walks (§1.2).
+- **Cross-scope travel is data, not code:** travel between scopes
+  (planes, planets) is governed by rule modules (§3.2) — travel rules
+  declare gates, conditions, and costs as data records referencing
+  `scope.*` and `rule.*` IDs. Code evaluates; rules declare.
+- **Validation:** scope declarations are creation inputs (§1.4) —
+  validated against the ID grammar and the baseline's manifest before
+  materialization completes.
+
+### 3.4 Calendar module
+
+The calendar system is a **pluggable module**: a standard handle
+surface that all calendar-dependent functionality depends on, with
+concrete systems as declared implementations of that surface.
+
+- **Standard handle surface** (the contract every implementation
+  provides):
+  - *Structure declaration* — epochs, weeks, months, years, day
+    length; declared as data, not hard-coded cycles.
+  - *Date arithmetic* — add/subtract/compare dates in the declared
+    structure; duration arithmetic respects declared month/week
+    lengths.
+  - *Day-rollover detection* — decides when an in-game day ends; this
+    is the day-rollover tick trigger (§7.1).
+  - *Formatting/rendering* — in-fiction and player-friendly renderings
+    of a date.
+  - *Festival/hook points* — declared named dates that other systems
+    (events, §3.5) anchor to.
+- **Declared implementations.** Concrete calendars are declarations/
+  implementations registered against the surface. **Default: 7-day
+  week, 12-month system**, shipped with the baseline. Fantasy calendars
+  are alternative declarations/implementations of the same surface —
+  consumers never special-case a concrete calendar.
+- **Selection + storage.** The selected calendar module is recorded in
+  the manifest (§1.3 — manifest selections; chosen at creation, §1.4);
+  the module's declared structure lives as records in the campaign
+  store (§1.7). Calendar content uses a registered domain — `cal.*`
+  (added by domain registration, §1.2 extensibility; e.g.,
+  `cal.module.standard-7-12` for the default).
+- **Consumers depend on the surface, never on a concrete calendar:**
+  chronicle records carry `day/date` in the module's date type (§1.5);
+  scheduled events (§3.5) store dates as module dates; the
+  day-rollover tick (§7.1) asks the module when the day changes.
+
+### 3.5 Event model & flags
+
+Authored/planned events are **entities** with `event.*` IDs (§1.2 —
+e.g., `event.scheduled.harvest-fair`; kinds such as `scheduled`
+registered per baseline), distinct from chronicle records, which are
+log entries addressed by `(pass_id, step_seq)` (§1.2, §1.5).
+
+- **Event flags** — every event record carries:
+  - *Player-agreed* — settled by agreement of the player(s)/GM.
+  - *Undecided* — proposed, not yet settled; open for negotiation.
+  - *World event* — a world-level occurrence affecting scope-level
+    state, not just one location.
+  - *Hidden* — storyteller-only. This flag **maps onto the §1.6
+    visibility layer**: hidden is a GM-only visibility tag on the event
+    record — nothing secret by omission; hidden content is present and
+    tagged, never absent (§1.1, §1.6).
+- **Day-scoped by construction:** event records carry the in-game date
+  (module date type, §3.4) and a scope anchor (§3.3). Two query
+  classes, both single-store (§1.7) with no parallel mechanisms:
+  **history queries** ("what happened on day N in scope S", "all
+  events of type T this week") are served by the §1.5 chronicle
+  `(day, scope, type)` index; **schedule queries** over planned events
+  (records carrying `scheduled_date`, §3.6) are event-table lookups in
+  the campaign store.
+- **Storage + lifecycle:** event records are tables in the campaign
+  store (§1.7); when an event fires or changes, the resulting state
+  change is a chronicle event (§1.5) applied via `request → validate →
+  apply` (§1.1). Dependency/scheduling metadata (§3.6) hangs off the
+  event record as data, so the simulation loop (§7) reasons about
+  scheduled events without parsing prose.
+
+### 3.6 Event dependencies & scheduling data
+
+Scheduled events carry dependency/scheduling metadata so the
+simulation loop can detect when a scheduled event stops making sense
+(e.g., supply line disrupted → a construction completion date must
+shift). This section defines the **data shape**; the adjustment
+*algorithm* is T6 (§7.2 — schedule adjustments: propose → GM applies).
+
+- **Scheduling fields** on an event record:
+  - `scheduled_date` — the target in-game date, in the calendar
+    module's date type (§3.4);
+  - `window` — optional earliest/latest acceptable dates, same date
+    type;
+  - `status` — derived from the flags (§3.5): agreed vs undecided.
+- **Prerequisites** — a list of conditions that must hold for the
+  event to proceed, each referenced by stable ID (§1.2), never
+  positional:
+  - references to other events (`event.*` IDs — "happens after X");
+  - references to state conditions (state predicates by ID — "supply
+    line intact"); state predicates and resource classes are
+    baseline-registered domains (`pred`, `resclass`) via the §1.2
+    registration clause (the mechanism `cal` uses, §3.4);
+  - references to scope/location state (§3.3 — "the region is
+    contested").
+- **Resource requirements** — a list of required resources, each an
+  `item.*` reference (§1.2) with quantity, or a `resclass.*` reference
+  (registered in §3.6 above); code owns resource state (§1.1).
+- **Cascade consumption (T6):** the day-rollover tick (§7.1) and the
+  simulation loop (§7) read these fields to detect broken
+  prerequisites and propose schedule adjustments — proposals flow
+  through `request → validate → apply` (§1.1) and §7.2's propose → GM
+  applies flow. §3 defines what is stored, not how adjustments are
+  computed.
+- **Storage:** dependency/scheduling fields are columns/records in the
+  campaign store's event tables (§1.7); references resolve under the
+  §1.2 dangling-ID policy.
+
+### 3.7 Expressiveness check (§1.1)
+
+Every §3 subsystem maps cleanly onto §1 primitives — no parallel
+mechanisms:
+
+- **IDs:** lore, rules, scopes, and events all use the §1.2 grammar
+  with registered domains (`lore`, `rule`, `scope`, `event`) plus the
+  registered `cal` (§3.4) and `pred`/`resclass` (§3.6); `loc` stays
+  registered-but-unused — locations are expressed as `scope` instances
+  (§3.3); stable references only, no positional references anywhere
+  (§1.2).
+- **Materialization:** baseline static lore (§3.1) and selected rule
+  modules (§3.2) ship with the baseline and materialize into campaigns
+  at creation (§1.3, §1.4); baseline provenance is recorded in the
+  manifest (§1.3, §1.8).
+- **Storage:** all §3 data — lore rows, rule modules, scope trees,
+  calendar declarations, event records, dependency fields — lives as
+  tables/records in the single DoltLite campaign store (§1.7); no
+  second store, no side files.
+- **History:** event firing and schedule changes are chronicle events
+  (§1.5) applied under `request → validate → apply` (§1.1); cross-day
+  recall uses the `(day, scope, type)` index, never a second log.
+- **Visibility:** hidden events and secret lore are §1.6 visibility
+  tags on present records — nothing secret by omission (§1.1).
+- **Modules:** calendar (§3.4) and rule modules (§3.2) are declared,
+  selected-by-ID, extensible content — the same module pattern the
+  foundations apply to prompts/profiles (§1.3 manifest selections),
+  not bespoke subsystem code.
 
 ## 4. Entities (T3 — design pending)
 
