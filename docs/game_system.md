@@ -517,58 +517,240 @@ mechanisms:
   foundations apply to prompts/profiles (§1.3 manifest selections),
   not bespoke subsystem code.
 
-## 4. Entities (T3 — design pending)
+## 4. Entities (T3 — complete)
 
-- **Characters:** full record per character (field table below); per-NPC
-  memory with importance and *believed* flags (lies are stored as
-  believed-false; revealed by code, not memory).
+Character-side subsystems: character records, typed relationship edges,
+organizations with a cohesion model, the item catalog vs owned inventory,
+avatar/portrait assets, and voice samples. All of it builds on the §1
+foundations — stable IDs (§1.2), materialization (§1.3), the chronicle
+(§1.5), visibility (§1.6), the single DoltLite campaign store (§1.7) —
+with no parallel mechanisms; §4.7 demonstrates the §1.1 expressiveness
+check for every subsystem here.
 
-  **Character record fields.** Split across two layers: *baseline*
-  (authored with the world; immutable) and *campaign* (mutable play state).
-  A record *references* related stores (relationships, inventory,
-  reputation) rather than duplicating them.
+### 4.1 Character records & layering
+
+- **Records.** Every character is a record in the campaign store (§1.7)
+  with a `char.*` ID (§1.2; kinds `npc`/`pc` registered). Baseline and
+  campaign-created characters use the same grammar; code assigns IDs to
+  campaign-created characters at creation (§1.2 lifecycle).
+- **Two layers: baseline archetypes vs campaign records.**
+  - Baseline archetypes ship packaged with the baseline — immutable,
+    read-only content materialized into the campaign folder at creation
+    (§1.3) like all baseline content; provenance recorded in the manifest
+    (§1.3, §1.8).
+  - The campaign record is the single canonical mutable record for that
+    character in that game — one record, no dual records (§1.1): the
+    layering kills the "baseline's Amelia vs the campaign's Amelia"
+    conflict at the entity level.
+  - **References, not duplication:** the campaign record *references*
+    baseline entries by stable ID for immutable content (authored
+    background, typical attire, archetype personality); mutable fields
+    live on the campaign record. Deliberate GM-directed edits to baseline
+    content are AI proposals under `request → validate → apply` (§1.1)
+    recorded in the chronicle (§1.5) — the same lifecycle the static tier
+    of lore uses (§3.1).
+- **Field table.** Every character record carries these field groups;
+  groups that reference other stores do so by stable ID, never by
+  duplication:
 
   | Field group | Fields | Notes |
   | --- | --- | --- |
-  | Basics | name, age, gender, pronouns, species/race, titles/roles, occupation | Baseline; name/title changes can be campaign events |
-  | Appearance — short | Concise physical description for prose | Injected into narration context on appearance |
-  | Appearance — long | Detailed physical description for image generation | Feeds avatar/image-gen prompts; distinct from the prose-short form |
-  | Attire | Typical attire (baseline); current outfit (campaign state) | Current outfit feeds the scene tracker (§6.1) |
-  | Personality | Traits, temperament, values, motivations | Motivations are core; drive simulation behavior |
-  | Speech | Speech patterns, register, vocabulary, verbal tics | Conditions narration; pairs with voice samples below |
-  | Interests | Hobbies, likes/dislikes, goals-adjacent preferences | Drive NPC choices during simulation ticks |
-  | Background | Authored history and backstory | Baseline; campaign events may append (chronicle-linked) |
-  | Relationships | Typed edges (below) | Referenced by ID, not duplicated in the record |
-  | Rule-system scores | Stats/skill measures where a stat/skill rule module is present | Stored against stable rule IDs from the rule repository (§3); code owns resolution, characters own scores |
-  | State | Current location, health/conditions, status flags (dead, imprisoned, missing…) | Campaign state; changes are chronicle events |
-  | Secrets & boundaries | Secrets, taboos, will/won't behaviors | GM guidance; ties into knowledge & belief (§5) |
-  | Inventory | Owned items | Reference into the inventory store below |
-  | Reputation | Per-faction standing | Reference into §5 reputation |
-  | Avatar | Avatar asset reference | See avatar bullet below |
-  | Portrait image | Portrait image asset for the character | Pulled by the UI and shown next to text spoken by this character; assets live in the campaign folder (avatar asset system below), served to the client |
-  | Voice samples | Example dialogue | See voice-samples bullet below |
-- **Relationships:** typed edges (direction, kind, strength, evolution);
-  family trees and diplomacy webs are *views derived* from edge data, not
-  stored separately.
-- **Organizations:** records like characters, plus a **cohesion model** —
-  inputs (leadership, resources, internal conflicts, external pressure…)
-  and observable outputs (cooperative org vs disorganized rabble) that
-  affect how orgs act in simulation and how they respond to player actions.
-- **Inventory:** authored **item catalog** (baseline, immutable) vs
-  **owned inventory** (campaign state referencing catalog by stable ID).
-- **Avatars:** characters (and optionally orgs/locations/PC) can carry an
-  avatar image. Avatars are asset files materialized into the campaign
-  folder (snapshotted with saves); assignment is state, pixels are assets.
-  Presentation layer, not authoritative state; kept consistent with the
-  appearance description. Portrait images (the record field above) use
-  this same asset mechanism: the UI pulls the portrait and displays it
-  next to text spoken by that character. Portraits can also be generated
-  via the image-generation module (§8.1) from the long appearance
-  description.
-- **Voice samples:** short authored example dialogue per character
-  (SillyTavern mes_example lesson) conditioning the narration model on
-  each character's speaking style; retrieved on appearance rather than
-  kept hot in context.
+  | Basics | name, age, gender, pronouns, species/race, titles/roles, occupation | Baseline; name/title changes are campaign events (§1.5) |
+  | Appearance — short | concise physical description for prose | Injected into narration context on appearance |
+  | Appearance — long | detailed physical description for image generation | Feeds avatar/portrait image-gen prompts (§8.1); distinct from the prose-short form |
+  | Attire | typical attire (baseline reference); current outfit (campaign state) | Current outfit feeds the scene tracker (§6.1) |
+  | Personality | traits, temperament, values, motivations | Motivations are core; drive simulation behavior (§7) |
+  | Speech | speech patterns, register, vocabulary, verbal tics | Conditions narration; pairs with voice samples (§4.6) |
+  | Interests | hobbies, likes/dislikes, goals-adjacent preferences | Drive NPC choices during simulation ticks (§7) |
+  | Background | authored history and backstory | Baseline reference; campaign events append chronicle-linked entries (§1.5) |
+  | Rule-system scores | stat/skill values keyed by `rule.tracker.*` IDs (§3.2) | Present when a rule module is selected (§3.2); `rule.check.*` consume scores by stable ID; code owns resolution and stat state (§1.1) |
+  | State | current location (`scope.*` ID, §3.3), health/conditions, status flags (dead, imprisoned, missing…) | Campaign state; changes are chronicle events (§1.5) |
+  | Secrets & boundaries | secrets, taboos, will/won't behaviors | Each carries a §1.6 visibility tag — GM-only secrets are present and tagged, never absent (§1.1); feeds knowledge & belief (§5) |
+  | Relationships | typed edges (§4.2) | Referenced by edge ID, never duplicated in the record |
+  | Inventory | owned items (§4.4) | References into inventory records, not duplicated |
+  | Reputation | per-faction standing (§5) | References §5 reputation by ID; seam only — T4 owns that system |
+  | Avatar | avatar asset reference (§4.5) | Store record references a content-hash-keyed asset (§1.3) |
+  | Portrait image | portrait asset reference (§4.5) | UI pulls it and shows it next to text spoken by this character |
+  | Voice samples | example-dialogue references (§4.6) | Narration conditioning; retrieved on appearance |
+
+- **Visibility is cross-cutting on fields.** Secrets/boundaries and any
+  GM-only field carry §1.6 visibility tags; nothing is secret by omission
+  (§1.1) — the layer filters what the player-facing surface sees, never a
+  second stored copy.
+- **State changes are events.** Every mutation to a campaign character
+  field is an AI proposal under `request → validate → apply` (§1.1),
+  applied atomically with its chronicle event (§1.5) in one committed
+  unit.
+
+### 4.2 Typed relationship edges
+
+- **Edges are records**, not fields embedded in character records: each
+  edge is a row in the campaign store's edge table (§1.7) with its own
+  stable ID under the `rel` domain — registered via the §1.2 extensibility
+  clause, the same mechanism `cal` (§3.4) and `pred`/`resclass` (§3.6)
+  use (e.g., `rel.edge.alia-sworn-to-jane`; kinds registered per
+  baseline). Character records reference their edges by ID (§4.1).
+- **Edge fields:**
+  - *endpoints* — `from`/`to` referencing `char.*` or `org.*` IDs, with
+    **direction** recorded: directed edges (one-way: vassal→liege,
+    lover→beloved) vs symmetric edges (siblings, treaty partners);
+  - *kind* — the relation type (family, ally, rival, employer, creditor,
+    …), registered data, extensible by registration — never hard-coded;
+  - *strength* — graded intensity of the tie (numeric/level);
+  - *evolution* — a time series of kind/strength changes with in-game
+    dates in the calendar module's date type (§3.4), so ties drift and
+    decay over play and the history of a relationship is queryable;
+  - *believed-by* — whose knowledge of the edge this is: the set of
+    `char.*`/`org.*` IDs that believe the edge holds, optionally pointing
+    at a `belief.*` record (§1.2 registers `belief`; the belief system
+    itself is owned by §5 — §4 stores only the pointer). This ties into
+    §1.6 visibility: the edge record carries its own visibility tag, while
+    believed-by is per-witness knowledge — an NPC can act on a relationship
+    that isn't true, because truth lives in the edge and belief in the
+    witness.
+- **Derivable views.** Relationship lists, family trees, and diplomacy
+  webs are *derived views* computed over the edge table by graph
+  traversal — never stored separately, never a second record. The edge
+  table is plain SQL in the store (endpoint columns, kind, strength),
+  which supports the adopted traversal pattern: recursive CTEs over plain
+  SQL (the SqliteGraph pattern, §6 — user-confirmed 2026-12-11; query
+  mechanics are elaborated in T5). The data model here guarantees only that edges are
+  addressable by stable ID, typed, and traversable.
+- **Mutations are events.** Edges are created/updated/retired as chronicle
+  events under `request → validate → apply` (§1.1, §1.5); retired edges
+  are tombstoned (§1.8) and references to them report as "retired",
+  distinct from "missing" (§1.2 dangling-ID policy).
+- **Anchoring.** Edges may anchor to scopes via `scope.*` references
+  (§3.3 — "this feud belongs to region X"), consistent with §3.3's
+  entity-to-scope anchoring; indexed lookups, never positional walks.
+
+### 4.3 Organizations & cohesion
+
+- **Org records.** Organizations are records with `org.*` IDs (§1.2;
+  kinds registered per baseline — guild, faction, cult, company…) stored
+  in the campaign store (§1.7), with the same two-layer pattern as §4.1:
+  baseline org archetypes ship packaged; campaign records are the
+  canonical mutable record and reference baseline entries by stable ID —
+  references, not duplication.
+- **Fields:** name; purpose/mandate; structure — leadership and offices
+  as references to `char.*` IDs (§4.1); membership — a list of `char.*`
+  IDs, an explicit ordered reference list, never positional (§1.2); scope
+  anchor (`scope.*`, §3.3); visibility tag (§1.6). Orgs participate in
+  relationship edges as endpoints (§4.2 — diplomacy webs).
+- **Cohesion model** — an org acts as a coherent agent only to the extent
+  it is cohesive. The model is defined here as stored inputs plus
+  observable outputs; the computation mapping inputs to output is
+  simulation-side (§7):
+  - *Inputs (all stored as data, all references to existing records):*
+    leadership quality (references to leader `char.*` records and their
+    rule-system scores, §3.2/§4.1); resource stock (references to
+    `item.catalog.*` entries with quantities — the same references §3.6
+    resource requirements use); internal conflict (edge records of
+    discord/hostility kinds among member `char.*` IDs, §4.2); external
+    pressure (chronicle events and scope-state references, §1.5/§3.3);
+    reputation (§5 — seam only: cohesion reads per-faction standing by
+    `rep.*` ID; T4 owns the reputation system, §4 defines nothing of it).
+  - *Observable outputs:* a cohesion level/score (e.g., cohesive →
+    strained → fractured) that is campaign state — its current value is
+    stored, and changes are chronicle events (§1.5). Consumers: the
+    simulation loop (§7) reads cohesion to decide how an org acts
+    (cooperative org vs disorganized rabble) and how it responds to player
+    actions; the AI-GM reads it as context.
+- **No second mechanism:** cohesion adds no new entity kinds beyond its
+  output value — every input is a reference to records already defined
+  here or in §3/§5.
+
+### 4.4 Item catalog vs owned inventory
+
+- **Two layers, same pattern as §4.1/§4.3:** the baseline **item
+  catalog** (`item.catalog.*` — immutable, ships with the baseline,
+  materialized at creation, §1.3) vs campaign **owned inventory**
+  (`item.owned.*` — mutable records). Both kinds are the registered
+  `catalog`/`owned` kinds under `item` in the §1.2 grammar.
+- **Catalog entries** carry name, description, category, a resource-class
+  reference (`resclass.*`, §3.6), and authored properties. Baseline
+  provenance distinguishes materialized entries (§1.3); catalog entries
+  never change mid-campaign.
+- **Inventory entries reference the catalog by stable ID:** each
+  `item.owned.*` record carries an `item.catalog.*` reference + quantity +
+  owner (`char.*` or `org.*` ID) + a location anchor (`scope.*`, §3.3).
+  Quantity and location are campaign-mutable fields; the referenced
+  catalog entry is immutable.
+- **Consistency with §3.6:** event resource requirements reference
+  `item.*` IDs with quantity or `resclass.*` — the same `item.catalog.*`
+  namespace inventory entries reference, so dependency/scheduling checks
+  (§3.6) resolve against the same records the inventory reads. One item
+  namespace, no parallel catalogs.
+- **Mutations are events:** acquisition, consumption, transfer, and
+  loss are chronicle events under `request → validate → apply` (§1.1,
+  §1.5); code owns resource state (§1.1), the inventory stores ownership.
+
+### 4.5 Avatars & portraits (asset mechanism)
+
+- **Assignment is state; pixels are assets** (§1.3, §1.7): asset files
+  live in the campaign folder's `assets/` directory, stored
+  content-hash-keyed; the store record (the character field) references
+  the hash. Snapshots are content-addressed, so unchanged image files
+  dedupe across checkpoints (§1.7).
+- **Avatar** — a character's representative image; every character
+  (npc and pc) can carry one. Presentation layer, not authoritative
+  state; kept consistent with the appearance descriptions (§4.1).
+- **Portrait image** — the record field the UI pulls and displays next to
+  the character's spoken text. Same asset mechanism as avatars; portraits
+  can also be generated from the long appearance description via the
+  image-generation module (§8.1) — generation produces a new
+  content-hash-keyed asset; the assignment remains a store record.
+- **Lifecycle:** assets are only ever added by hash, never updated in
+  place (§1.5); the store file is versioned as a unit with the campaign
+  folder (§1.3, §1.7), so avatar/portrait assignments rewind, branch, and
+  tag with the rest of state (§1.7).
+
+### 4.6 Voice samples
+
+- **What they are:** short authored example dialogue per character
+  (SillyTavern `mes_example` lesson) used to condition the narration model
+  on that character's speaking style — they pair with the speech-patterns
+  field (§4.1) and feed the same narration context on appearance.
+- **Where they live:** per §1.3, voice samples are presentation assets —
+  files in the campaign folder's `assets/` directory, stored
+  content-hash-keyed; the assignment (which samples belong to which
+  character) is a store record on the character in the campaign layer,
+  referencing the hashes (§4.5's mechanism applies verbatim).
+- **Retrieval, not context bloat:** samples are retrieved on appearance
+  rather than kept hot in context (§6 — recall pipeline); they condition
+  narration style and are never treated as authoritative state.
+
+### 4.7 Expressiveness check (§1.1)
+
+Every §4 subsystem maps cleanly onto §1 primitives and §3 anchors — no
+parallel mechanisms:
+
+- **IDs:** characters, orgs, and items use the §1.2 grammar with the
+  registered `char`/`org`/`item` domains (kinds `npc`/`pc`, `catalog`/
+  `owned`, …); relationship edges use the `rel` domain registered via the
+  §1.2 extensibility clause — the same path `cal` (§3.4) and
+  `pred`/`resclass` (§3.6) took; believed-by points at `belief.*` records
+  §5 will own; stable references only, no positional references anywhere.
+- **Layering:** baseline archetypes, org archetypes, and the item catalog
+  ship packaged and materialize at creation (§1.3, §1.4); campaign
+  records are the single canonical mutable record per entity and
+  *reference* baseline entries by ID (§1.1 — no dual records); baseline
+  provenance is recorded in the manifest (§1.3, §1.8).
+- **Storage:** all §4 data — character fields, edge rows, org records,
+  inventory entries, asset assignments, voice-sample assignments — lives
+  as tables/records in the single DoltLite campaign store (§1.7);
+  relationship views are derivable by recursive CTEs over plain SQL
+  (SqliteGraph pattern, §6); pixels are content-hash-keyed assets in
+  `assets/` (§1.3), assignment is state.
+- **History:** every mutation to a character, edge, org, or inventory
+  entry is a chronicle event applied under `request → validate → apply`
+  (§1.1, §1.5); the chronicle remains the single immutable log.
+- **Visibility:** secrets, GM-only fields, and hidden edges carry §1.6
+  visibility tags on present records — nothing secret by omission;
+  believed-by separates what is true from who knows it (§4.2, §5 seam).
+- **Rule interlock:** character scores key on `rule.tracker.*` IDs and
+  are consumed by `rule.check.*` from the §3.2 rule repository — entities
+  plug into the rule system by stable ID, never by embedded logic.
 
 ## 5. Narrative state (T4 — design pending)
 
