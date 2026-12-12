@@ -1,0 +1,64 @@
+//! [`StoreError`]: the named store failure modes (§1.7/§1.8),
+//! including the ref-error conversion.
+
+use crate::store::refs::RefError;
+use std::fmt;
+
+use super::format::FORMAT_VERSION;
+
+// --- errors --------------------------------------------------------------------
+
+/// Store-layer failures, hand-rolled (ids.rs convention; no thiserror).
+#[derive(Debug)]
+pub enum StoreError {
+    /// The file is not a DoltLite file (bad magic, too short, or unreadable
+    /// as one) — stock SQLite files included.
+    NotDoltLiteFile { path: String },
+    /// Format version != [`FORMAT_VERSION`] (named reason, §1.8): too-new
+    /// files are refused, never partially loaded.
+    FormatVersionRefused { found: u32 },
+    /// Bootstrap schema version newer than this reader supports (§1.8).
+    SchemaTooNew { found: u32 },
+    /// Ref grammar/validation/lookup failure.
+    Ref(RefError),
+    /// Story-branch name rejected by validation (named reason, §1.8):
+    /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
+    /// registry-ref namespace, or commit-hash shaped.
+    BadStoryName { raw: String },
+    /// SQL/engine failure (message preserved for diagnostics).
+    Sql(String),
+    /// Filesystem failure (probe/lock paths).
+    Io(std::io::Error),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::NotDoltLiteFile { path } => {
+                write!(f, "`{path}` is not a DoltLite file")
+            }
+            StoreError::FormatVersionRefused { found } => write!(
+                f,
+                "DoltLite format version {found} refused: this build speaks exactly {FORMAT_VERSION}"
+            ),
+            StoreError::SchemaTooNew { found } => write!(
+                f,
+                "campaign schema version {found} is newer than this reader supports"
+            ),
+            StoreError::Ref(e) => write!(f, "ref error: {e}"),
+            StoreError::BadStoryName { raw } => {
+                write!(f, "invalid story-branch name `{raw}`")
+            }
+            StoreError::Sql(msg) => write!(f, "sql error: {msg}"),
+            StoreError::Io(e) => write!(f, "io error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<RefError> for StoreError {
+    fn from(e: RefError) -> Self {
+        StoreError::Ref(e)
+    }
+}
