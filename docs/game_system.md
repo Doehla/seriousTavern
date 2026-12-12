@@ -32,9 +32,13 @@ checklist T1–T7; gitignored flow state) and the Decisions log in
 
 Settled direction:
 
-- **Stable namespaced IDs** for every entity (`char.marlow`,
-  `item.emberglass_vial`, `event.*`, `org.*` …). References are by ID,
-  never array indices or positions. Explicit dangling-ID policy.
+- **Stable namespaced IDs** for every entity — grammar **adopted**
+  (user-confirmed 2026-12-11): `<domain>.<kind>.<slug>`
+  (`char.npc.jane-doe`, `lore.item.silver-key`, `event.*`, `org.*` …),
+  assigned at authoring time, immutable once shipped in a baseline,
+  stable across campaign materialization; exact grammar + validation
+  finalized in T1. References are by ID, never array indices or
+  positions. Explicit dangling-ID policy.
 - **Materialized campaign lifecycle (replaces delta-only storage):**
   the shipped baseline (campaign template) is immutable and read-only. At
   campaign creation its content is **materialized — copied into a per-game
@@ -185,9 +189,12 @@ materialized campaign folders, chronicle schema, migration mechanics.
 
 ## 6. Runtime & memory (T5 — design pending)
 
-- **Store selection matrix:** per data type — SQLite (authoritative state),
-  vector store (recall over millions of chat points), graph (relationship
-  queries?), derived views — each choice justified.
+- **Store selection matrix:** per data type — SQLite (authoritative
+  state), vector store (recall over millions of chat points), **SqliteGraph**
+  (lightweight SQLite-backed graph layer for relationship traversal —
+  recursive CTEs/views; user-confirmed 2026-12-11; relationship data
+  itself lives in the character records, §4), derived views — each choice
+  justified.
 - **Database-choice note (Data Bank lesson):** when selecting the
   database/stores (T5), ensure whole-document-style retrieval — what ST's
   Data Bank offers (querying large reference material on demand) — is
@@ -354,19 +361,24 @@ digest — see "Post-tick report" below), then normal play resumes. **If a reply
 is completed before returning control to the player** so the story isn't
 broken mid-sentence.
 
-Tick phases (ordering TBD in T6; deterministic code passes first, LLM
-narrative passes second):
+Tick phases (ordering user-confirmed 2026-12-11 — date-change detection
+comes first, because detection is what triggers the pause; deterministic
+code passes first, LLM narrative passes second):
 
-1. Collect the day's chronicle entries; compute deterministic deltas
+1. **Detect date change** — in-fiction date crossing is detected from the
+   scene tracker / chat progression; this detection is what triggers the
+   pause.
+2. Pause play (a cut-off reply is completed first).
+3. Collect the day's chronicle entries; compute deterministic deltas
    (deadlines, clocks, obligations).
-2. Simulate the world: loop organizations and important NPCs to advance
+4. Simulate the world: loop organizations and important NPCs to advance
    world state.
-3. Calendar reconciliation: inspect future events against the new state;
+5. Calendar reconciliation: inspect future events against the new state;
    propose adjustments where dependencies broke.
-4. Summarize & consolidate: daily summary for record keeping; memory
+6. Summarize & consolidate: daily summary for record keeping; memory
    management — all specific details retained for recall, but only what's
    needed stays hot.
-5. Emit new chronicle events (with provenance) and publish the
+7. Emit new chronicle events (with provenance) and publish the
    "what changed while you were away" report.
 
 Design requirements:
@@ -374,6 +386,10 @@ Design requirements:
 - **Idempotent/replayable ticks** — crash mid-tick, rerun, same result
   (event-sourced replay). Multi-day skip/catch-up semantics defined
   explicitly.
+- **Multi-day batching (user-confirmed):** when advancing several days at
+  once (e.g., skipping a week), process all days in a single batched pass
+  — one sweep over orgs/NPCs/bookkeeping across the whole window — rather
+  than running the full tick loop once per day.
 - **Fidelity tiers (LOD) with budget caps:** player-adjacent and
   active-thread entities get simulation attention; the player's own day is
   live-played, and player-adjacent simulation runs as a **compressed day**
@@ -391,7 +407,11 @@ Design requirements:
   world-consistency checks (e.g., dead NPC at an event, conflicting
   events) flagged for GM resolution.
 - **Safety valves:** simulation must not resolve active plot threads or
-  drastically alter player-adjacent NPCs without consent (protected list).
+  drastically alter player-adjacent NPCs without consent. **Protected
+  lists (categories adopted, user-confirmed 2026-12-11):** player-agreed
+  events, PC-owned state (inventory, relationships, known facts), and
+  canon anchors (explicitly established as immutable). Ticks may propose
+  changes to protected items that need approval.
 - **Post-tick report (user-confirmed):** largely hidden from the player —
   show the *steps* being taken to increment world state (feedback that
   things are happening) while their outputs stay hidden; once outputs are
@@ -413,7 +433,9 @@ A chapter closes a period of history and distills it (e.g., spring semester
 move events along.
 
 - **Close triggers:** player/GM can close manually; the system also
-  **auto-suggests** close-worthy moments (semester end, arc resolved);
+  **auto-suggests** close-worthy moments — scoped to **longer arcs with
+  natural seams** (semester end, arc resolved), not scene- or day-scale
+  (daily digests already cover those; user-confirmed 2026-12-11);
   the player confirms distillation.
 - **Chapter close is itself a chronicle event.**
 - **Memory hierarchy:** raw chronicle → daily digests → chapter distillate
@@ -488,8 +510,10 @@ Implementation phasing (draft — T7 finalizes):
 
 Open questions (tracked; resolved in tickets):
 
-- [ ] Concrete ID grammar & checkpoint/snapshot mechanics for
-      materialized campaign folders (T1)
+- [x] ID grammar — RESOLVED: `<domain>.<kind>.<slug>` adopted
+      (user-confirmed 2026-12-11, §1–2); exact grammar + validation
+      finalized in T1.
+- [ ] Checkpoint/snapshot mechanics for materialized campaign folders (T1)
 - [ ] Chronicle schema & derived-state rebuild performance at millions of
       events (T1)
 - [x] Campaign variable store (ST getvar/setvar lesson) — RESOLVED: not
@@ -502,15 +526,22 @@ Open questions (tracked; resolved in tickets):
       existing retrieval pipeline (semantic lookup over lore/chronicle/
       state), packaged up from there. See the note in §6.
 - [ ] Calendar module handle surface & default implementation (T2)
-- [ ] Graph store needed for relationship queries, or SQL + views enough?
-      (T5)
+- [x] Graph store for relationship queries — RESOLVED: SqliteGraph, a
+      lightweight SQLite-backed graph layer (recursive CTEs/views);
+      relationship data lives in the character records (§4/§6).
 - [x] Scene-tracker JSON schema finalization (T5) — RESOLVED: default
       schema adopted (user-provided, embedded in §6.1); schema
       configurable in the UI; candidate schemas validated + versioned
       with saves.
-- [ ] Exact tick phase ordering & replay mechanics (T6)
-- [ ] Chapter auto-suggest heuristics (T6)
-- [ ] Protected-list semantics for simulation safety valves (T6)
+- [x] Tick phase ordering — RESOLVED: detection-first ordering adopted
+      (user-confirmed 2026-12-11, §7.1) incl. multi-day batching; exact
+      replay mechanics remain T6 design.
+- [ ] Tick replay mechanics (idempotent event-sourced rerun) (T6)
+- [x] Chapter auto-suggest heuristics — RESOLVED: hybrid, scoped to
+      longer arcs with natural seams, not scene/day scale (§7.3).
+- [x] Protected-list categories — RESOLVED: player-agreed events,
+      PC-owned state, canon anchors (§7.1); enforcement mechanics remain
+      T6 design.
 
 ## Appendix A: design inputs from research
 
