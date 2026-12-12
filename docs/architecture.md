@@ -143,6 +143,23 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   HEAD; branch checkout moves future checkpoints). The checkpoint
   barrier's COMMIT is caller-driven (`Store::checkpoint`), not the
   flow executor's.
+- **2026-12-12 — T6 campaign materialization rulings** (task 0002;
+  docs/tasks/t6-design.md). New dep `sha2` (0.10) for content hashes:
+  assets are content-addressed (file name = sha256 hex of bytes, OQ-3)
+  and the baseline's `content_hash` manifest row is the sha256 of the
+  file bytes; hand-rolled hex (no hex dep). No entities table yet —
+  campaign folder = `<id>.doltlite` store + `assets/` + `journal/` +
+  `baseline/` copies; entity-record tagging deferred with the entities
+  table (OQ-4). Manifest is the bootstrap key-value table written via
+  `Store::query`'s SQL escape hatch (dotted keys, OQ-2). Deviation from
+  OQ-6 wording: `CreationContext` holds `Arc<Store>`, not `Store` —
+  `StageFn` takes `&C` and returns owned `C`, and the context is cloned
+  per stage, so the non-Clone store must be shared; `Store` is Send but
+  not Sync (single-writer doltlite), hence the scoped
+  `clippy::arc_with_non_send_sync` allow in `campaign.rs`. The creation
+  driver runs stages manually (not `flow::run`) because the executor is
+  only constructible after the materialize stage; per-stage
+  `DoltStoreExecutor` + best-effort folder cleanup on failure (OQ-5).
 
 ## Open questions
 

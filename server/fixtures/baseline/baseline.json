@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "entities": [
+    {
+      "id": "character.npc.amelia-innkeeper",
+      "kind": "npc",
+      "payload": { "name": "Amelia", "role": "innkeeper", "location": "crossroads" }
+    },
+    {
+      "id": "location.settlement.crossroads",
+      "kind": "settlement",
+      "payload": { "name": "Crossroads", "tier": "settlement" }
+    },
+    {
+      "id": "item.misc.travelers-map",
+      "kind": "misc",
+      "payload": { "name": "Traveler's map", "weight": 0.2 }
+    }
+  ],
+  "opening": {
+    "message": "The road ends at a crossroads inn; everything begins here.",
+    "tone": "grounded"
+  },
+  "default_selections": {
+    "ruleset": "basic",
+    "prompt_config": "default",
+    "calendar_module": "embedded",
+    "scene_tracker": "embedded"
+  }
+}
