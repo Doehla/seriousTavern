@@ -122,9 +122,33 @@ materialized campaign folders, chronicle schema, migration mechanics.
 
 ## 4. Entities (T3 — design pending)
 
-- **Characters:** motivations, appearance, traits, state; per-NPC memory
-  with importance and *believed* flags (lies are stored as believed-false;
-  revealed by code, not memory).
+- **Characters:** full record per character (field table below); per-NPC
+  memory with importance and *believed* flags (lies are stored as
+  believed-false; revealed by code, not memory).
+
+  **Character record fields.** Split across two layers: *baseline*
+  (authored with the world; immutable) and *campaign* (mutable play state).
+  A record *references* related stores (relationships, inventory,
+  reputation) rather than duplicating them.
+
+  | Field group | Fields | Notes |
+  | --- | --- | --- |
+  | Basics | name, age, gender, pronouns, species/race, titles/roles, occupation | Baseline; name/title changes can be campaign events |
+  | Appearance — short | Concise physical description for prose | Injected into narration context on appearance |
+  | Appearance — long | Detailed physical description for image generation | Feeds avatar/image-gen prompts; distinct from the prose-short form |
+  | Attire | Typical attire (baseline); current outfit (campaign state) | Current outfit feeds the scene tracker (§6.1) |
+  | Personality | Traits, temperament, values, motivations | Motivations are core; drive simulation behavior |
+  | Speech | Speech patterns, register, vocabulary, verbal tics | Conditions narration; pairs with voice samples below |
+  | Interests | Hobbies, likes/dislikes, goals-adjacent preferences | Drive NPC choices during simulation ticks |
+  | Background | Authored history and backstory | Baseline; campaign events may append (chronicle-linked) |
+  | Relationships | Typed edges (below) | Referenced by ID, not duplicated in the record |
+  | Rule-system scores | Stats/skill measures where a stat/skill rule module is present | Stored against stable rule IDs from the rule repository (§3); code owns resolution, characters own scores |
+  | State | Current location, health/conditions, status flags (dead, imprisoned, missing…) | Campaign state; changes are chronicle events |
+  | Secrets & boundaries | Secrets, taboos, will/won't behaviors | GM guidance; ties into knowledge & belief (§5) |
+  | Inventory | Owned items | Reference into the inventory store below |
+  | Reputation | Per-faction standing | Reference into §5 reputation |
+  | Avatar | Avatar asset reference | See avatar bullet below |
+  | Voice samples | Example dialogue | See voice-samples bullet below |
 - **Relationships:** typed edges (direction, kind, strength, evolution);
   family trees and diplomacy webs are *views derived* from edge data, not
   stored separately.
