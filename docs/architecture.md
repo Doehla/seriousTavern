@@ -16,11 +16,15 @@ process, see [workflow.md](workflow.md).
   frontend; the end goal is a single bundled executable with no
   user-facing runtime (embedding the frontend via rust-embed is deferred to
   the distribution task).
-- **In progress:** design of the game-state & context management tooling
-  system (task 0001): a human player plus an AI/LLM game master, where the
-  AI proposes state changes via tools and deterministic code validates and
-  applies them. Target deliverable is a living design doc at
-  `docs/game_system.md` (placement pending user confirmation).
+- **In progress:** game-state & context management system (design:
+  `docs/game_system.md`, task 0001 shipped). Phase 1 foundations (task
+  0002, shipped 2026-12-12) landed as backend library modules in
+  `server/src/`: `ids` (namespaced ids + dangling policy), `flow` (pass
+  runner), `store` (DoltLite campaign store, refs, content hashes),
+  `chronicle` (append-only event log), `visibility` (GM vs player),
+  `campaign` (folder + manifest + creation pass), `migrations` +
+  `tombstone` (schema chain + retirement). No HTTP surface yet —
+  library-first; endpoints arrive with Phase 7 tooling.
 
 ## Decisions
 
@@ -160,6 +164,25 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   driver runs stages manually (not `flow::run`) because the executor is
   only constructible after the materialize stage; per-stage
   `DoltStoreExecutor` + best-effort folder cleanup on failure (OQ-5).
+- **2026-12-12 — T7 migrations & retirement rulings** (task 0002;
+  docs/tasks/t7-design.md, gitignored on ship). `migrations` module:
+  append-only single-step chain (`to == from + 1`, no id/name reuse),
+  applied by an explicit `run(store, chain)` — never auto-on-open
+  (OQ-1). Production registry is empty: mechanism only until a real
+  schema change ships (OQ-2). `SUPPORTED_SCHEMA_VERSION` = chain max,
+  else 1; `Store::open` refuses stores above it with the named
+  `SchemaTooNew` reason (OQ-3), check pre-write so a refusal never
+  leaves a partial load. Step semantics: DDL first, manifest UPDATE
+  after — a failed UPDATE leaves the version stale, but `IF NOT EXISTS`
+  DDL makes re-runs converge; no cross-statement transaction (OQ-6).
+  Separate `tombstone` module (OQ-4): `add` is an idempotent
+  `INSERT OR REPLACE` (re-tombstoning replaces the reason, OQ-5);
+  reports classify retired ids distinctly from missing ones (tombstone
+  wins over live). Format tolerance: serde's default unknown-field skip
+  is the contract — do NOT add `deny_unknown_fields` (pinned by
+  tests/migrations.rs matrix 5). Deviation: local `TombstoneError`
+  (design left the error type open) since `IdError` has no store
+  variant.
 
 ## Open questions
 
