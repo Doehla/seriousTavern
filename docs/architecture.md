@@ -33,7 +33,11 @@ process, see [workflow.md](workflow.md).
   connection config (profiles + role wiring, atomic save-back), profile
   registry with fallback chains, and the `LlmClient` wrapper over an
   injectable transport (fake for tests/smoke, real HTTP) — library-first,
-  no pipeline consumer yet.
+  no pipeline consumer yet. Task 0005 (2026-12-12) added the `mcp`
+  module (fetch/read-only tool seam, structure only) and restructured
+  the large flat modules (`flow`, `chronicle`, `ids`, `campaign`,
+  `store`) into directory modules per the module-layout convention in
+  code_rust.md — no public-API change.
 
 ## Decisions
 
@@ -246,6 +250,14 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
       API (`save_atomic`: canonical rewrite via temp + fsync + rename;
       comments not preserved) + smoke example; HTTP/UI save arrives with
       the frontend phase.
+- **2026-12-12 — MCP modules are fetch/read-only.** `server/src/mcp/`
+  hosts only the §8.2 READ/QUERY tool class of game_system.md (lore,
+  calendar, ... what the model pulls while moving through the pipeline).
+  The W (propose-write) `request → validate → apply` path is NOT MCP —
+  it applies changes at the end of the loop via the §9 pipeline (user
+  clarification). Structure + seam only for now: fetch-tool shape,
+  registry, and one subdirectory per MCP; no protocol transport and no
+  tool implementations until the domain state they query exists.
 
 ## Open questions
 
