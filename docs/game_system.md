@@ -224,14 +224,92 @@ pipeline before returning control to the player:
 1. **Summary model:** produces a user-facing summary of the turn, displayed
    underneath the GM output in the UI (SillyTavern/QVLink-style).
 2. **Scene-tracker extraction:** a further summarization step produces a
-   structured **scene tracker** (JSON schema; finalized during design),
-   capturing e.g.:
-   - Time (in-fiction timestamp, e.g. `15:18:00; 08/29/2015 (Saturday)`)
-   - Location
-   - Weather
-   - Topics (current discussion threads)
-   - Present characters — per NPC: outfit, position/action (e.g. "heading
-     back downstairs to get his library card")
+    structured **scene tracker** (JSON), capturing time, location, weather,
+    topics (topic/tone/theme), and physically-present characters with
+    outfit and posture/interaction. The **default schema** is the
+    user-approved JSON Schema below; the schema is **configurable in the
+    UI** (select/customize; candidate schemas are validated as JSON
+    Schema and versioned with saves).
+
+    ```json
+    {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "SceneTracker",
+      "description": "Schema for tracking roleplay scene details",
+      "type": "object",
+      "properties": {
+        "time": {
+          "type": "string",
+          "description": "Format: HH:MM:SS; MM/DD/YYYY (Day Name). Use the date and time given in the story and advance them only as far as events imply; if unsure, keep the previous value."
+        },
+        "location": {
+          "type": "string",
+          "description": "Specific scene location with increasing specificity. Use only places named or clearly implied in the story."
+        },
+        "weather": {
+          "type": "string",
+          "description": "Weather outside and temperature, only if stated or clearly implied by the story; otherwise keep the previous value or write unspecified."
+        },
+        "topics": {
+          "type": "object",
+          "description": "Topic, tone, and theme of the current interaction",
+          "properties": {
+            "primaryTopic": {
+              "type": "string",
+              "description": "1-2 word main topic of interaction"
+            },
+            "emotionalTone": {
+              "type": "string",
+              "description": "Dominant emotional tone of scene"
+            },
+            "interactionTheme": {
+              "type": "string",
+              "description": "Type of character interaction"
+            }
+          },
+          "required": [
+            "primaryTopic",
+            "emotionalTone",
+            "interactionTheme"
+          ]
+        },
+        "characters": {
+          "type": "array",
+          "x-ztracker-idKey": "name",
+          "description": "Only characters physically present in the current scene, by name.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Character name as used in the story"
+              },
+              "outfit": {
+                "type": "string",
+                "description": "Clothing the story has explicitly stated this character is wearing right now. Keep earlier stated clothing unless the story changes it. Never infer clothing from typical attire or descriptions, and never add garments or accessories that were not stated. Write unspecified if not stated."
+              },
+              "postureAndInteraction": {
+                "type": "string",
+                "description": "What the character is physically doing right now, taken from the latest messages: position, action, and who they are interacting with, in one short phrase. Write unspecified if not stated."
+              }
+            },
+            "required": [
+              "name",
+              "outfit",
+              "postureAndInteraction"
+            ]
+          }
+        }
+      },
+      "required": [
+        "time",
+        "location",
+        "weather",
+        "topics",
+        "characters"
+      ]
+    }
+    ```
 
 The tracker is queued as part of the next turn's context (the per-turn
 state layer), ready when the player starts typing — inspired by
@@ -359,7 +437,9 @@ move events along.
 - Calendar/rule tools: fetch rules, perform checks under rules, hard-stat
   trackers feeding checks; query events for any day.
 - Per-turn pipeline stages (summary + scene-tracker extraction) wired to
-  model profiles; scene-tracker schema versioned with saves.
+  model profiles; scene-tracker schema versioned with saves; default
+  scene-tracker schema embedded (§6.1) with UI-selectable schema
+  configuration.
 - Prompt configuration: inspect assembled prompt itemization (§6.2);
   select/tune prompt configurations within guardrails.
 - Image generation: see the image-generation module below (§8.1).
@@ -424,7 +504,10 @@ Open questions (tracked; resolved in tickets):
 - [ ] Calendar module handle surface & default implementation (T2)
 - [ ] Graph store needed for relationship queries, or SQL + views enough?
       (T5)
-- [ ] Scene-tracker JSON schema finalization (T5)
+- [x] Scene-tracker JSON schema finalization (T5) — RESOLVED: default
+      schema adopted (user-provided, embedded in §6.1); schema
+      configurable in the UI; candidate schemas validated + versioned
+      with saves.
 - [ ] Exact tick phase ordering & replay mechanics (T6)
 - [ ] Chapter auto-suggest heuristics (T6)
 - [ ] Protected-list semantics for simulation safety valves (T6)
