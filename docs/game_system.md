@@ -148,6 +148,7 @@ materialized campaign folders, chronicle schema, migration mechanics.
   | Inventory | Owned items | Reference into the inventory store below |
   | Reputation | Per-faction standing | Reference into §5 reputation |
   | Avatar | Avatar asset reference | See avatar bullet below |
+  | Portrait image | Portrait image asset for the character | Pulled by the UI and shown next to text spoken by this character; assets live in the campaign folder (avatar asset system below), served to the client |
   | Voice samples | Example dialogue | See voice-samples bullet below |
 - **Relationships:** typed edges (direction, kind, strength, evolution);
   family trees and diplomacy webs are *views derived* from edge data, not
@@ -162,7 +163,9 @@ materialized campaign folders, chronicle schema, migration mechanics.
   avatar image. Avatars are asset files materialized into the campaign
   folder (snapshotted with saves); assignment is state, pixels are assets.
   Presentation layer, not authoritative state; kept consistent with the
-  appearance description.
+  appearance description. Portrait images (the record field above) use
+  this same asset mechanism: the UI pulls the portrait and displays it
+  next to text spoken by that character.
 - **Voice samples:** short authored example dialogue per character
   (SillyTavern mes_example lesson) conditioning the narration model on
   each character's speaking style; retrieved on appearance rather than
