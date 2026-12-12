@@ -51,7 +51,7 @@ impl fmt::Display for McpError {
 impl std::error::Error for McpError {}
 
 /// Registry of fetch tools shared by all MCPs.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Registry {
     tools: Vec<FetchTool>,
 }
@@ -62,7 +62,8 @@ impl Registry {
         Self::default()
     }
 
-    /// Add a fetch tool to the registry.
+    /// Add a fetch tool to the registry. First registration wins: a later
+    /// tool with the same name is stored but unreachable via [`Registry::get`].
     pub fn register(&mut self, tool: FetchTool) {
         self.tools.push(tool);
     }
@@ -115,15 +116,18 @@ mod tests {
 
     #[test]
     fn mcp_submodules_advertise_their_fetch_tools() {
-        assert!(
-            lore::fetch_tools()
-                .iter()
-                .all(|t| t.name.starts_with("lore_"))
-        );
-        assert!(
-            calendar::fetch_tools()
-                .iter()
-                .all(|t| t.name.starts_with("calendar_") || t.name.starts_with("event_"))
+        // Exact §8.3 name sets: future renames must track the catalog.
+        let lore_names: Vec<&str> = lore::fetch_tools().iter().map(|t| t.name).collect();
+        assert_eq!(lore_names, vec!["lore_query"]);
+        let calendar_names: Vec<&str> = calendar::fetch_tools().iter().map(|t| t.name).collect();
+        assert_eq!(
+            calendar_names,
+            vec![
+                "calendar_read_date",
+                "event_list_for_day",
+                "event_history_query",
+                "event_schedule_inspect",
+            ]
         );
     }
 }
