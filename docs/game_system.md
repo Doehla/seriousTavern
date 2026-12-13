@@ -1919,7 +1919,11 @@ contract; R entries state the query surface they read.
       record; code owns dice and stat state; apply: result recorded as a
       chronicle event (§3.2).
     - `tracker_read` — R — hard-stat tracker values keyed by
-      `rule.tracker.*` IDs (§3.2, §4.1).
+      `rule.tracker.*` IDs (§3.2, §4.1). *(Clarification 2026-12-12,
+      user-confirmed: the values are §4.1 character state, so this is a
+      character lookup keyed by tracker IDs, not a rules-domain query.
+      It lands with character stat state (Phase 3/4), not the rules
+      module.)*
     - `tracker_update` — W — propose a tracked-stat change; apply:
       code-owned stat state update + chronicle event (§3.2).
 - **Lore (§3.1).**
