@@ -9,11 +9,14 @@
 //!
 //! Structure for now: the common tool seam (tool shape, registry, named
 //! error) plus one subdirectory per MCP. No protocol transport yet; the
-//! calendar MCP carries a query path (§8.3 read tools over store state)
-//! via [`QueryHandler`]; the lore MCP is still catalog-only.
+//! calendar and rules MCPs carry query paths (§8.3 read tools over store
+//! state) — each domain module exposes a `query(tool, store, args)`
+//! entry point ([`QueryHandler`] pins the per-tool handler shape); the
+//! lore MCP is still catalog-only.
 
 pub mod calendar;
 pub mod lore;
+pub mod rules;
 
 use std::fmt;
 
@@ -147,5 +150,7 @@ mod tests {
                 "event_schedule_inspect",
             ]
         );
+        let rules_names: Vec<&str> = rules::fetch_tools().iter().map(|t| t.name).collect();
+        assert_eq!(rules_names, vec!["rule_fetch_applicable", "tracker_read"]);
     }
 }
