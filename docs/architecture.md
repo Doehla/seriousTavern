@@ -382,4 +382,8 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
 - Edge depth-order test fixture: id ordering coincides with depth
   ordering, so the pin catches reversal but cannot distinguish
   depth-order from id-order (0007-T10 OBS-1; strengthening optional).
+- server/Cargo.toml dependency-comment attribution: the sha2 comment
+  cites "(§1.3, T6 OQ-3)" but that T6 is task 0002's (0007-T6 reuses
+  sha2 for grammar-only hash gates) — qualify to avoid misattribution
+  (0007 final review INFO-1, consciously deferred as out of scope).
   (New questions land here.)
