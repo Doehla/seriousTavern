@@ -37,8 +37,8 @@ process, see [workflow.md](workflow.md).
   module (fetch/read-only tool seam, structure only) and restructured
   the large flat modules (`flow`, `chronicle`, `ids`, `campaign`,
   `store`) into directory modules per the module-layout convention in
-  code_rust.md — no public-API change. Task 0006 (2026-12-12, in
-  progress) lands Phase 2 §3 — World & Lore: game content pack loader
+  code_rust.md — no public-API change. Task 0006 (2026-12-12/13,
+  shipped) lands Phase 2 §3 — World & Lore: game content pack loader
   (`game/`), rules module with its own DAL (`rules/`), calendar
   structure + store-backed state (`calendar/`), lore/scope/events store
   tables, creation-time materialization (pack → branch → validate →

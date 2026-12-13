@@ -10,12 +10,13 @@
 //! `request -> validate -> apply` path runs through the §9 pipeline at
 //! the end of the loop, not MCP.
 //!
-//! No implementation yet: lore state does not exist in code yet
-//! (§3.1 is design-complete, unimplemented).
+//! No query implementation yet: lore store state landed in 0006
+//! (`crate::store::lore`); `lore_query` stays name-only until the §1.6
+//! visibility/audience wiring lands with the pipeline work (Phase 3+).
 
 use super::FetchTool;
 
-/// Fetch tools the `lore` MCP will expose once lore state exists.
+/// Fetch tools the `lore` MCP exposes (catalog only for now).
 ///
 /// Names and purposes mirror the §8.3 catalog; structure only.
 pub fn fetch_tools() -> Vec<FetchTool> {
