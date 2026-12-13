@@ -9,6 +9,7 @@ pub mod chronicle;
 pub mod cli;
 pub mod config;
 pub mod flow;
+pub mod game;
 pub mod health;
 pub mod ids;
 pub mod llm;
