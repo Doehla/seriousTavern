@@ -8,6 +8,7 @@ use super::format::FORMAT_VERSION;
 use super::lore::LoreError;
 use super::scope::ScopeError;
 use crate::calendar::CalendarStateError;
+use crate::characters::CharacterError;
 use crate::rules::RulesError;
 use crate::store::event::EventError;
 
@@ -51,6 +52,13 @@ pub enum StoreError {
     /// or undeclared manifest selections (task 0006-T7). Boxed for the
     /// same cycle reason as Rules/Events.
     Calendar(Box<CalendarStateError>),
+    /// Character-record failure (§4.1): named variants for malformed ids/
+    /// bad domain/bad kind/duplicate characters/invalid body or secrets/
+    /// bad visibility/bad stat keys/unknown characters/immutable-baseline
+    /// violations/unknown or non-baseline archetypes/unknown locations
+    /// (task 0007-T2). Boxed for the same cycle reason as
+    /// Rules/Events/Calendar.
+    Character(Box<CharacterError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -81,6 +89,7 @@ impl fmt::Display for StoreError {
             StoreError::Rules(e) => write!(f, "rule error: {e}"),
             StoreError::Events(e) => write!(f, "event error: {e}"),
             StoreError::Calendar(e) => write!(f, "calendar error: {e}"),
+            StoreError::Character(e) => write!(f, "character error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -125,5 +134,11 @@ impl From<EventError> for StoreError {
 impl From<CalendarStateError> for StoreError {
     fn from(e: CalendarStateError) -> Self {
         StoreError::Calendar(Box::new(e))
+    }
+}
+
+impl From<CharacterError> for StoreError {
+    fn from(e: CharacterError) -> Self {
+        StoreError::Character(Box::new(e))
     }
 }

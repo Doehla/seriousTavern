@@ -5,6 +5,7 @@
 
 pub mod calendar;
 pub mod campaign;
+pub mod characters;
 pub mod chronicle;
 pub mod cli;
 pub mod config;
