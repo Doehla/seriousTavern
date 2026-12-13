@@ -7,6 +7,7 @@ use std::fmt;
 use super::format::FORMAT_VERSION;
 use super::lore::LoreError;
 use super::scope::ScopeError;
+use crate::arcs::ArcError;
 use crate::calendar::CalendarStateError;
 use crate::characters::CharacterError;
 use crate::edges::EdgeError;
@@ -87,6 +88,14 @@ pub enum StoreError {
     /// (task 0007-T5). Boxed for the same cycle reason as
     /// Rules/Events/Calendar/Character/Edge/Org.
     Item(Box<ItemError>),
+    /// Arc-record failure (§5.1, task 0008-T1): named variants for bad
+    /// arc ids/empty stakes/bad or unknown stake refs (scope/org/char;
+    /// `pred.*` grammar-only)/bad or unknown participant refs/bad
+    /// linked-event JSON or unknown event/chronicle refs/bad or unknown
+    /// scope anchors/bad chapter refs (grammar-only seam)/unknown arcs/
+    /// bad visibility or status TEXT (0008-D1-D3). Boxed for the same
+    /// cycle reason as Rules/Events/Calendar/Character/Edge/Org/Item.
+    Arc(Box<ArcError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -121,6 +130,7 @@ impl fmt::Display for StoreError {
             StoreError::Edge(e) => write!(f, "edge error: {e}"),
             StoreError::Org(e) => write!(f, "org error: {e}"),
             StoreError::Item(e) => write!(f, "item error: {e}"),
+            StoreError::Arc(e) => write!(f, "arc error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -189,5 +199,11 @@ impl From<OrgError> for StoreError {
 impl From<ItemError> for StoreError {
     fn from(e: ItemError) -> Self {
         StoreError::Item(Box::new(e))
+    }
+}
+
+impl From<ArcError> for StoreError {
+    fn from(e: ArcError) -> Self {
+        StoreError::Arc(Box::new(e))
     }
 }
