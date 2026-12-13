@@ -1,9 +1,10 @@
 //! T12 integration suite (§3.2, §8.3 "Rules & checks"): the rules MCP
 //! query path — `rule_fetch_applicable` over the manifest-selected
 //! ruleset (module grouping, resolved refs, provenance pass-through),
-//! `tracker_read`'s named deferral, and dispatch/catalog hygiene.
-//! Expected values come from the seeded fixture data (the same source
-//! the tool reads), and every error path is a NAMED error.
+//! `tracker_read`'s delegation to the characters MCP implementation
+//! (T10 resolution of the 2026-12-12 deferral), and dispatch/catalog
+//! hygiene. Expected values come from the seeded fixture data (the same
+//! source the tool reads), and every error path is a NAMED error.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -214,20 +215,24 @@ fn fetch_applicable_error_paths_are_named() {
     );
 }
 
-// --- 3. tracker_read deferral ------------------------------------------------------------
+// --- 3. tracker_read delegation (T10 resolution) ----------------------------------------------
 
+/// The deferral is RESOLVED (T10): `tracker_read`'s implementation
+/// lives in the characters MCP (§4.1 stat state, 2026-12-12 §8.3
+/// clarification) while the NAME stays pinned in the rules catalog.
+/// Dispatching it now reaches the hosted implementation — empty args
+/// yield the implementation's NAMED arg validation, never the old
+/// "Phase 3/4" deferral and never `UnknownTool`. The full resolution
+/// suite (happy path + named error paths) lives in `mcp_characters.rs`.
 #[test]
-fn tracker_read_dispatches_to_named_deferral() {
+fn tracker_read_dispatches_to_characters_implementation() {
     let tmp = TempStore::new("tracker");
     let store = tmp.create();
     let err = query("tracker_read", &store, &json!({})).expect_err("must error");
-    // Named Query deferral — NOT UnknownTool: the §8.3 catalog
-    // advertises the name, so dispatch must recognize it (Phase 3/4
-    // character-state lookup, 2026-12-12 clarification).
     assert!(
-        matches!(&err, McpError::Query { tool, message }
-            if *tool == "tracker_read" && message.contains("Phase 3/4")),
-        "expected named deferral error, got {err:?}"
+        matches!(&err, McpError::InvalidArgs { tool, message }
+            if *tool == "tracker_read" && message.contains("character_id")),
+        "expected the characters implementation's arg validation, got {err:?}"
     );
 }
 

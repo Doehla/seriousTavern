@@ -9,13 +9,17 @@
 //!
 //! Structure for now: the common tool seam (tool shape, registry, named
 //! error) plus one subdirectory per MCP. No protocol transport yet; the
-//! calendar and rules MCPs carry query paths (§8.3 read tools over store
-//! state) — each domain module exposes a `query(tool, store, args)`
-//! entry point ([`QueryHandler`] pins the per-tool handler shape); the
-//! lore MCP is still catalog-only.
+//! calendar, rules, characters, edges, orgs, and items MCPs carry query
+//! paths (§8.3 read tools over store state) — each domain module exposes
+//! a `query(tool, store, args)` entry point ([`QueryHandler`] pins the
+//! per-tool handler shape); the lore MCP is still catalog-only.
 
 pub mod calendar;
+pub mod characters;
+pub mod edges;
+pub mod items;
 pub mod lore;
+pub mod orgs;
 pub mod rules;
 
 use std::fmt;
@@ -152,5 +156,14 @@ mod tests {
         );
         let rules_names: Vec<&str> = rules::fetch_tools().iter().map(|t| t.name).collect();
         assert_eq!(rules_names, vec!["rule_fetch_applicable", "tracker_read"]);
+        let characters_names: Vec<&str> =
+            characters::fetch_tools().iter().map(|t| t.name).collect();
+        assert_eq!(characters_names, vec!["char_query"]);
+        let edges_names: Vec<&str> = edges::fetch_tools().iter().map(|t| t.name).collect();
+        assert_eq!(edges_names, vec!["edge_query"]);
+        let orgs_names: Vec<&str> = orgs::fetch_tools().iter().map(|t| t.name).collect();
+        assert_eq!(orgs_names, vec!["org_query"]);
+        let items_names: Vec<&str> = items::fetch_tools().iter().map(|t| t.name).collect();
+        assert_eq!(items_names, vec!["inventory_query"]);
     }
 }

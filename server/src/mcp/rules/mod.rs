@@ -9,11 +9,10 @@
 //!   selection (`selections.ruleset`) + its entries; provenance marks
 //!   baseline vs campaign-authored content (§3.2).
 //! - `tracker_read` — hard-stat tracker values keyed by `rule.tracker.*`
-//!   IDs (§3.2, §4.1). CATALOG-ONLY for now: the 2026-12-12
-//!   clarification reframes it as a character-state lookup (§4.1), so it
-//!   lands with character stat state in Phase 3/4, not the rules module
-//!   (same treatment as `lore_query`). Dispatching it yields a named
-//!   deferral error, never `UnknownTool` (catalog hygiene).
+//!   IDs (§3.2, §4.1). The 2026-12-12 clarification reframes it as a
+//!   character-state lookup (§4.1), so the implementation is hosted in
+//!   the `characters` MCP (`query_tracker_read`) while the NAME stays
+//!   pinned here (§3.2 position); dispatch delegates across.
 //!
 //! NOT here: `check_perform`, `tracker_update` — W (propose-write)
 //! tools whose `request -> validate -> apply` path runs through the §9
@@ -61,17 +60,11 @@ pub fn fetch_tools() -> Vec<FetchTool> {
 pub fn query(tool: &str, store: &Store, args: &Value) -> Result<Value, McpError> {
     match tool {
         "rule_fetch_applicable" => fetch_applicable(store, args),
-        // Catalog-listed but deferred: character-state lookup landing
-        // with Phase 3/4 character stat state (§4.1, §8.3 clarification
-        // 2026-12-12). Named error, never UnknownTool — the catalog
-        // advertises this name.
-        "tracker_read" => Err(McpError::Query {
-            tool: "tracker_read",
-            message: "character-state lookup keyed by rule.tracker.* ids \
-                      — lands with Phase 3/4 character stat state \
-                      (§4.1, §8.3)"
-                .to_string(),
-        }),
+        // The NAME stays pinned here (§3.2 position); the 2026-12-12
+        // clarification reframes tracker values as §4.1 character state,
+        // so the implementation is hosted in the characters MCP and
+        // dispatched across (§8.3).
+        "tracker_read" => crate::mcp::characters::query_tracker_read(store, args),
         other => Err(McpError::UnknownTool {
             name: other.to_string(),
         }),
