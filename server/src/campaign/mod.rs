@@ -2,7 +2,7 @@
 //!
 //! One version-controlled database (`stories.doltlite`) holds the baseline on
 //! `main` (bootstrap) and every story as a branch cut from it. Creation is one
-//! §9 pass (branch → validate → apply) whose apply step writes per-story
+//! §9 pass (pack → branch → validate → apply) whose apply step writes per-story
 //! manifest rows and seeds the chronicle opening record (`create#0`) on the
 //! story branch. Failed passes clean up their branch (story identity = branch;
 //! no registry table).
@@ -24,6 +24,7 @@ mod creation;
 mod errors;
 mod manifest;
 mod story;
+mod story_materialize;
 
 pub use baseline::{Baseline, BaselineEntity, Opening, Selections};
 pub use bootstrap::{

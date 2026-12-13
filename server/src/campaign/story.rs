@@ -1,19 +1,23 @@
-//! Story creation flow (§1.3–1.4, 0003-T4: branch → validate →
-//! apply): the one §9 pass that cuts a story branch, validates it,
-//! applies the manifest + chronicle opening, and cleans up on
-//! failure.
+//! Story creation flow (§1.3–1.4, 0003-T4; T9: pack → branch →
+//! validate → apply): the one §9 pass that loads the selected game pack,
+//! cuts a story branch, validates it, applies the manifest + materialized
+//! pack content + chronicle opening, and cleans up on failure.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::json;
 
 use super::bootstrap::{BootstrapInfo, bootstrap};
 use super::creation::CreationInput;
-use super::errors::CampaignError;
+use super::errors::{CampaignError, valid_segment};
 use super::manifest::{manifest_get, set_manifest};
+use super::story_materialize::materialize_pack;
+use crate::calendar;
 use crate::chronicle::{self, ChronicleRecord, Provenance};
 use crate::flow::{Effect, EffectExecutor, FlowError};
+use crate::game::{LoadedPack, load_game_pack};
+use crate::ids::EntityId;
 use crate::store::executor::DoltStoreExecutor;
 use crate::store::{CheckpointInfo, Store, refs::RefName};
 use crate::visibility::Visibility;
@@ -53,6 +57,11 @@ fn opening_event(input: &CreationInput, baseline_version: u32) -> Result<Effect,
 struct CreationContext {
     input: CreationInput,
     baseline: BootstrapInfo,
+    /// Root containing game-pack directories (T9: `games_dir/<slug>`).
+    games_dir: PathBuf,
+    /// Set by pack_stage: the loaded + validated pack, materialized in
+    /// apply_stage (T9).
+    pack: Option<LoadedPack>,
     store: Option<Arc<Store>>,
     /// Set once the story-scoped checkpoint tag exists (tags are GLOBAL,
     /// so cleanup must delete it explicitly when the branch dies).
@@ -69,6 +78,77 @@ fn stage_failed(step: &'static str, e: CampaignError) -> FlowError {
         step,
         message: e.to_string(),
     }
+}
+
+/// Stage 0 — pack (T9, §3 content source). Loads the selected game pack
+/// and validates the selections against it, all BEFORE the story branch is
+/// cut: an invalid pack or selection leaves NO story writes at all
+/// (acceptance: invalid selection rejected before store writes).
+///
+/// The dangling report is fatal HERE (§1.2 apply-time named rejection):
+/// load-time stays non-fatal (T8), but creation is an apply pass — the
+/// rendered report (one report, every unresolved ref, sorted) names the
+/// failure. Selection checks (T7 contract: full ids, not word segments):
+/// `ruleset` must be a `rule.*` id present in the pack's modules;
+/// `calendar_module` a `cal.*` id present in the pack's calendars.
+fn pack_stage(ctx: &mut CreationContext) -> Result<Vec<Effect>, FlowError> {
+    let step = "pack";
+    let slug = ctx.input.selections.game.clone();
+    // Grammar BEFORE the path join (D2 ordering): the slug is a directory
+    // segment, so `..`/`/` must not escape games_dir — the word-segment
+    // check in `CreationInput::validate` runs later (validate stage).
+    if !valid_segment(&slug) {
+        return Err(stage_failed(
+            step,
+            CampaignError::Invalid(format!("selection `game` = `{slug}` invalid")),
+        ));
+    }
+    let dir = ctx.games_dir.join(&slug);
+    let loaded = load_game_pack(&dir).map_err(|e| stage_failed(step, CampaignError::Game(e)))?;
+    if !loaded.dangling.is_empty() {
+        return Err(stage_failed(
+            step,
+            CampaignError::Invalid(format!(
+                "game pack `{slug}` has unresolved references:\n{}",
+                loaded.dangling.render()
+            )),
+        ));
+    }
+    let pack = &loaded.pack;
+    let ruleset = ctx.input.selections.ruleset.clone();
+    let rid = EntityId::parse(&ruleset).map_err(|e| {
+        stage_failed(
+            step,
+            CampaignError::Invalid(format!("selection `ruleset` = `{ruleset}` invalid: {e}")),
+        )
+    })?;
+    if rid.domain() != "rule" || !pack.modules.iter().any(|m| m.module_id == rid) {
+        return Err(stage_failed(
+            step,
+            CampaignError::Invalid(format!(
+                "selection `ruleset` = `{ruleset}` is not a rule module of game pack `{slug}`"
+            )),
+        ));
+    }
+    let cal = ctx.input.selections.calendar_module.clone();
+    let cid = EntityId::parse(&cal).map_err(|e| {
+        stage_failed(
+            step,
+            CampaignError::Invalid(format!(
+                "selection `calendar_module` = `{cal}` invalid: {e}"
+            )),
+        )
+    })?;
+    if cid.domain() != "cal" || !pack.calendars.iter().any(|(id, _)| *id == cid) {
+        return Err(stage_failed(
+            step,
+            CampaignError::Invalid(format!(
+                "selection `calendar_module` = `{cal}` is not a calendar of game pack `{slug}`"
+            )),
+        ));
+    }
+    ctx.pack = Some(loaded);
+    Ok(Vec::new())
 }
 
 /// Stage 1 — branch (§1.4 order: branch → validate → apply). Opens the shared
@@ -157,6 +237,21 @@ fn apply_stage(ctx: &mut CreationContext) -> Result<Vec<Effect>, FlowError> {
     // Provenance (§1.3): the main head commit this branch was cut from.
     set_manifest(store, "story.branch_point", &ctx.baseline.commit_hash)
         .map_err(|e| stage_failed(step, e))?;
+    // T9: the pack content hash (the slug itself rides `selections.game`).
+    let loaded = ctx
+        .pack
+        .as_ref()
+        .ok_or_else(|| stage_failed(step, CampaignError::Invalid("pack not loaded".into())))?;
+    set_manifest(store, "story.game_hash", &loaded.content_hash)
+        .map_err(|e| stage_failed(step, e))?;
+    // T9: materialize the pack into the story store (dependency order;
+    // cleanup_branch hard-resets the branch on any failure, so direct
+    // store calls need no executor staging).
+    materialize_pack(store, &loaded.pack).map_err(|e| stage_failed(step, e))?;
+    // T7's manifest-selection contract, used as designed: the
+    // `selections.calendar_module` row must name a declared calendar.
+    calendar::validate_manifest_selection(store)
+        .map_err(|e| stage_failed(step, CampaignError::CalendarState(e)))?;
     Ok(vec![
         opening_event(&ctx.input, baseline_version).map_err(|e| stage_failed(step, e))?,
     ])
@@ -276,23 +371,29 @@ fn finish_pass(ctx: &mut CreationContext) -> Result<CreatedStory, CampaignError>
 /// Create a story on the shared store (§1.3–1.4): bootstrap first
 /// (idempotent — first run creates the shared DB and commits the baseline to
 /// main; repeat runs verify version/content-hash), then one creation pass
-/// (branch → validate → apply) with per-stage effects applied through the
-/// store executor. Any failure after the branch exists cleans the branch up,
-/// so a failed creation leaves NO phantom branch (story enumeration = branch
-/// list; no registry table).
+/// (pack → branch → validate → apply) with per-stage effects applied through
+/// the store executor. Any failure after the branch exists cleans the branch
+/// up, so a failed creation leaves NO phantom branch (story enumeration =
+/// branch list; no registry table). `games_dir` locates the selected game
+/// pack (`games_dir/<slug>`); the pack stage runs BEFORE the branch, so an
+/// invalid pack or selection leaves no story writes at all (T9).
 pub fn create_story(
     parent: &Path,
     baseline_dir: &Path,
+    games_dir: &Path,
     input: &CreationInput,
 ) -> Result<CreatedStory, CampaignError> {
     let info = bootstrap(parent, baseline_dir)?;
     let mut ctx = CreationContext {
         input: input.clone(),
         baseline: info,
+        games_dir: games_dir.to_path_buf(),
+        pack: None,
         store: None,
         tag_created: false,
     };
-    let stages: [(&str, CreationStage); 3] = [
+    let stages: [(&str, CreationStage); 4] = [
+        ("pack", pack_stage),
         ("branch", branch_stage),
         ("validate", validate_stage),
         ("apply", apply_stage),

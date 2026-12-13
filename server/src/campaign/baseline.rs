@@ -31,9 +31,18 @@ pub struct Opening {
     pub tone: Option<String>,
 }
 
-/// The four creation-time module selections (OQ-2 manifest keys).
+/// The creation-time module selections (OQ-2 manifest keys).
+///
+/// `game` is the game-pack slug (§3 content source, T9). It defaults on
+/// deserialization (§1.8 tolerance): baseline files written before the game
+/// selection exist keep parsing — `default_selections` is inert at creation
+/// (CreationInput carries its own selections), so an empty default is
+/// harmless; creation validates the input's `game` as a word segment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selections {
+    /// Game-pack slug (word segment; names the directory under games_dir).
+    #[serde(default)]
+    pub game: String,
     pub ruleset: String,
     pub prompt_config: String,
     pub calendar_module: String,

@@ -33,6 +33,12 @@ pub enum CampaignError {
     Chronicle(chronicle::ChronicleError),
     /// Flow-runner failure (stage or effect application).
     Flow(FlowError),
+    /// Game-pack failure (T9: the selected pack failed to load/validate).
+    Game(crate::game::GameError),
+    /// Rule-module failure during pack materialization (T9).
+    Rules(crate::rules::RulesError),
+    /// Calendar failure during pack materialization or selection check (T9).
+    CalendarState(crate::calendar::CalendarStateError),
 }
 
 impl fmt::Display for CampaignError {
@@ -46,6 +52,9 @@ impl fmt::Display for CampaignError {
             Self::Store(e) => write!(f, "store error: {e}"),
             Self::Chronicle(e) => write!(f, "chronicle error: {e}"),
             Self::Flow(e) => write!(f, "flow error: {e}"),
+            Self::Game(e) => write!(f, "game pack error: {e}"),
+            Self::Rules(e) => write!(f, "rule error: {e}"),
+            Self::CalendarState(e) => write!(f, "calendar error: {e}"),
         }
     }
 }

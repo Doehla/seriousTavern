@@ -1,6 +1,7 @@
 //! 0003-T4 integration suite: story creation on the shared store
-//! (branch → validate → apply), per-story manifest rows, story-scoped
-//! checkpoint refs, and failed-creation cleanup.
+//! (pack → branch → validate → apply), per-story manifest rows,
+//! story-scoped checkpoint refs, and failed-creation cleanup. T9 adds the
+//! fixture game pack every creation selects (see `fixture_games`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,14 +55,134 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/baseline")
 }
 
+// --- T9 fixture game pack -------------------------------------------------------
+
+/// Minimal calendar declaration (week_length 1, one 10-day month — the
+/// smallest structure passing §3.4 validation), from the game_pack.rs
+/// fixture set.
+const CAL_JSON: &str = r#"{
+  "calendars": [
+    {
+      "cal_id": "cal.standard.testcal",
+      "structure": {
+        "name": "Test Cal",
+        "epochs": [{"name": "Dawn Age", "start_day": 0}],
+        "week_length": 1,
+        "week_names": ["day"],
+        "months": [{"name": "m1", "length": 10}],
+        "day_label": "day",
+        "festivals": []
+      }
+    }
+  ]
+}"#;
+
+/// One lore record anchored at the pack's scope instance.
+const LORE_JSON: &str = r#"{
+  "lore": [
+    {
+      "id": "lore.root.testgame",
+      "kind": "world",
+      "tier": "static",
+      "scope_anchor": "scope.region.hq",
+      "visibility": "gm",
+      "body": {},
+      "label": "Test lore"
+    }
+  ]
+}"#;
+
+/// One module + one entry. Entry ids follow the `rule.<check|tracker|
+/// procedure>.*` grammar the materialization gate derives kinds from
+/// (T8's `rule.entry.first` loads but would be refused at apply time).
+const RULES_JSON: &str = r#"{
+  "modules": [{"module_id": "rule.mod.core", "label": "Core", "body": {}}],
+  "entries": [
+    {
+      "entry_id": "rule.check.first",
+      "module_id": "rule.mod.core",
+      "kind": "check",
+      "refs": [],
+      "body": {}
+    }
+  ]
+}"#;
+
+/// One event (event templates are NOT materialized at creation — T9 scope
+/// note — but the file must exist for the manifest inventory).
+const EVENTS_JSON: &str = r#"{
+  "events": [
+    {
+      "event_id": "event.story.intro",
+      "scope_anchor": "scope.region.hq",
+      "scheduled_day": 5,
+      "window_start": null,
+      "window_end": null,
+      "player_agreed": false,
+      "undecided": false,
+      "world_event": false,
+      "visibility": "player",
+      "prereqs": [],
+      "resource_reqs": []
+    }
+  ]
+}"#;
+
+/// One scope kind + one instance (the lore/event anchor target).
+const SCOPE_JSON: &str = r#"{
+  "kinds": [{"kind": "region", "parent_kind": null, "label": "Region"}],
+  "instances": [
+    {"id": "scope.region.hq", "kind": "region", "parent": null, "label": "HQ"}
+  ]
+}"#;
+
+/// Write a minimal VALID game pack under `<parent>/games/<slug>` (hand-
+/// rolled — no tempfile dep; the pack lives under the temp parent so
+/// TempParent's Drop removes everything) and return the games dir.
+fn fixture_games(parent: &TempParent, slug: &str) -> PathBuf {
+    let dir = parent.path().join("games").join(slug);
+    fs::create_dir_all(&dir).expect("create games dir");
+    for (name, contents) in [
+        ("calendar.json", CAL_JSON),
+        ("lore.json", LORE_JSON),
+        ("rules.json", RULES_JSON),
+        ("events.json", EVENTS_JSON),
+        ("scope.json", SCOPE_JSON),
+    ] {
+        fs::write(dir.join(name), contents).expect("write pack file");
+    }
+    let inventory: Vec<String> = [
+        "calendar.json",
+        "lore.json",
+        "rules.json",
+        "events.json",
+        "scope.json",
+    ]
+    .iter()
+    .map(|f| format!("\"{f}\""))
+    .collect();
+    fs::write(
+        dir.join("game.json"),
+        format!(
+            "{{\"slug\": \"{slug}\", \"version\": 1, \"content\": [{}]}}",
+            inventory.join(", ")
+        ),
+    )
+    .expect("write pack manifest");
+    parent.path().join("games")
+}
+
 fn make_input(story_id: &str) -> CreationInput {
     CreationInput {
         story_id: story_id.to_string(),
         name: "Test Story".to_string(),
+        // T9 (D2/D3): `ruleset`/`calendar_module` carry FULL ids matching
+        // the fixture pack; word segments ("basic"/"embedded") are invalid.
         selections: Selections {
-            ruleset: "basic".to_string(),
+            game: "testgame".to_string(),
+            ruleset: "rule.mod.core".to_string(),
             prompt_config: "default".to_string(),
-            calendar_module: "embedded".to_string(),
+            calendar_module: "cal.standard.testcal".to_string(),
             scene_tracker: "embedded".to_string(),
         },
         start_message: "It begins.".to_string(),
@@ -98,8 +219,14 @@ fn story_names(store: &Store) -> Vec<String> {
 #[test]
 fn create_story_end_to_end() {
     let parent = TempParent::new("end-to-end");
-    let created =
-        create_story(parent.path(), &fixture_dir(), &make_input("quest-a")).expect("create story");
+    let games = fixture_games(&parent, "testgame");
+    let created = create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("quest-a"),
+    )
+    .expect("create story");
     assert_eq!(created.story_id, "quest-a");
     assert!(!created.branch_point.is_empty());
     // The returned store sits on the story branch with its rows.
@@ -114,9 +241,10 @@ fn create_story_end_to_end() {
     );
     // ALL selection rows are recoverable from the story branch (§1.3).
     for (field, value) in [
-        ("ruleset", "basic"),
+        ("game", "testgame"),
+        ("ruleset", "rule.mod.core"),
         ("prompt_config", "default"),
-        ("calendar_module", "embedded"),
+        ("calendar_module", "cal.standard.testcal"),
         ("scene_tracker", "embedded"),
     ] {
         assert_eq!(
@@ -178,7 +306,14 @@ fn create_story_end_to_end() {
 #[test]
 fn two_stories_independent() {
     let parent = TempParent::new("two-stories");
-    let a = create_story(parent.path(), &fixture_dir(), &make_input("story-a")).expect("a");
+    let games = fixture_games(&parent, "testgame");
+    let a = create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("story-a"),
+    )
+    .expect("a");
     // Commit a marker row on story-a, then move to main.
     a.store
         .query(
@@ -191,7 +326,13 @@ fn two_stories_independent() {
     // Single-writer model (§1.3): release story-a's connection before
     // story-b opens the shared DB for writing.
     drop(a);
-    let b = create_story(parent.path(), &fixture_dir(), &make_input("story-b")).expect("b");
+    let b = create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("story-b"),
+    )
+    .expect("b");
     // story-b sees no marker (it was committed on story-a only).
     assert!(manifest_get(&b.store, "marker").expect("get").is_none());
     // Back on story-a the marker is visible again; both stories coexist.
@@ -223,8 +364,20 @@ fn two_stories_independent() {
 #[test]
 fn duplicate_story_id_rejected() {
     let parent = TempParent::new("duplicate");
-    create_story(parent.path(), &fixture_dir(), &make_input("quest-a")).expect("first");
-    let err = match create_story(parent.path(), &fixture_dir(), &make_input("quest-a")) {
+    let games = fixture_games(&parent, "testgame");
+    create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("quest-a"),
+    )
+    .expect("first");
+    let err = match create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("quest-a"),
+    ) {
         Ok(_) => panic!("duplicate must fail"),
         Err(e) => e,
     };
@@ -242,13 +395,16 @@ fn duplicate_story_id_rejected() {
 }
 
 /// Test 4: invalid input is rejected with named errors and leaves NO phantom
-/// branches (story enumeration = branch list). Includes the post-branch
-/// cleanup path: a valid id with an invalid selection value passes the
-/// branch stage, fails validate, and the branch is cleaned up (design doc
-/// OQ-T4-2: apply-stage failure without hooks folds in here).
+/// branches (story enumeration = branch list). Covers both cleanup paths:
+/// id-level cases fail at the branch pre-check (nothing to clean up), while
+/// an invalid selection now fails at the PACK stage — before the branch is
+/// cut (T9 D3). The empty name/message cases still pass pack + branch and
+/// fail validate, exercising the post-branch cleanup (design doc OQ-T4-2:
+/// apply-stage failure without hooks folds in here).
 #[test]
 fn invalid_input_rejected_no_branch() {
     let parent = TempParent::new("invalid-input");
+    let games = fixture_games(&parent, "testgame");
     let cases: Vec<(CreationInput, &str)> = vec![
         (make_input("Quest"), "uppercase id"),
         (make_input("main"), "reserved id"),
@@ -279,21 +435,20 @@ fn invalid_input_rejected_no_branch() {
         ),
     ];
     for (input, label) in cases {
-        let err = match create_story(parent.path(), &fixture_dir(), &input) {
+        let err = match create_story(parent.path(), &fixture_dir(), &games, &input) {
             Ok(_) => panic!("{label}: creation must fail"),
             Err(e) => e,
         };
         // Named failure (§9): a stage failure carrying the underlying
         // message. id-level cases must fail at the branch-stage pre-check;
-        // the three post-branch cases must fail specifically at validate
-        // (their branch was cut first — that is what exercises cleanup).
-        let expected_step = if matches!(
-            label,
-            "empty name" | "empty start message" | "invalid selection value"
-        ) {
-            "validate"
-        } else {
-            "branch"
+        // the invalid selection fails at the PACK stage (T9 D3: pack content
+        // is checked BEFORE the branch is cut); the empty name/message cases
+        // must fail specifically at validate (their branch was cut first —
+        // that is what exercises cleanup).
+        let expected_step = match label {
+            "invalid selection value" => "pack",
+            "empty name" | "empty start message" => "validate",
+            _ => "branch",
         };
         assert!(
             matches!(
@@ -312,8 +467,14 @@ fn invalid_input_rejected_no_branch() {
 #[test]
 fn opening_event_is_first_record() {
     let parent = TempParent::new("opening-event");
-    let created =
-        create_story(parent.path(), &fixture_dir(), &make_input("quest-a")).expect("create");
+    let games = fixture_games(&parent, "testgame");
+    let created = create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("quest-a"),
+    )
+    .expect("create");
     let records = all_records(&created.store);
     assert_eq!(records.len(), 1, "exactly one record: {records:?}");
     let r = &records[0];
