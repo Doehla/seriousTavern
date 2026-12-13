@@ -159,18 +159,24 @@ fn registration_semantics() {
     );
 }
 
-// 7b. Phase 2 extension (§3, task 0006-T1): the builtin domain set is
-//     exactly 19 incl. cal/pred/resclass. The count is pinned here so the
-//     semantic tests above can keep iterating BUILTIN_DOMAINS unbroken.
+// 7b. Phase 2/3 extensions (§3/§4, tasks 0006-T1/0007-T1): the builtin
+//     domain set is exactly 20 incl. cal/pred/resclass/rel. The count is
+//     pinned here so the semantic tests above can keep iterating
+//     BUILTIN_DOMAINS unbroken.
 #[test]
-fn builtin_domain_set_extended_to_19() {
-    assert_eq!(BUILTIN_DOMAINS.len(), 19);
+fn builtin_domain_set_extended_to_20() {
+    assert_eq!(BUILTIN_DOMAINS.len(), 20);
     let registry = DomainRegistry::with_builtins();
-    for domain in ["cal", "pred", "resclass"] {
+    for domain in ["cal", "pred", "resclass", "rel"] {
         assert!(registry.contains(domain), "{domain} should be registered");
     }
-    // new members validate through the registry (sample kinds per §3)
-    for raw in ["cal.standard.x", "pred.event_state.x", "resclass.grain.x"] {
+    // new members validate through the registry (sample kinds per §3/§4)
+    for raw in [
+        "cal.standard.x",
+        "pred.event_state.x",
+        "resclass.grain.x",
+        "rel.edge.x",
+    ] {
         assert!(registry.validate(&id(raw)).is_ok(), "{raw} should validate");
     }
 }

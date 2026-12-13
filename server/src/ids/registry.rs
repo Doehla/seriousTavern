@@ -8,13 +8,14 @@ use super::identity::{EntityId, is_word_segment};
 
 // --- registration ----------------------------------------------------------
 
-/// The 19 registered §1.2 domains (built-in baseline set).
+/// The 20 registered §1.2 domains (built-in baseline set).
 ///
 /// `cal`, `pred`, `resclass` added for Phase 2 (§3): calendar records,
-/// state predicates, resource classes (task 0006-T1).
-pub const BUILTIN_DOMAINS: [&str; 19] = [
+/// state predicates, resource classes (task 0006-T1). `rel` added for
+/// Phase 3 (§4): typed relationship edges (task 0007-T1).
+pub const BUILTIN_DOMAINS: [&str; 20] = [
     "char", "org", "item", "lore", "loc", "scope", "rule", "event", "arc", "thread", "belief",
-    "rep", "chapter", "prompt", "profile", "save", "cal", "pred", "resclass",
+    "rep", "chapter", "prompt", "profile", "save", "cal", "pred", "resclass", "rel",
 ];
 
 /// Registered domain set; immutable — extension returns a new registry.
@@ -32,7 +33,7 @@ pub const BUILTIN_DOMAINS: [&str; 19] = [
 pub struct DomainRegistry(BTreeSet<String>);
 
 impl DomainRegistry {
-    /// Registry pre-loaded with the 19 §1.2 built-in domains.
+    /// Registry pre-loaded with the 20 §1.2 built-in domains.
     pub fn with_builtins() -> Self {
         Self(BUILTIN_DOMAINS.iter().map(|d| (*d).to_string()).collect())
     }
