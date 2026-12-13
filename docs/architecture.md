@@ -37,7 +37,14 @@ process, see [workflow.md](workflow.md).
   module (fetch/read-only tool seam, structure only) and restructured
   the large flat modules (`flow`, `chronicle`, `ids`, `campaign`,
   `store`) into directory modules per the module-layout convention in
-  code_rust.md — no public-API change.
+  code_rust.md — no public-API change. Task 0006 (2026-12-12, in
+  progress) lands Phase 2 §3 — World & Lore: game content pack loader
+  (`game/`), rules module with its own DAL (`rules/`), calendar
+  structure + store-backed state (`calendar/`), lore/scope/events store
+  tables, creation-time materialization (pack → branch → validate →
+  apply, `campaign/story_materialize.rs`), domain set 16→19, and the
+  §3.7 expressiveness test suite (`server/tests/expressiveness.rs`) —
+  T1–T10 shipped; calendar + rules MCP read paths land with T11/T12.
 
 ## Decisions
 
@@ -259,6 +266,37 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   registry, and one subdirectory per MCP; no protocol transport and no
   tool implementations until the domain state they query exists.
 
+- **2026-12-12 — Game content packs + materialize-at-creation; §3 data
+  in the shared campaign store** (task 0006). A game directory (manifest
+  + five content files: rules, calendar structure, lore, events, scope)
+  is the per-game content source, read ONCE at story creation by a thin
+  loader (`game/`) — the database is the runtime system of record, so
+  creation materializes the selected pack into the story's store (pack →
+  branch → validate → apply) and stories stay self-contained saves (no
+  runtime reads of the game directory). The pack format REQUIRES all
+  five known content files listed in the manifest inventory (a game with
+  no events ships an empty `events.json`); unlisted known files are
+  named authoring errors, extra on-disk files are ignored (T8). §3
+  tables (lore, scope kinds/instances, rule modules/entries, cal.*
+  declarations, events) join the chronicle's DoltLite store rather than a
+  parallel store: one versioned/branchable store, one dangling-ID
+  policy, no drift between parallel stores, cross-domain SQL joins
+  (events × chronicle × scope), one save/restore file; cost = table
+  growth + the single-writer discipline (user decision 2026-12-12).
+  Dangling-ID policy: the loader's load-time report stays non-fatal
+  (T8), but creation treats dangling reports as FATAL in the pack stage
+  — before any store write (T9). Domain set 16→19: `cal`, `pred`,
+  `resclass` registered (T1). `CampaignError` gains `Game`/`Rules`/
+  `CalendarState` variants — store/module errors surfacing during
+  materialization extend the error taxonomy (T9 QA carry). Game slugs
+  use the word-segment grammar (underscores legal), deliberately
+  differing from §1.2 kebab-case id slugs; the loader validates the slug
+  before any path join (T8 carry resolved T9). Duplicate scope-kind
+  NAMES are named errors, not silent dedupes (T8 carry resolved T9).
+  Materialization lives in `campaign/story_materialize.rs`, split from
+  `story.rs`: creation flow and content materialization are separate
+  concerns (module-layout guideline).
+
 ## Open questions
 
 - DoltLite commit hashes are **salted, not content-deterministic**: two
@@ -270,4 +308,9 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   (no timeout) — fine for the manual smoke path, but the pipeline phase
   must add a timeout policy (and decide retry vs fallback-chain-only)
   before LLM calls ride the turn pipeline.
+- Lore tier promotion gate: the lore store permits evolving→static
+  promotion via an ordinary update (one-way door, then frozen); §3.1 ties
+  the static tier to baseline origin + GM-directed proposals. When the
+  §1.1 proposal machinery / provenance lands, promotion must be gated
+  (proposal path or provenance column) (task 0006-T9 follow-up MINOR-1).
   (New questions land here.)
