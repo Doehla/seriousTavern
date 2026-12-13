@@ -44,7 +44,8 @@ process, see [workflow.md](workflow.md).
   tables, creation-time materialization (pack → branch → validate →
   apply, `campaign/story_materialize.rs`), domain set 16→19, and the
   §3.7 expressiveness test suite (`server/tests/expressiveness.rs`) —
-  T1–T10 shipped; calendar + rules MCP read paths land with T11/T12.
+  T1–T12 shipped, including the calendar + rules MCP query paths
+  (T11/T12).
 
 ## Decisions
 
@@ -262,9 +263,15 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   calendar, ... what the model pulls while moving through the pipeline).
   The W (propose-write) `request → validate → apply` path is NOT MCP —
   it applies changes at the end of the loop via the §9 pipeline (user
-  clarification). Structure + seam only for now: fetch-tool shape,
-  registry, and one subdirectory per MCP; no protocol transport and no
-  tool implementations until the domain state they query exists.
+  clarification). Query paths now exist where the domain state has
+  landed: the calendar MCP serves the 4 §8.3 calendar/event tools; the
+  rules MCP serves `rule_fetch_applicable` (store query via the rules
+  module) while `tracker_read` stays a named deferral to Phase 3/4
+  character stat state (§4.1, clarification 2026-12-12); the lore MCP
+  stays catalog-only. The seam (fetch-tool shape, registry, one
+  subdirectory per MCP) was extended additively — query dispatch plus
+  named error variants (`QueryHandler`, `McpError::InvalidArgs/Query`)
+  — with zero public-API removals. No protocol transport yet.
 
 - **2026-12-12 — Game content packs + materialize-at-creation; §3 data
   in the shared campaign store** (task 0006). A game directory (manifest
