@@ -140,6 +140,87 @@ pub struct CalendarDeclWire {
     pub structure: CalendarStructure,
 }
 
+/// One baseline character archetype in `characters.json` (mirrors
+/// [`CharacterRecord`](crate::characters::CharacterRecord) minus
+/// store-only concerns: provenance/archetype_ref are materialization
+/// concerns, location/health/status_flags/stats are campaign state and
+/// avatar/portrait/voice are per-story assignments — none are wire
+/// fields, T7 brief D2).
+#[derive(Deserialize)]
+pub struct CharWire {
+    /// `char.<kind>.<slug>` id.
+    pub id: String,
+    /// Human-readable label (declared data, free text).
+    pub label: String,
+    /// Kind string (`npc`/`pc` per baseline, §4.1): a word segment that
+    /// must equal the id's kind segment (the characters store gate).
+    pub kind: String,
+    /// Free-form body payload (§4.1 field groups as tolerant JSON —
+    /// §1.8 precedent: the loader never interprets body content).
+    pub body: Value,
+}
+
+/// One baseline org archetype in `orgs.json` (mirrors
+/// [`Org`](crate::orgs::Org) minus store-only concerns:
+/// provenance/archetype_ref/visibility are materialization concerns;
+/// cohesion_inputs' conflicts/pressure/rep lists are campaign-state
+/// seams not present in baseline wires — T7 brief D2/D3).
+#[derive(Deserialize)]
+pub struct OrgWire {
+    /// `org.<kind>.<slug>` id.
+    pub id: String,
+    /// Human-readable org name (declared data, free text).
+    pub label: String,
+    /// Grammar-only open kind (word segment; must equal the id's kind
+    /// segment — the orgs store gate).
+    pub kind: String,
+    /// Free-form body payload (purpose/mandate/structure; tolerant).
+    pub body: Value,
+    /// ORDERED membership list of `char.*` refs (§4.3: array order IS
+    /// membership order; duplicates allowed).
+    pub members: Vec<String>,
+    /// Cohesion level: free text (data, not an enum — §4.3).
+    pub cohesion_level: String,
+    /// Stocked goods (item catalog refs + quantities).
+    pub stock: Vec<StockWire>,
+    /// Anchoring scope instance ref (`scope.*`) or null when unset.
+    pub scope_anchor: Option<String>,
+}
+
+/// One stock entry in `orgs.json` (mirrors
+/// [`StockItem`](crate::orgs::StockItem) with a String id; the wire
+/// key is `item_ref` per the T7 brief — the store's `StockItem`
+/// serializes the same field as `ref`).
+#[derive(Deserialize)]
+pub struct StockWire {
+    /// `item.catalog.*` ref.
+    pub item_ref: String,
+    /// Stock quantity (integer ≥ 0; negative qty is refused at load —
+    /// mirrors the orgs store's `BadStockQty` gate, which re-gates at
+    /// materialization).
+    pub qty: i64,
+}
+
+/// One baseline item catalog entry in `items.json` (mirrors
+/// [`CatalogItem`](crate::items::CatalogItem) minus provenance — a
+/// materialization concern).
+#[derive(Deserialize)]
+pub struct ItemWire {
+    /// `item.catalog.<slug>` id.
+    pub catalog_id: String,
+    /// Human-readable item name (non-empty — the items store guard).
+    pub name: String,
+    /// Free-text description (empty allowed).
+    pub description: String,
+    /// Free-text category (empty allowed).
+    pub category: String,
+    /// Optional `resclass.*` ref (grammar-only seam per T5 — no
+    /// resclass registry/table; null when unset).
+    pub resclass_ref: Option<String>,
+    /// Authored properties blob (tolerant JSON).
+    pub properties: Value,
+}
+
 // --- file wrappers (top-level keys per content file; D2) ---------------------
 
 /// `game.json` manifest: slug + version + content-file inventory.
@@ -192,6 +273,27 @@ pub struct ScopeFile {
     pub kinds: Vec<KindWire>,
     /// Scope instances (may be empty).
     pub instances: Vec<InstanceWire>,
+}
+
+/// `characters.json` wrapper.
+#[derive(Deserialize)]
+pub struct CharactersFile {
+    /// Baseline character archetypes (may be empty).
+    pub characters: Vec<CharWire>,
+}
+
+/// `orgs.json` wrapper.
+#[derive(Deserialize)]
+pub struct OrgsFile {
+    /// Baseline org archetypes (may be empty).
+    pub orgs: Vec<OrgWire>,
+}
+
+/// `items.json` wrapper.
+#[derive(Deserialize)]
+pub struct ItemsFile {
+    /// Baseline item catalog entries (may be empty).
+    pub items: Vec<ItemWire>,
 }
 // --- typed content (validated; T9 materializes into the story store) ---------
 
@@ -301,6 +403,75 @@ pub struct InstanceRec {
     pub label: String,
 }
 
+/// One validated baseline character archetype (id parsed; kind
+/// word-segment-validated and checked to agree with the id's kind
+/// segment — the characters store gate, named here rather than at
+/// materialization).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CharRec {
+    /// Parsed `char.*` id.
+    pub id: EntityId,
+    /// Human-readable label.
+    pub label: String,
+    /// Kind (word segment; equals the id's kind segment).
+    pub kind: String,
+    /// Body payload (tolerant — the loader never interprets it).
+    pub body: Value,
+}
+
+/// One validated baseline org archetype (ids parsed; member/stock/
+/// scope_anchor refs collected for the pack-wide dangling pass).
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrgRec {
+    /// Parsed `org.*` id.
+    pub id: EntityId,
+    /// Human-readable org name.
+    pub label: String,
+    /// Kind (word segment; equals the id's kind segment — the orgs
+    /// store gate).
+    pub kind: String,
+    /// Body payload (purpose/mandate/structure; tolerant).
+    pub body: Value,
+    /// ORDERED membership list (array order preserved verbatim;
+    /// duplicates allowed — §4.3 order is data).
+    pub members: Vec<EntityId>,
+    /// Cohesion level (free text).
+    pub cohesion_level: String,
+    /// Stocked goods (parsed item refs + quantities).
+    pub stock: Vec<StockRec>,
+    /// Anchoring scope ref or absent; unresolved anchors land in the
+    /// dangling report (load-time policy, §1.2).
+    pub scope_anchor: Option<EntityId>,
+}
+
+/// One validated org stock entry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StockRec {
+    /// Parsed `item.catalog.*` ref.
+    pub item_ref: EntityId,
+    /// Stock quantity (integer ≥ 0; preserved verbatim).
+    pub qty: i64,
+}
+
+/// One validated baseline item catalog entry (id parsed; `resclass_ref`
+/// is a grammar-only seam — domain-checked, never in the dangling
+/// report, T5 precedent).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ItemRec {
+    /// Parsed `item.catalog.*` id.
+    pub catalog_id: EntityId,
+    /// Human-readable item name (non-empty).
+    pub name: String,
+    /// Free-text description.
+    pub description: String,
+    /// Free-text category.
+    pub category: String,
+    /// Parsed `resclass.*` ref or absent (grammar-only seam).
+    pub resclass_ref: Option<EntityId>,
+    /// Authored properties blob.
+    pub properties: Value,
+}
+
 /// A fully validated game content pack (D4): typed content ready for T9
 /// to materialize. Store-free by construction — no `Store` anywhere in
 /// this module (thin loader, user decision 2026-12-12).
@@ -324,4 +495,10 @@ pub struct GamePack {
     pub scope_kinds: Vec<KindRec>,
     /// Validated scope instances.
     pub scope_instances: Vec<InstanceRec>,
+    /// Validated baseline character archetypes (§4.1).
+    pub characters: Vec<CharRec>,
+    /// Validated baseline org archetypes (§4.3).
+    pub orgs: Vec<OrgRec>,
+    /// Validated baseline item catalog entries (§4.4).
+    pub items: Vec<ItemRec>,
 }

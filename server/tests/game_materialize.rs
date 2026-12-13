@@ -56,12 +56,12 @@ fn fixture_dir() -> PathBuf {
 /// independence assertions rely on that, not on coincidence. The pack is
 /// materializable end-to-end: rule entry ids carry a registered kind
 /// segment (`rule.check.*`), the lore anchor resolves in-pack, and the
-/// manifest inventories all five content files.
+/// manifest inventories all eight content files.
 fn write_pack(games_dir: &Path, slug: &str, kind: &str) {
     let dir = games_dir.join(slug);
     fs::create_dir_all(&dir).expect("create pack dir");
     let scope_id = format!("scope.{kind}.{slug}");
-    let files: [(&str, serde_json::Value); 5] = [
+    let files: [(&str, serde_json::Value); 8] = [
         (
             "calendar.json",
             json!({
@@ -131,6 +131,45 @@ fn write_pack(games_dir: &Path, slug: &str, kind: &str) {
                 "instances": [{"id": scope_id, "kind": kind, "parent": null, "label": "HQ"}]
             }),
         ),
+        (
+            "characters.json",
+            json!({
+                "characters": [{
+                    "id": format!("char.npc.{slug}"),
+                    "label": "Test archetype",
+                    "kind": "npc",
+                    "body": {}
+                }]
+            }),
+        ),
+        (
+            "orgs.json",
+            json!({
+                "orgs": [{
+                    "id": format!("org.faction.{slug}"),
+                    "label": "Test guild",
+                    "kind": "faction",
+                    "body": {},
+                    "members": [format!("char.npc.{slug}")],
+                    "cohesion_level": "cohesive",
+                    "stock": [{"item_ref": format!("item.catalog.{slug}"), "qty": 1}],
+                    "scope_anchor": scope_id
+                }]
+            }),
+        ),
+        (
+            "items.json",
+            json!({
+                "items": [{
+                    "catalog_id": format!("item.catalog.{slug}"),
+                    "name": "Test item",
+                    "description": "",
+                    "category": "",
+                    "resclass_ref": null,
+                    "properties": {}
+                }]
+            }),
+        ),
     ];
     for (name, value) in files {
         fs::write(dir.join(name), value.to_string()).expect("write pack file");
@@ -140,7 +179,16 @@ fn write_pack(games_dir: &Path, slug: &str, kind: &str) {
         json!({
             "slug": slug,
             "version": 1,
-            "content": ["calendar.json", "lore.json", "rules.json", "events.json", "scope.json"]
+            "content": [
+                "calendar.json",
+                "lore.json",
+                "rules.json",
+                "events.json",
+                "scope.json",
+                "characters.json",
+                "orgs.json",
+                "items.json"
+            ]
         })
         .to_string(),
     )

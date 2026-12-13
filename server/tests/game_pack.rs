@@ -119,13 +119,57 @@ const SCOPE_JSON: &str = r#"{
   ]
 }"#;
 
-/// Write a complete valid pack (all five content files + manifest).
+/// The standard characters file (T7): one archetype whose refs stay
+/// in-pack (no refs on chars — campaign state is not a wire field).
+const CHARACTERS_JSON: &str = r#"{
+  "characters": [
+    {"id": "char.npc.guide", "label": "Test guide", "kind": "npc", "body": {}}
+  ]
+}"#;
+
+/// The standard orgs file (T7): one org whose member/stock/scope
+/// refs all resolve in-pack (char.npc.guide, item.catalog.potion,
+/// scope.region.hq — the dangling report stays empty).
+const ORGS_JSON: &str = r#"{
+  "orgs": [
+    {
+      "id": "org.faction.testguild",
+      "label": "Test Guild",
+      "kind": "faction",
+      "body": {},
+      "members": ["char.npc.guide"],
+      "cohesion_level": "cohesive",
+      "stock": [{"item_ref": "item.catalog.potion", "qty": 3}],
+      "scope_anchor": "scope.region.hq"
+    }
+  ]
+}"#;
+
+/// The standard items file (T7): one catalog entry with a null
+/// grammar-only resclass seam.
+const ITEMS_JSON: &str = r#"{
+  "items": [
+    {
+      "catalog_id": "item.catalog.potion",
+      "name": "Potion",
+      "description": "",
+      "category": "consumable",
+      "resclass_ref": null,
+      "properties": {}
+    }
+  ]
+}"#;
+
+/// Write a complete valid pack (all eight content files + manifest).
 fn write_valid_pack(dir: &PackDir) {
     dir.write("calendar.json", CAL_JSON);
     dir.write("lore.json", LORE_JSON);
     dir.write("rules.json", RULES_JSON);
     dir.write("events.json", EVENTS_JSON);
     dir.write("scope.json", SCOPE_JSON);
+    dir.write("characters.json", CHARACTERS_JSON);
+    dir.write("orgs.json", ORGS_JSON);
+    dir.write("items.json", ITEMS_JSON);
     write_manifest(dir, "testgame", 1);
 }
 
@@ -137,6 +181,9 @@ fn write_manifest(dir: &PackDir, slug: &str, version: u32) {
         "rules.json",
         "events.json",
         "scope.json",
+        "characters.json",
+        "orgs.json",
+        "items.json",
     ];
     let files: Vec<String> = content.iter().map(|c| format!("\"{c}\"")).collect();
     dir.write(
@@ -359,6 +406,9 @@ fn two_packs_load_independently() {
     dir_b.write("rules.json", RULES_JSON);
     dir_b.write("events.json", EVENTS_JSON);
     dir_b.write("scope.json", SCOPE_JSON);
+    dir_b.write("characters.json", CHARACTERS_JSON);
+    dir_b.write("orgs.json", ORGS_JSON);
+    dir_b.write("items.json", ITEMS_JSON);
     write_manifest(&dir_b, "altgame", 2);
 
     // Both load side by side — the loader is store-free, so nothing is
@@ -460,7 +510,7 @@ fn json_error_names_file() {
 
 #[test]
 fn short_inventory_rejected() {
-    // D2: the pack format requires all five known content files to be
+    // D2: the pack format requires all eight known content files to be
     // listed; a partial inventory is a NAMED authoring error — not
     // labeled internal (review NIT-1: reachable from authoring input).
     let dir = PackDir::new("short-inventory");
@@ -514,4 +564,501 @@ fn cross_file_duplicate_rejected() {
         GameError::Duplicate { id } => assert_eq!(id, "rule.mod.core"),
         other => panic!("expected Duplicate, got: {other:?}"),
     }
+}
+
+// --- T7 (D5): baseline entity content — characters / orgs / items --------------
+
+/// Assert the error is a named `Json` error whose file is `file`.
+fn assert_json_names(err: &GameError, file: &str) {
+    match err {
+        GameError::Json { file: f, .. } => {
+            assert_eq!(f, file, "error must name the offending file");
+        }
+        other => panic!("expected named Json error, got: {other:?}"),
+    }
+}
+
+#[test]
+fn baseline_entities_load_typed() {
+    // Happy path: the three baseline files load as typed recs — parsed
+    // ids, ORDERED members (array order is data, §4.3), preserved qty,
+    // preserved bodies, nullable refs parsed; the pack's dangling
+    // report stays empty because every ref resolves in-pack; and the
+    // content hash stays stable across reloads (D7).
+    let dir = PackDir::new("baseline-typed");
+    write_valid_pack(&dir);
+    // Two chars so the org's member order can be pinned against
+    // alphabetical order.
+    dir.write(
+        "characters.json",
+        r#"{
+  "characters": [
+    {"id": "char.npc.guide", "label": "Test guide", "kind": "npc", "body": {}},
+    {"id": "char.npc.ally", "label": "Ally", "kind": "npc", "body": {"hp": 10}}
+  ]
+}"#,
+    );
+    dir.write(
+        "orgs.json",
+        r#"{
+  "orgs": [
+    {
+      "id": "org.faction.testguild",
+      "label": "Test Guild",
+      "kind": "faction",
+      "body": {},
+      "members": ["char.npc.guide", "char.npc.ally"],
+      "cohesion_level": "cohesive",
+      "stock": [{"item_ref": "item.catalog.potion", "qty": 3}],
+      "scope_anchor": "scope.region.hq"
+    }
+  ]
+}"#,
+    );
+
+    let loaded = load_game_pack(dir.path()).expect("baseline pack loads");
+    let pack = &loaded.pack;
+
+    // Characters: parsed ids + verbatim bodies.
+    assert_eq!(pack.characters.len(), 2);
+    assert_eq!(pack.characters[0].id.as_str(), "char.npc.guide");
+    assert_eq!(pack.characters[0].label, "Test guide");
+    assert_eq!(pack.characters[0].kind, "npc");
+    assert_eq!(pack.characters[0].body, serde_json::json!({}));
+    assert_eq!(pack.characters[1].id.as_str(), "char.npc.ally");
+    assert_eq!(pack.characters[1].body, serde_json::json!({"hp": 10}));
+
+    // Orgs: parsed ids, member order preserved verbatim (NOT sorted),
+    // stock refs + qty preserved, scope anchor parsed.
+    assert_eq!(pack.orgs.len(), 1);
+    let org = &pack.orgs[0];
+    assert_eq!(org.id.as_str(), "org.faction.testguild");
+    assert_eq!(org.kind, "faction");
+    let member_ids: Vec<&str> = org.members.iter().map(|m| m.as_str()).collect();
+    assert_eq!(
+        member_ids,
+        vec!["char.npc.guide", "char.npc.ally"],
+        "member array order IS data (§4.3) — written order differs from sorted order, so a sorting loader would fail this"
+    );
+    assert_eq!(org.cohesion_level, "cohesive");
+    assert_eq!(org.stock.len(), 1);
+    assert_eq!(org.stock[0].item_ref.as_str(), "item.catalog.potion");
+    assert_eq!(org.stock[0].qty, 3);
+    assert_eq!(
+        org.scope_anchor.as_ref().unwrap().as_str(),
+        "scope.region.hq"
+    );
+
+    // Items: parsed catalog ids, null grammar-only resclass seam.
+    assert_eq!(pack.items.len(), 1);
+    let item = &pack.items[0];
+    assert_eq!(item.catalog_id.as_str(), "item.catalog.potion");
+    assert_eq!(item.name, "Potion");
+    assert!(item.resclass_ref.is_none());
+    assert_eq!(item.properties, serde_json::json!({}));
+
+    // Closed pack: no dangling refs.
+    assert!(loaded.dangling.is_empty());
+
+    // Content identity: stable across two loads of the same dir (D7).
+    let again = load_game_pack(dir.path()).expect("reload");
+    assert_eq!(again.content_hash, loaded.content_hash);
+}
+
+#[test]
+fn baseline_entities_named_errors() {
+    // Malformed JSON in each new file: named Json error naming the file.
+    for (file, contents) in [
+        ("characters.json", "{ not json"),
+        ("orgs.json", "{ not json"),
+        ("items.json", "{ not json"),
+    ] {
+        let dir = PackDir::new("baseline-malformed");
+        write_valid_pack(&dir);
+        dir.write(file, contents);
+        let err = load_game_pack(dir.path()).expect_err("malformed JSON rejects");
+        assert_json_names(&err, file);
+    }
+
+    // Wrong-domain ids in each new file: named Invalid naming the file.
+    let dir = PackDir::new("baseline-char-domain");
+    write_valid_pack(&dir);
+    dir.write(
+        "characters.json",
+        &CHARACTERS_JSON.replace("char.npc.guide", "widget.npc.guide"),
+    );
+    let err = load_game_pack(dir.path()).expect_err("wrong-domain char id rejects");
+    assert_invalid_names(&err, "characters.json");
+
+    let dir = PackDir::new("baseline-org-domain");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        &ORGS_JSON.replace("org.faction.testguild", "char.npc.guide"),
+    );
+    let err = load_game_pack(dir.path()).expect_err("wrong-domain org id rejects");
+    assert_invalid_names(&err, "orgs.json");
+
+    let dir = PackDir::new("baseline-item-domain");
+    write_valid_pack(&dir);
+    dir.write(
+        "items.json",
+        &ITEMS_JSON.replace("item.catalog.potion", "char.npc.guide"),
+    );
+    let err = load_game_pack(dir.path()).expect_err("wrong-domain item id rejects");
+    assert_invalid_names(&err, "items.json");
+
+    // Kind/id mismatch (the store gate, named HERE not at materialization).
+    let dir = PackDir::new("baseline-kind-mismatch");
+    write_valid_pack(&dir);
+    dir.write(
+        "characters.json",
+        &CHARACTERS_JSON.replace(r#""kind": "npc""#, r#""kind": "player""#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("kind mismatch rejects");
+    assert_invalid_names(&err, "characters.json");
+    assert!(
+        err.to_string().contains("kind"),
+        "message must name the mismatch: {err}"
+    );
+
+    // Empty item name (the items store EmptyName guard, mirrored).
+    let dir = PackDir::new("baseline-empty-name");
+    write_valid_pack(&dir);
+    dir.write(
+        "items.json",
+        &ITEMS_JSON.replace(r#""name": "Potion""#, r#""name": """#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("empty item name rejects");
+    assert_invalid_names(&err, "items.json");
+
+    // Org refs with wrong domains: named Invalid naming orgs.json.
+    let dir = PackDir::new("baseline-member-domain");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        &ORGS_JSON.replace(
+            r#""members": ["char.npc.guide"]"#,
+            r#""members": ["widget.npc.x"]"#,
+        ),
+    );
+    let err = load_game_pack(dir.path()).expect_err("wrong-domain member ref rejects");
+    assert_invalid_names(&err, "orgs.json");
+
+    let dir = PackDir::new("baseline-stock-domain");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        &ORGS_JSON.replace(
+            r#""item_ref": "item.catalog.potion""#,
+            r#""item_ref": "char.npc.guide""#,
+        ),
+    );
+    let err = load_game_pack(dir.path()).expect_err("wrong-domain stock ref rejects");
+    assert_invalid_names(&err, "orgs.json");
+
+    // Negative stock qty (the orgs store BadStockQty gate, mirrored —
+    // grammar → qty order: a well-formed ref + negative qty refuses
+    // HERE, named, not at materialization).
+    let dir = PackDir::new("baseline-stock-qty");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        &ORGS_JSON.replace(r#""qty": 3"#, r#""qty": -1"#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("negative stock qty rejects");
+    assert_invalid_names(&err, "orgs.json");
+    assert!(
+        err.to_string().contains("qty"),
+        "message must name the qty: {err}"
+    );
+}
+
+#[test]
+fn baseline_duplicate_ids_rejected() {
+    // Pack-wide duplicate detection (D5.3) covers the new definition
+    // domains: characters, orgs, item catalogs.
+    let dir = PackDir::new("baseline-char-dup");
+    write_valid_pack(&dir);
+    dir.write(
+        "characters.json",
+        &CHARACTERS_JSON.replace(
+            r#""characters": ["#,
+            r#""characters": [
+    {"id": "char.npc.guide", "label": "Duplicate", "kind": "npc", "body": {}},
+    "#,
+        ),
+    );
+    let err = load_game_pack(dir.path()).expect_err("duplicate char id rejects");
+    match err {
+        GameError::Duplicate { id } => assert_eq!(id, "char.npc.guide"),
+        other => panic!("expected Duplicate, got: {other:?}"),
+    }
+
+    let dir = PackDir::new("baseline-org-dup");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        &ORGS_JSON.replace(
+            r#""orgs": ["#,
+            r#""orgs": [
+    {
+      "id": "org.faction.testguild",
+      "label": "Duplicate",
+      "kind": "faction",
+      "body": {},
+      "members": [],
+      "cohesion_level": "cohesive",
+      "stock": [],
+      "scope_anchor": null
+    },
+    "#,
+        ),
+    );
+    let err = load_game_pack(dir.path()).expect_err("duplicate org id rejects");
+    match err {
+        GameError::Duplicate { id } => assert_eq!(id, "org.faction.testguild"),
+        other => panic!("expected Duplicate, got: {other:?}"),
+    }
+
+    let dir = PackDir::new("baseline-item-dup");
+    write_valid_pack(&dir);
+    dir.write(
+        "items.json",
+        &ITEMS_JSON.replace(
+            r#""items": ["#,
+            r#""items": [
+    {
+      "catalog_id": "item.catalog.potion",
+      "name": "Duplicate",
+      "description": "",
+      "category": "",
+      "resclass_ref": null,
+      "properties": {}
+    },
+    "#,
+        ),
+    );
+    let err = load_game_pack(dir.path()).expect_err("duplicate item id rejects");
+    match err {
+        GameError::Duplicate { id } => assert_eq!(id, "item.catalog.potion"),
+        other => panic!("expected Duplicate, got: {other:?}"),
+    }
+}
+
+#[test]
+fn baseline_dangling_refs_reported() {
+    // Org refs are pack-wide dangling refs (D3): members → char.*,
+    // stock → item.catalog.*, scope_anchor → scope.*. Unresolved ones
+    // land in the ONE report as Missing; the item's resclass_ref is a
+    // GRAMMAR-ONLY seam (T5 precedent) and must NOT be collected.
+    let dir = PackDir::new("baseline-dangling");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        r#"{
+  "orgs": [
+    {
+      "id": "org.faction.testguild",
+      "label": "Test Guild",
+      "kind": "faction",
+      "body": {},
+      "members": ["char.npc.absent"],
+      "cohesion_level": "cohesive",
+      "stock": [{"item_ref": "item.catalog.absent", "qty": 1}],
+      "scope_anchor": "scope.region.missing"
+    }
+  ]
+}"#,
+    );
+    dir.write(
+        "items.json",
+        &ITEMS_JSON.replace(
+            r#""resclass_ref": null"#,
+            r#""resclass_ref": "resclass.healing.absent""#,
+        ),
+    );
+
+    let loaded = load_game_pack(dir.path()).expect("dangling refs never fatal");
+    let ids: Vec<String> = loaded
+        .dangling
+        .entries
+        .iter()
+        .map(|e| e.id.as_str().to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "char.npc.absent",
+            "item.catalog.absent",
+            "scope.region.missing"
+        ],
+        "ONE report with every unresolved org ref, sorted + deduped"
+    );
+    assert!(
+        !ids.contains(&"resclass.healing.absent".to_string()),
+        "resclass_ref is grammar-only (D3): never collected into the dangling report"
+    );
+}
+
+#[test]
+fn baseline_hash_sensitivity() {
+    // D7: byte changes in ANY content file change the hash — the three
+    // new files included (hash_files covers the whole manifest inventory).
+    for (file, before, after) in [
+        (
+            "characters.json",
+            CHARACTERS_JSON.to_string(),
+            CHARACTERS_JSON.replace("Test guide", "Test guide, edited"),
+        ),
+        (
+            "orgs.json",
+            ORGS_JSON.to_string(),
+            ORGS_JSON.replace("Test Guild", "Test Guild, edited"),
+        ),
+        (
+            "items.json",
+            ITEMS_JSON.to_string(),
+            ITEMS_JSON.replace("\"Potion\"", "\"Potion, edited\""),
+        ),
+    ] {
+        let dir = PackDir::new("baseline-hash");
+        write_valid_pack(&dir);
+        let base = load_game_pack(dir.path()).expect("load");
+        assert_eq!(fs::read_to_string(dir.path().join(file)).unwrap(), before);
+        dir.write(file, &after);
+        let edited = load_game_pack(dir.path()).expect("reload");
+        assert_ne!(
+            base.content_hash, edited.content_hash,
+            "{file} bytes must affect the content hash"
+        );
+    }
+}
+
+#[test]
+fn baseline_validation_order_pinned() {
+    // Per-file order (T7 hard constraint): id grammar FIRST, then
+    // shape/refs. An item with BOTH an empty name and a wrong-domain
+    // resclass_ref must fail on the name check (shape) — proving the
+    // name guard ran before the resclass ref parse.
+    let dir = PackDir::new("baseline-order");
+    write_valid_pack(&dir);
+    dir.write(
+        "items.json",
+        &ITEMS_JSON
+            .replace(r#""name": "Potion""#, r#""name": """#)
+            .replace(r#""resclass_ref": null"#, r#""resclass_ref": "char.npc.x""#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("invalid item rejects");
+    assert_invalid_names(&err, "items.json");
+    assert!(
+        err.to_string().contains("name must not be empty"),
+        "shape check must run before the resclass ref parse: {err}"
+    );
+
+    // ...and grammar runs before shape: a grammar-bad id with an empty
+    // name fails on the id, never reaching the name guard.
+    let dir = PackDir::new("baseline-order-grammar");
+    write_valid_pack(&dir);
+    dir.write(
+        "items.json",
+        &ITEMS_JSON
+            .replace(
+                r#""catalog_id": "item.catalog.potion""#,
+                r#""catalog_id": "item.catalog""#,
+            )
+            .replace(r#""name": "Potion""#, r#""name": """#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("grammar-bad item id rejects");
+    assert_invalid_names(&err, "items.json");
+    assert!(
+        !err.to_string().contains("name must not be empty"),
+        "id grammar must run before the name guard: {err}"
+    );
+}
+
+#[test]
+fn baseline_kind_and_ref_gates_pinned() {
+    // D5.2 "bad id domain/kind PER FILE" — the remaining named gates on
+    // the new files: an org kind disagreeing with its id's kind segment
+    // (the orgs store gate, mirrored HERE), an item id whose kind
+    // segment is not `catalog`, and wrong-domain org scope_anchor /
+    // item resclass_ref refs. Each rejects with a named Invalid
+    // carrying the file.
+    //
+    // D5.3 boundary (why no cross-domain Duplicate test exists): ids
+    // are `<domain>.<kind>.<slug>` (identity.rs) and every file
+    // enforces its own disjoint domain prefix via `parse_id_in`
+    // (loader.rs), so two definition files can never register the
+    // same id string — a literal "char id also used as org id"
+    // collision is unconstructible. The constructible reuse attempt
+    // (a char.* id in orgs.json) rejects as wrong-domain Invalid
+    // BEFORE dedup registration — pinned by the baseline-org-domain
+    // subcase of `baseline_entities_named_errors`; the shared
+    // pack-wide `seen` mechanism is pinned by
+    // `cross_file_duplicate_rejected`.
+
+    // Org kind mismatch: kind 'guild' vs the id's kind segment 'faction'.
+    let dir = PackDir::new("baseline-org-kind");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        &ORGS_JSON.replace(r#""kind": "faction""#, r#""kind": "guild""#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("org kind mismatch rejects");
+    assert_invalid_names(&err, "orgs.json");
+    assert!(
+        err.to_string().contains("kind"),
+        "message must name the mismatch: {err}"
+    );
+
+    // Item id with a non-`catalog` kind segment: grammar-valid
+    // (`item.owned.potion` parses) but not an `item.catalog.*` id.
+    let dir = PackDir::new("baseline-item-kind");
+    write_valid_pack(&dir);
+    dir.write(
+        "items.json",
+        &ITEMS_JSON.replace(
+            r#""catalog_id": "item.catalog.potion""#,
+            r#""catalog_id": "item.owned.potion""#,
+        ),
+    );
+    let err = load_game_pack(dir.path()).expect_err("wrong item kind segment rejects");
+    assert_invalid_names(&err, "items.json");
+    assert!(
+        err.to_string().contains("item.catalog"),
+        "message must require the catalog kind: {err}"
+    );
+
+    // Org scope_anchor with a wrong-domain ref (char.* not scope.*).
+    let dir = PackDir::new("baseline-anchor-domain");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        &ORGS_JSON.replace(
+            r#""scope_anchor": "scope.region.hq""#,
+            r#""scope_anchor": "char.npc.guide""#,
+        ),
+    );
+    let err = load_game_pack(dir.path()).expect_err("wrong-domain scope_anchor rejects");
+    assert_invalid_names(&err, "orgs.json");
+    assert!(
+        err.to_string().contains("scope"),
+        "message must name the expected domain: {err}"
+    );
+
+    // Item resclass_ref with a wrong-domain ref (char.* not
+    // resclass.*) — the grammar-only seam is still DOMAIN-checked.
+    let dir = PackDir::new("baseline-resclass-domain");
+    write_valid_pack(&dir);
+    dir.write(
+        "items.json",
+        &ITEMS_JSON.replace(r#""resclass_ref": null"#, r#""resclass_ref": "char.npc.x""#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("wrong-domain resclass_ref rejects");
+    assert_invalid_names(&err, "items.json");
+    assert!(
+        err.to_string().contains("resclass"),
+        "message must name the expected domain: {err}"
+    );
 }

@@ -350,6 +350,150 @@ fn load_scope(file: &str, raw: &str) -> Result<ScopeOut, GameError> {
     Ok((kinds, instances, refs))
 }
 
+/// Parse `characters.json`: `char.*` ids and word-segment kinds that
+/// agree with the id's kind segment (the characters store gate — a
+/// mismatch is a named error HERE, not at materialization). No refs:
+/// baseline chars carry no wire refs (location/health/stats are
+/// campaign state, T7 brief D2).
+fn load_characters(file: &str, raw: &str) -> Result<Vec<CharRec>, GameError> {
+    let parsed: CharactersFile = parse_json(file, raw)?;
+    let mut out = Vec::new();
+    for wire in parsed.characters {
+        let id = parse_id_in(file, &wire.id, "char")?;
+        let kind = word_segment(file, "character kind", &wire.kind)?;
+        if kind != id.kind() {
+            return Err(GameError::Invalid {
+                file: file.to_string(),
+                raw: format!(
+                    "character '{}': kind '{kind}' must match the id's kind segment '{}'",
+                    wire.id,
+                    id.kind()
+                ),
+            });
+        }
+        out.push(CharRec {
+            id,
+            label: wire.label,
+            kind,
+            body: wire.body,
+        });
+    }
+    Ok(out)
+}
+
+/// Parse `orgs.json`: `org.*` ids, word-segment kinds (store gate),
+/// ORDERED member refs (`char.*`), stock (`item.catalog.*` + qty ≥ 0,
+/// the store's BadStockQty gate mirrored), and a nullable scope anchor. `members`/`stock`/`scope_anchor` are refs
+/// (D3): unresolved ones land in the dangling report (D6), not a hard
+/// error — load-time policy.
+fn load_orgs(file: &str, raw: &str) -> Result<(Vec<OrgRec>, Vec<EntityId>), GameError> {
+    let parsed: OrgsFile = parse_json(file, raw)?;
+    let mut out = Vec::new();
+    let mut refs = Vec::new();
+    for wire in parsed.orgs {
+        let id = parse_id_in(file, &wire.id, "org")?;
+        let kind = word_segment(file, "org kind", &wire.kind)?;
+        if kind != id.kind() {
+            return Err(GameError::Invalid {
+                file: file.to_string(),
+                raw: format!(
+                    "org '{}': kind '{kind}' must match the id's kind segment '{}'",
+                    wire.id,
+                    id.kind()
+                ),
+            });
+        }
+        // Member order is data (§4.3): parse verbatim, keep the order.
+        let mut members = Vec::new();
+        for raw_member in wire.members {
+            let mid = parse_id_in(file, &raw_member, "char")?;
+            refs.push(mid.clone());
+            members.push(mid);
+        }
+        let mut stock = Vec::new();
+        for item in wire.stock {
+            let item_ref = parse_id_in(file, &item.item_ref, "item")?;
+            if item_ref.kind() != "catalog" {
+                return Err(GameError::Invalid {
+                    file: file.to_string(),
+                    raw: format!(
+                        "org '{}': stock ref '{}' must be an item.catalog.* id",
+                        wire.id, item.item_ref
+                    ),
+                });
+            }
+            // qty gate mirrors the orgs store's BadStockQty (grammar →
+            // qty → live-row order): refuse at the authoring surface,
+            // not at materialization (the scheduled_day precedent).
+            if item.qty < 0 {
+                return Err(GameError::Invalid {
+                    file: file.to_string(),
+                    raw: format!("org '{}': stock qty {} must be >= 0", wire.id, item.qty),
+                });
+            }
+            refs.push(item_ref.clone());
+            stock.push(StockRec {
+                item_ref,
+                qty: item.qty,
+            });
+        }
+        let mut scope_anchor = None;
+        if let Some(raw_anchor) = wire.scope_anchor {
+            let sid = parse_id_in(file, &raw_anchor, "scope")?;
+            refs.push(sid.clone());
+            scope_anchor = Some(sid);
+        }
+        out.push(OrgRec {
+            id,
+            label: wire.label,
+            kind,
+            body: wire.body,
+            members,
+            cohesion_level: wire.cohesion_level,
+            stock,
+            scope_anchor,
+        });
+    }
+    Ok((out, refs))
+}
+
+/// Parse `items.json`: `item.catalog.*` ids, non-empty names (the
+/// items store EmptyName guard), and grammar-only `resclass.*` refs
+/// (T5 precedent: domain-checked but NEVER collected into the dangling
+/// report — there is no resclass registry/table to resolve against).
+fn load_items(file: &str, raw: &str) -> Result<Vec<ItemRec>, GameError> {
+    let parsed: ItemsFile = parse_json(file, raw)?;
+    let mut out = Vec::new();
+    for wire in parsed.items {
+        let catalog_id = parse_id_in(file, &wire.catalog_id, "item")?;
+        if catalog_id.kind() != "catalog" {
+            return Err(GameError::Invalid {
+                file: file.to_string(),
+                raw: format!("item id '{}' must be an item.catalog.* id", wire.catalog_id),
+            });
+        }
+        if wire.name.is_empty() {
+            return Err(GameError::Invalid {
+                file: file.to_string(),
+                raw: format!("item '{}': name must not be empty", wire.catalog_id),
+            });
+        }
+        let mut resclass_ref = None;
+        if let Some(raw_rc) = wire.resclass_ref {
+            resclass_ref = Some(parse_id_in(file, &raw_rc, "resclass")?);
+        }
+        out.push(ItemRec {
+            catalog_id,
+            name: wire.name,
+            description: wire.description,
+            category: wire.category,
+            resclass_ref,
+            properties: wire.properties,
+        });
+    }
+    Ok(out)
+}
+
 // --- entry point (D1/D2) ------------------------------------------------------
 
 /// Manifest file name (D2).
@@ -358,12 +502,15 @@ const MANIFEST_FILE: &str = "game.json";
 /// authoritative: listed files must exist and are loaded; unlisted files
 /// on disk are ignored. A listed name outside this set is a pack
 /// authoring error — named, never silent.
-const CONTENT_FILES: [&str; 5] = [
+const CONTENT_FILES: [&str; 8] = [
     "calendar.json",
     "lore.json",
     "rules.json",
     "events.json",
     "scope.json",
+    "characters.json",
+    "orgs.json",
+    "items.json",
 ];
 
 /// Register a definition id, rejecting duplicates by name (D5.3: covers
@@ -440,7 +587,7 @@ pub fn load_game_pack(dir: &Path) -> Result<LoadedPack, GameError> {
         raws.push((name.clone(), read_file(dir, name)?));
     }
 
-    // Inventory completeness (D2): the pack format requires all five
+    // Inventory completeness (D2): the pack format requires all eight
     // known content files to be listed — a game with no events ships an
     // empty events.json. An unlisted known file is a named authoring
     // error, never silent and never labeled internal (review NIT-1:
@@ -464,10 +611,18 @@ pub fn load_game_pack(dir: &Path) -> Result<LoadedPack, GameError> {
     let (scope_kinds, scope_instances, scope_refs) =
         load_scope("scope.json", raw_of(&raws, "scope.json")?)?;
     refs.extend(scope_refs);
+    // T7 (§1.3 packaged baseline): characters / orgs / items. Orgs
+    // carry the only new refs (members → char.*, stock →
+    // item.catalog.*, scope_anchor → scope.*); char/item defs carry no
+    // wire refs.
+    let characters = load_characters("characters.json", raw_of(&raws, "characters.json")?)?;
+    let (orgs, org_refs) = load_orgs("orgs.json", raw_of(&raws, "orgs.json")?)?;
+    refs.extend(org_refs);
+    let items = load_items("items.json", raw_of(&raws, "items.json")?)?;
 
     // Duplicate definition ids: pack-wide by name (D5.3). Covers all
     // definition domains: calendars, lore, rule modules + entries,
-    // events, scope instances.
+    // events, scope instances, characters, orgs, item catalogs.
     let mut defs: Vec<EntityId> = Vec::new();
     let mut seen: BTreeSet<EntityId> = BTreeSet::new();
     for (id, _) in &calendars {
@@ -487,6 +642,15 @@ pub fn load_game_pack(dir: &Path) -> Result<LoadedPack, GameError> {
     }
     for i in &scope_instances {
         push_def(&mut defs, &mut seen, &i.id)?;
+    }
+    for c in &characters {
+        push_def(&mut defs, &mut seen, &c.id)?;
+    }
+    for o in &orgs {
+        push_def(&mut defs, &mut seen, &o.id)?;
+    }
+    for i in &items {
+        push_def(&mut defs, &mut seen, &i.catalog_id)?;
     }
 
     // One-pass pack-wide dangling check (D6): defs are the live set; a
@@ -513,6 +677,9 @@ pub fn load_game_pack(dir: &Path) -> Result<LoadedPack, GameError> {
             events,
             scope_kinds,
             scope_instances,
+            characters,
+            orgs,
+            items,
         },
         content_hash,
         dangling,

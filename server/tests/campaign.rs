@@ -137,6 +137,43 @@ const SCOPE_JSON: &str = r#"{
   ]
 }"#;
 
+/// Baseline characters/orgs/items (T7): refs resolve within the pack
+/// (char.npc.guide, item.catalog.potion, scope.region.hq) so the
+/// dangling report stays empty.
+const CHARACTERS_JSON: &str = r#"{
+  "characters": [
+    {"id": "char.npc.guide", "label": "Test guide", "kind": "npc", "body": {}}
+  ]
+}"#;
+
+const ORGS_JSON: &str = r#"{
+  "orgs": [
+    {
+      "id": "org.faction.testguild",
+      "label": "Test Guild",
+      "kind": "faction",
+      "body": {},
+      "members": ["char.npc.guide"],
+      "cohesion_level": "cohesive",
+      "stock": [{"item_ref": "item.catalog.potion", "qty": 3}],
+      "scope_anchor": "scope.region.hq"
+    }
+  ]
+}"#;
+
+const ITEMS_JSON: &str = r#"{
+  "items": [
+    {
+      "catalog_id": "item.catalog.potion",
+      "name": "Potion",
+      "description": "",
+      "category": "consumable",
+      "resclass_ref": null,
+      "properties": {}
+    }
+  ]
+}"#;
+
 /// Write a minimal VALID game pack under `<parent>/games/<slug>` (hand-
 /// rolled — no tempfile dep; the pack lives under the temp parent so
 /// TempParent's Drop removes everything) and return the games dir.
@@ -149,6 +186,9 @@ fn fixture_games(parent: &TempParent, slug: &str) -> PathBuf {
         ("rules.json", RULES_JSON),
         ("events.json", EVENTS_JSON),
         ("scope.json", SCOPE_JSON),
+        ("characters.json", CHARACTERS_JSON),
+        ("orgs.json", ORGS_JSON),
+        ("items.json", ITEMS_JSON),
     ] {
         fs::write(dir.join(name), contents).expect("write pack file");
     }
@@ -158,6 +198,9 @@ fn fixture_games(parent: &TempParent, slug: &str) -> PathBuf {
         "rules.json",
         "events.json",
         "scope.json",
+        "characters.json",
+        "orgs.json",
+        "items.json",
     ]
     .iter()
     .map(|f| format!("\"{f}\""))
