@@ -27,10 +27,10 @@
 
 //!
 //! Split by concern: format (version guard), errors, stories (branches),
-//! writes (row effects + guards), db (the [`Store`] impl); executor and
-//! refs remain public submodules. The public surface is unchanged:
-//! everything below is re-exported here exactly as the former flat
-//! `store/mod.rs` exposed it.
+//! writes (row effects + guards), scope (§3.3 hierarchy tables/queries),
+//! db (the [`Store`] impl); executor and refs remain public submodules. The
+//! public surface is unchanged: everything below is re-exported here exactly
+//! as the former flat `store/mod.rs` exposed it.
 
 pub mod executor;
 pub mod refs;
@@ -38,11 +38,13 @@ pub mod refs;
 mod db;
 mod errors;
 mod format;
+mod scope;
 mod stories;
 mod writes;
 
 pub use db::Store;
 pub use errors::StoreError;
 pub use format::{FORMAT_VERSION, FormatInfo, probe_format};
+pub use scope::{ScopeError, ScopeInstance, ScopeKindDecl};
 pub use stories::{StoryBranch, validate_story_name};
 pub use writes::{CheckpointInfo, StoreWrite, WriteOp};

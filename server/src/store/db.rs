@@ -60,7 +60,9 @@ const CHRONICLE_INDEX_DDL: &str =
 /// The campaign store: owns one DoltLite connection (single-writer, see the
 /// module docs).
 pub struct Store {
-    conn: Connection,
+    // Crate-internal visibility: concern files add `impl Store` blocks and
+    // need the raw connection for DDL convergence steps (scope.rs, T3).
+    pub(super) conn: Connection,
 }
 
 impl Store {
@@ -108,6 +110,7 @@ impl Store {
             )
             .map_err(|e| StoreError::Sql(e.message))?;
         store.ensure_chronicle_index()?;
+        store.ensure_scope_tables()?;
         Ok(store)
     }
 
@@ -128,6 +131,7 @@ impl Store {
             return Err(StoreError::SchemaTooNew { found });
         }
         store.ensure_chronicle_index()?;
+        store.ensure_scope_tables()?;
         Ok(store)
     }
 

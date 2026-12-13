@@ -21,8 +21,10 @@ mod uniqueness;
 mod tests;
 
 // `is_slug_segment` stays crate-internal (used by the store's table-name
-// validation); everything else is part of the public §1.2 surface.
-pub(crate) use identity::is_slug_segment;
+// validation); `is_word_segment` likewise (the store's scope layer validates
+// kind names against it, task 0006-T3); everything else is part of the
+// public §1.2 surface.
+pub(crate) use identity::{is_slug_segment, is_word_segment};
 
 pub use dangling::{
     DanglingEntry, DanglingReport, Identifiable, RefStatus, check_apply_refs, classify_ref,

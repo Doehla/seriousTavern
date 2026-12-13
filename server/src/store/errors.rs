@@ -5,6 +5,7 @@ use crate::store::refs::RefError;
 use std::fmt;
 
 use super::format::FORMAT_VERSION;
+use super::scope::ScopeError;
 
 // --- errors --------------------------------------------------------------------
 
@@ -21,6 +22,10 @@ pub enum StoreError {
     SchemaTooNew { found: u32 },
     /// Ref grammar/validation/lookup failure.
     Ref(RefError),
+    /// Scope-hierarchy declaration/query failure (§3.3): named variants for
+    /// unknown parent kinds/kind cycles/unknown parent instances/undeclared
+    /// kinds/malformed ids (task 0006-T3).
+    Scope(ScopeError),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -46,6 +51,7 @@ impl fmt::Display for StoreError {
                 "campaign schema version {found} is newer than this reader supports"
             ),
             StoreError::Ref(e) => write!(f, "ref error: {e}"),
+            StoreError::Scope(e) => write!(f, "scope error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -60,5 +66,11 @@ impl std::error::Error for StoreError {}
 impl From<RefError> for StoreError {
     fn from(e: RefError) -> Self {
         StoreError::Ref(e)
+    }
+}
+
+impl From<ScopeError> for StoreError {
+    fn from(e: ScopeError) -> Self {
+        StoreError::Scope(e)
     }
 }

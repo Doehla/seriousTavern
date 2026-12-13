@@ -75,7 +75,10 @@ impl fmt::Display for EntityId {
 /// Mirrors `^[a-z][a-z0-9_]*$` — the domain/kind segment grammar (§1.2).
 /// ASCII-only char classes ⇒ uppercase, unicode, whitespace fail by
 /// construction; underscore is legal here but not in slugs.
-pub(super) fn is_word_segment(s: &str) -> bool {
+///
+/// Crate-internal (like [`is_slug_segment`]): the store's scope layer
+/// validates kind names against this grammar (task 0006-T3, §3.3).
+pub(crate) fn is_word_segment(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
         Some(first) if first.is_ascii_lowercase() => {
