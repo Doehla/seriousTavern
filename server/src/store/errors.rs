@@ -5,6 +5,7 @@ use crate::store::refs::RefError;
 use std::fmt;
 
 use super::format::FORMAT_VERSION;
+use super::lore::LoreError;
 use super::scope::ScopeError;
 
 // --- errors --------------------------------------------------------------------
@@ -26,6 +27,11 @@ pub enum StoreError {
     /// unknown parent kinds/kind cycles/unknown parent instances/undeclared
     /// kinds/malformed ids (task 0006-T3).
     Scope(ScopeError),
+    /// Two-tier lore failure (§3.1): named variants for malformed ids/
+    /// bad domain/undeclared kinds/unknown tiers/unknown scope anchors/
+    /// duplicate records/unknown records/static-immutability violations
+    /// (task 0006-T4).
+    Lore(LoreError),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -52,6 +58,7 @@ impl fmt::Display for StoreError {
             ),
             StoreError::Ref(e) => write!(f, "ref error: {e}"),
             StoreError::Scope(e) => write!(f, "scope error: {e}"),
+            StoreError::Lore(e) => write!(f, "lore error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -72,5 +79,11 @@ impl From<RefError> for StoreError {
 impl From<ScopeError> for StoreError {
     fn from(e: ScopeError) -> Self {
         StoreError::Scope(e)
+    }
+}
+
+impl From<LoreError> for StoreError {
+    fn from(e: LoreError) -> Self {
+        StoreError::Lore(e)
     }
 }

@@ -111,6 +111,7 @@ impl Store {
             .map_err(|e| StoreError::Sql(e.message))?;
         store.ensure_chronicle_index()?;
         store.ensure_scope_tables()?;
+        store.ensure_lore_tables()?;
         Ok(store)
     }
 
@@ -132,6 +133,7 @@ impl Store {
         }
         store.ensure_chronicle_index()?;
         store.ensure_scope_tables()?;
+        store.ensure_lore_tables()?;
         Ok(store)
     }
 

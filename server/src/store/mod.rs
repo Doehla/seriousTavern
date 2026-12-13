@@ -28,6 +28,7 @@
 //!
 //! Split by concern: format (version guard), errors, stories (branches),
 //! writes (row effects + guards), scope (§3.3 hierarchy tables/queries),
+//! lore (§3.1 two-tier lore tables/queries + static-immutability guard),
 //! db (the [`Store`] impl); executor and refs remain public submodules. The
 //! public surface is unchanged: everything below is re-exported here exactly
 //! as the former flat `store/mod.rs` exposed it.
@@ -38,6 +39,7 @@ pub mod refs;
 mod db;
 mod errors;
 mod format;
+mod lore;
 mod scope;
 mod stories;
 mod writes;
@@ -45,6 +47,10 @@ mod writes;
 pub use db::Store;
 pub use errors::StoreError;
 pub use format::{FORMAT_VERSION, FormatInfo, probe_format};
+pub use lore::{LoreError, LoreKindDecl, LoreRecord, LoreTier};
+// The lore write/query API carries §1.6 visibility tags; re-export the
+// shared type so the store surface is self-contained (chronicle precedent).
+pub use crate::visibility::Visibility;
 pub use scope::{ScopeError, ScopeInstance, ScopeKindDecl};
 pub use stories::{StoryBranch, validate_story_name};
 pub use writes::{CheckpointInfo, StoreWrite, WriteOp};
