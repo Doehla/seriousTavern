@@ -270,6 +270,66 @@ fn append_effect_roundtrip_through_executor() {
     );
 }
 
+#[test]
+fn rtype_grammar_admits_one_dot_and_refuses_garbage() {
+    // 0008-T2-R1 ruling: the rtype grammar was over-applying the §1.2
+    // entity-id word-segment grammar to a field §1.5 governs separately
+    // (§1.5 L219-220: "event kind, extensible by registration"; §5.2
+    // L857-858 mandates the registered dotted type `thread.progress`).
+    // The relaxed grammar admits a bare word segment OR exactly one dot
+    // separating two word segments; the scope field is UNTOUCHED.
+    let tmp = TempStore::new("rtype-grammar");
+    let store = tmp.create();
+    // Accepted: bare word segments (previously-valid — additive, zero
+    // removals) AND the dotted shape (word.word).
+    for (step_seq, good) in [(0, "greet"), (1, "thread.progress"), (2, "a.b")] {
+        chronicle::append(&store, &rec("pass-r", step_seq, 1, "town", good))
+            .expect("valid rtype appends");
+    }
+    // Refused garbage: uppercase, double dot, leading/trailing dot,
+    // empty segment, dot-in-slug, three segments — all named
+    // InvalidType.
+    for bad in [
+        "Nope!",
+        "Thread",
+        "a..b",
+        ".a",
+        "a.",
+        "",
+        "a.-b",
+        "a.b.c",
+        "thread.progress.x",
+    ] {
+        let record = rec("pass-r", 9, 1, "town", bad);
+        assert!(
+            matches!(
+                chronicle::append(&store, &record),
+                Err(ChronicleError::InvalidType { .. })
+            ),
+            "rtype {bad:?} must refuse as InvalidType"
+        );
+    }
+    // The scope field is UNTOUCHED (word segment only): a dotted scope
+    // still refuses even though rtypes may now be dotted.
+    let dotted_scope = ChronicleRecord {
+        scope: "scope.region.theland".to_string(),
+        ..rec("pass-r", 10, 1, "town", "greet")
+    };
+    assert!(matches!(
+        chronicle::append(&store, &dotted_scope),
+        Err(ChronicleError::InvalidScope { .. })
+    ));
+    // Only the three valid appends landed (working view).
+    let rows = store
+        .query("SELECT COUNT(*) FROM chronicle", &[])
+        .expect("count");
+    assert_eq!(
+        rows.first().and_then(|r| r.get(0)).and_then(|v| v.as_i64()),
+        Some(3),
+        "only valid appends land"
+    );
+}
+
 /// The shared fixture sequence for determinism/replay tests.
 fn fixture_sequence() -> Vec<ChronicleRecord> {
     vec![

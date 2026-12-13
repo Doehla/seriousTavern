@@ -15,6 +15,7 @@ use crate::items::ItemError;
 use crate::orgs::OrgError;
 use crate::rules::RulesError;
 use crate::store::event::EventError;
+use crate::threads::ThreadError;
 
 // --- errors --------------------------------------------------------------------
 
@@ -96,6 +97,14 @@ pub enum StoreError {
     /// bad visibility or status TEXT (0008-D1-D3). Boxed for the same
     /// cycle reason as Rules/Events/Calendar/Character/Edge/Org/Item.
     Arc(Box<ArcError>),
+    /// Thread-record failure (§5.2, task 0008-T2): named variants for
+    /// bad thread ids/empty objectives/bad or unknown objective
+    /// conditions (chronicle PK pairs; `pred.*` grammar-only)/bad or
+    /// unknown giver/participant refs/bad clock size/bad or conflicting
+    /// or unknown deadlines/bad visibility or status TEXT/unknown
+    /// threads/bad thread-progress payloads (0008-D1-D5). Boxed for the
+    /// same cycle reason as Rules/Events/Calendar/Character/Edge/Org/Item/Arc.
+    Thread(Box<ThreadError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -131,6 +140,7 @@ impl fmt::Display for StoreError {
             StoreError::Org(e) => write!(f, "org error: {e}"),
             StoreError::Item(e) => write!(f, "item error: {e}"),
             StoreError::Arc(e) => write!(f, "arc error: {e}"),
+            StoreError::Thread(e) => write!(f, "thread error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -205,5 +215,11 @@ impl From<ItemError> for StoreError {
 impl From<ArcError> for StoreError {
     fn from(e: ArcError) -> Self {
         StoreError::Arc(Box::new(e))
+    }
+}
+
+impl From<ThreadError> for StoreError {
+    fn from(e: ThreadError) -> Self {
+        StoreError::Thread(Box::new(e))
     }
 }

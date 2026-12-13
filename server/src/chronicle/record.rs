@@ -20,7 +20,8 @@ pub struct ChronicleRecord {
     pub day: i64,
     /// §1.2 scope grammar segment.
     pub scope: String,
-    /// Event kind; open, extensible by registration (validated by grammar).
+    /// Event kind; open, extensible by registration (validated by the
+    /// relaxed rtype grammar — [`valid_rtype`], 0008-T2-R1).
     pub rtype: String,
     /// The change itself; stored as one serialized JSON TEXT value.
     pub payload: serde_json::Value,
@@ -38,8 +39,9 @@ pub(super) fn record_id(record: &ChronicleRecord) -> String {
 }
 
 /// §1.2 word-segment grammar (`^[a-z][a-z0-9_]*$`) — mirrors the store's
-/// ident guard (`valid_ident` in `store/mod.rs`), the same grammar scope and
-/// type segments must satisfy.
+/// ident guard (`valid_ident` in `store/mod.rs`). Scope segments must
+/// satisfy it; rtypes have their own relaxed grammar (see
+/// [`valid_rtype`], 0008-T2-R1).
 fn valid_segment(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
@@ -49,18 +51,49 @@ fn valid_segment(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Validate a record before it becomes an effect or a row (§2.2): scope/type
-/// must satisfy the §1.2 grammar; the payload must serialize to TEXT.
-/// visibility/provenance are typed enums — unrepresentable when invalid
-/// (OQ-6); their TEXT forms parse via [`Visibility::parse`]/
-/// [`Provenance::parse`].
+/// The rtype grammar (0008-T2-R1): a bare word segment OR exactly one
+/// dot separating two word segments —
+/// `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`.
+///
+/// Ruling (recorded verbatim): the chronicle rtype validation
+/// over-applies the §1.2 entity-id word-segment grammar to a field
+/// §1.5 governs separately: §1.5 L219-220 defines `type` as "event
+/// kind, extensible by registration" with no §1.2 constraint (and
+/// §1.5 L217-218 explicitly frees chronicle record ids from the §1.2
+/// grammar); §1.2 L94-95's grammar governs ENTITY IDs; §5.2
+/// L857-858 mandates the registered type `thread.progress` (dotted).
+/// Previously-valid rtypes stay valid (additive, zero removals); the
+/// scope field keeps the strict [`valid_segment`] grammar; there is no
+/// type registry (0008-D4 stands: grammar-only).
+fn valid_rtype(name: &str) -> bool {
+    match name.split_once('.') {
+        // A bare word segment: the pre-relaxation grammar.
+        None => valid_segment(name),
+        // Exactly one dot: both halves must be word segments.
+        // `split_once` splits at the FIRST dot, so a second dot
+        // (`a..b`, `a.b.c`) or an empty segment (leading/trailing
+        // dot, as in `.a` / `a.`) leaves a malformed half that
+        // `valid_segment` refuses — including a dot-in-slug half
+        // like `-b` in `a.-b`.
+        Some((first, second)) => valid_segment(first) && valid_segment(second),
+    }
+}
+
+/// Validate a record before it becomes an effect or a row (§2.2): scope
+/// must satisfy the strict §1.2 word-segment grammar ([`valid_segment`])
+/// and rtype the relaxed rtype grammar ([`valid_rtype`], 0008-T2-R1 —
+/// a bare word segment or exactly one dot separating two word
+/// segments, admitting §5.2 L857-858's registered `thread.progress`);
+/// the payload must serialize to TEXT. visibility/provenance are typed
+/// enums — unrepresentable when invalid (OQ-6); their TEXT forms parse
+/// via [`Visibility::parse`]/[`Provenance::parse`].
 pub(super) fn validate(record: &ChronicleRecord) -> Result<(), ChronicleError> {
     if !valid_segment(&record.scope) {
         return Err(ChronicleError::InvalidScope {
             value: record.scope.clone(),
         });
     }
-    if !valid_segment(&record.rtype) {
+    if !valid_rtype(&record.rtype) {
         return Err(ChronicleError::InvalidType {
             value: record.rtype.clone(),
         });

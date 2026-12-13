@@ -22,6 +22,7 @@ pub mod migrations;
 pub mod orgs;
 pub mod rules;
 pub mod store;
+pub mod threads;
 pub mod tombstone;
 pub mod visibility;
 
