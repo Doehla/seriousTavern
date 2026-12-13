@@ -1,17 +1,24 @@
 //! T9 pack materialization (§3): dependency-driven, deterministic
 //! conversion of a validated [`GamePack`] into story-store rows — scope
-//! kinds + instances, lore kinds + records, rule modules + entries, and
-//! calendar declarations. Split out of `story.rs` (module-layout
+//! kinds + instances, lore kinds + records, rule modules + entries,
+//! calendar declarations, and §4 baseline content (item catalogs,
+//! characters, orgs — T8). Split out of `story.rs` (module-layout
 //! guideline): the creation flow and content materialization are
 //! separate concerns.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::json;
+
 use super::errors::CampaignError;
 use crate::calendar;
+use crate::characters;
 use crate::game::{EntryRec, GamePack, InstanceRec};
+use crate::items;
+use crate::orgs;
 use crate::rules;
 use crate::store::Store;
+use crate::visibility::Visibility;
 
 /// Topologically order nodes along parent→child edges (Kahn; ties broken
 /// by id so materialization order is deterministic). `parents` yields a
@@ -64,17 +71,21 @@ fn topo_order<'a>(
 }
 
 /// Materialize a validated game pack into the story store (§3): scope
-/// kinds + instances, lore kinds + records, rule modules + entries, and
-/// calendar declarations — in dependency order, deterministically.
-/// Idempotent DDL first (rules/calendar tables; lore/scope tables ride
-/// the store schema). Rule provenance is `Baseline`: shipped pack content
-/// materialized at creation, not campaign-authored at runtime (T9
-/// decision — recorded for T10). Event templates are NOT materialized
-/// here: events are runtime records created via the §9 pipeline (T9
-/// scope note — recorded for T10).
+/// kinds + instances, lore kinds + records, rule modules + entries,
+/// calendar declarations, and §4 baseline content (item catalogs →
+/// characters → orgs, T8) — in dependency order, deterministically.
+/// Idempotent DDL first (rules/calendar/items/characters/orgs tables;
+/// lore/scope tables ride the store schema). ALL provenance is
+/// `Baseline`: shipped pack content materialized at creation, not
+/// campaign-authored at runtime (T9/T8 decisions — recorded for T10).
+/// Event templates are NOT materialized here: events are runtime records
+/// created via the §9 pipeline (T9 scope note — recorded for T10).
 pub(super) fn materialize_pack(store: &Store, pack: &GamePack) -> Result<(), CampaignError> {
     rules::ensure_tables(store).map_err(CampaignError::Rules)?;
     calendar::ensure_tables(store).map_err(CampaignError::CalendarState)?;
+    items::ensure_tables(store).map_err(CampaignError::Items)?;
+    characters::ensure_tables(store).map_err(CampaignError::Characters)?;
+    orgs::ensure_tables(store).map_err(CampaignError::Orgs)?;
     // 1. Scope kinds (pack order). The store's DuplicateKind guard
     //    resolves T8 carry (a): duplicate kind names are named errors,
     //    not silent dedupes. parent_kind cycles are permitted (the
@@ -190,6 +201,86 @@ pub(super) fn materialize_pack(store: &Store, pack: &GamePack) -> Result<(), Cam
     // 5. Calendar declarations (structures validated at pack load).
     for (id, structure) in &pack.calendars {
         calendar::declare_calendar(store, id, structure).map_err(CampaignError::CalendarState)?;
+    }
+    // 6. Item catalog (§4.4 baseline content, T8; pack order). FIRST of
+    //    the three content steps: org stock refs are existence-gated
+    //    against item_catalog (T5 flip), so catalogs must exist before
+    //    orgs materialize.
+    for rec in &pack.items {
+        items::create_catalog_item(
+            store,
+            &rec.catalog_id,
+            items::Provenance::Baseline,
+            &rec.name,
+            &rec.description,
+            &rec.category,
+            rec.resclass_ref.as_ref(),
+            &rec.properties,
+        )
+        .map_err(CampaignError::Items)?;
+    }
+    // 7. Characters (§4.1 baseline archetypes, T8; pack order). Before
+    //    orgs: membership is existence-gated against live chars. Asset
+    //    params (T6) stay empty — baseline rows ship unassigned (NULL +
+    //    '[]'); campaign-state fields take store defaults (location/
+    //    health/status_flags NULL, stats the empty object);
+    //    archetype_ref NULL (baseline IS the top layer — nothing above).
+    for rec in &pack.characters {
+        characters::create_character(
+            store,
+            &rec.id,
+            &rec.kind,
+            characters::Provenance::Baseline,
+            None,
+            &rec.label,
+            &rec.body,
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .map_err(CampaignError::Characters)?;
+    }
+    // 8. Orgs (§4.3 baseline org archetypes, T8; pack order). LAST of
+    //    the content steps — membership (vs live chars) and stock (vs
+    //    item_catalog) existence gates are satisfied by steps 6–7.
+    //    Membership order is VERBATIM (array order IS membership order,
+    //    §4.3); stock maps StockRec → StockItem (store serde key `ref`;
+    //    qty load-gated ≥ 0, store re-gates); scope_ref ← scope_anchor
+    //    (NULL when unset); cohesion_level passes through as free text.
+    //    Visibility: baseline orgs are player-facing world content —
+    //    T8 ruling (§1.6: `Gm < Player`, so player-tagged rows stay
+    //    GM-visible). The org body has no store column (create_org
+    //    takes no body) — tolerant authored data, not materialized.
+    for rec in &pack.orgs {
+        let stock = rec
+            .stock
+            .iter()
+            .map(|entry| orgs::StockItem {
+                item_ref: entry.item_ref.clone(),
+                qty: entry.qty,
+            })
+            .collect();
+        let cohesion_inputs = orgs::CohesionInputs {
+            stock,
+            ..orgs::CohesionInputs::default()
+        };
+        orgs::create_org(
+            store,
+            &rec.id,
+            &rec.kind,
+            orgs::Provenance::Baseline,
+            None,
+            &rec.label,
+            "",
+            rec.scope_anchor.as_ref(),
+            Visibility::Player.as_text(),
+            &orgs::OrgStructure::default(),
+            &rec.members,
+            &cohesion_inputs,
+            &rec.cohesion_level,
+        )
+        .map_err(CampaignError::Orgs)?;
     }
     Ok(())
 }

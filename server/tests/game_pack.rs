@@ -732,6 +732,38 @@ fn baseline_entities_named_errors() {
     let err = load_game_pack(dir.path()).expect_err("empty item name rejects");
     assert_invalid_names(&err, "items.json");
 
+    // Empty character label (the characters store EmptyLabel guard,
+    // mirrored — refuse at the authoring surface, not at
+    // materialization; the qty precedent).
+    let dir = PackDir::new("baseline-empty-label");
+    write_valid_pack(&dir);
+    dir.write(
+        "characters.json",
+        &CHARACTERS_JSON.replace(r#""label": "Test guide""#, r#""label": """#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("empty char label rejects");
+    assert_invalid_names(&err, "characters.json");
+    assert!(
+        err.to_string().contains("label"),
+        "message must name the label: {err}"
+    );
+
+    // Empty cohesion_level (the orgs store EmptyCohesionLevel guard,
+    // mirrored — refuse at the authoring surface, not at
+    // materialization; the qty precedent).
+    let dir = PackDir::new("baseline-empty-cohesion");
+    write_valid_pack(&dir);
+    dir.write(
+        "orgs.json",
+        &ORGS_JSON.replace(r#""cohesion_level": "cohesive""#, r#""cohesion_level": """#),
+    );
+    let err = load_game_pack(dir.path()).expect_err("empty cohesion_level rejects");
+    assert_invalid_names(&err, "orgs.json");
+    assert!(
+        err.to_string().contains("cohesion_level"),
+        "message must name cohesion_level: {err}"
+    );
+
     // Org refs with wrong domains: named Invalid naming orgs.json.
     let dir = PackDir::new("baseline-member-domain");
     write_valid_pack(&dir);

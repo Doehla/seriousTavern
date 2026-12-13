@@ -350,11 +350,11 @@ fn load_scope(file: &str, raw: &str) -> Result<ScopeOut, GameError> {
     Ok((kinds, instances, refs))
 }
 
-/// Parse `characters.json`: `char.*` ids and word-segment kinds that
-/// agree with the id's kind segment (the characters store gate — a
-/// mismatch is a named error HERE, not at materialization). No refs:
-/// baseline chars carry no wire refs (location/health/stats are
-/// campaign state, T7 brief D2).
+/// Parse `characters.json`: `char.*` ids, word-segment kinds that
+/// agree with the id's kind segment, and non-empty labels (the
+/// characters store gates — a mismatch/empty label is a named error
+/// HERE, not at materialization). No refs: baseline chars carry no
+/// wire refs (location/health/stats are campaign state, T7 brief D2).
 fn load_characters(file: &str, raw: &str) -> Result<Vec<CharRec>, GameError> {
     let parsed: CharactersFile = parse_json(file, raw)?;
     let mut out = Vec::new();
@@ -371,6 +371,15 @@ fn load_characters(file: &str, raw: &str) -> Result<Vec<CharRec>, GameError> {
                 ),
             });
         }
+        // Label gate mirrors the characters store's EmptyLabel: refuse
+        // at the authoring surface, not at materialization (the
+        // load_items EmptyName / stock qty precedent).
+        if wire.label.is_empty() {
+            return Err(GameError::Invalid {
+                file: file.to_string(),
+                raw: format!("character '{}': label must not be empty", wire.id),
+            });
+        }
         out.push(CharRec {
             id,
             label: wire.label,
@@ -382,10 +391,12 @@ fn load_characters(file: &str, raw: &str) -> Result<Vec<CharRec>, GameError> {
 }
 
 /// Parse `orgs.json`: `org.*` ids, word-segment kinds (store gate),
-/// ORDERED member refs (`char.*`), stock (`item.catalog.*` + qty ≥ 0,
-/// the store's BadStockQty gate mirrored), and a nullable scope anchor. `members`/`stock`/`scope_anchor` are refs
-/// (D3): unresolved ones land in the dangling report (D6), not a hard
-/// error — load-time policy.
+/// non-empty cohesion levels (the store's EmptyCohesionLevel gate
+/// mirrored), ORDERED member refs (`char.*`), stock (`item.catalog.*` +
+/// qty ≥ 0, the store's BadStockQty gate mirrored), and a nullable scope
+/// anchor. `members`/`stock`/`scope_anchor` are refs (D3): unresolved
+/// ones land in the dangling report (D6), not a hard error — load-time
+/// policy.
 fn load_orgs(file: &str, raw: &str) -> Result<(Vec<OrgRec>, Vec<EntityId>), GameError> {
     let parsed: OrgsFile = parse_json(file, raw)?;
     let mut out = Vec::new();
@@ -401,6 +412,15 @@ fn load_orgs(file: &str, raw: &str) -> Result<(Vec<OrgRec>, Vec<EntityId>), Game
                     wire.id,
                     id.kind()
                 ),
+            });
+        }
+        // cohesion_level gate mirrors the orgs store's
+        // EmptyCohesionLevel: refuse at the authoring surface, not at
+        // materialization (the stock qty precedent).
+        if wire.cohesion_level.is_empty() {
+            return Err(GameError::Invalid {
+                file: file.to_string(),
+                raw: format!("org '{}': cohesion_level must not be empty", wire.id),
             });
         }
         // Member order is data (§4.3): parse verbatim, keep the order.

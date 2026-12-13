@@ -39,6 +39,12 @@ pub enum CampaignError {
     Rules(crate::rules::RulesError),
     /// Calendar failure during pack materialization or selection check (T9).
     CalendarState(crate::calendar::CalendarStateError),
+    /// Item-catalog gate refused baseline content at materialization (T8).
+    Items(crate::items::ItemError),
+    /// Character gate refused baseline content at materialization (T8).
+    Characters(crate::characters::CharacterError),
+    /// Org gate refused baseline content at materialization (T8).
+    Orgs(crate::orgs::OrgError),
 }
 
 impl fmt::Display for CampaignError {
@@ -55,6 +61,9 @@ impl fmt::Display for CampaignError {
             Self::Game(e) => write!(f, "game pack error: {e}"),
             Self::Rules(e) => write!(f, "rule error: {e}"),
             Self::CalendarState(e) => write!(f, "calendar error: {e}"),
+            Self::Items(e) => write!(f, "item catalog error: {e}"),
+            Self::Characters(e) => write!(f, "character error: {e}"),
+            Self::Orgs(e) => write!(f, "org error: {e}"),
         }
     }
 }

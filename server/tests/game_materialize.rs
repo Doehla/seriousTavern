@@ -13,8 +13,13 @@ use serde_json::json;
 use serious_tavern::campaign::{
     CampaignError, CreationInput, Selections, create_story, manifest_get,
 };
+use serious_tavern::characters;
 use serious_tavern::flow::FlowError;
+use serious_tavern::ids::EntityId;
+use serious_tavern::items;
+use serious_tavern::orgs;
 use serious_tavern::store::Store;
+use serious_tavern::visibility;
 
 /// Test-scoped temp parent dir: unique per test (pid + counter + label),
 /// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
@@ -134,12 +139,20 @@ fn write_pack(games_dir: &Path, slug: &str, kind: &str) {
         (
             "characters.json",
             json!({
-                "characters": [{
-                    "id": format!("char.npc.{slug}"),
-                    "label": "Test archetype",
-                    "kind": "npc",
-                    "body": {}
-                }]
+                "characters": [
+                    {
+                        "id": format!("char.npc.{slug}"),
+                        "label": "Test archetype",
+                        "kind": "npc",
+                        "body": {}
+                    },
+                    {
+                        "id": format!("char.pc.{slug}"),
+                        "label": "Second archetype",
+                        "kind": "pc",
+                        "body": {}
+                    }
+                ]
             }),
         ),
         (
@@ -150,7 +163,11 @@ fn write_pack(games_dir: &Path, slug: &str, kind: &str) {
                     "label": "Test guild",
                     "kind": "faction",
                     "body": {},
-                    "members": [format!("char.npc.{slug}")],
+                    // Members are deliberately NON-alphabetical (pc
+                    // before npc): the verbatim-order pin in
+                    // baseline_content_materialized must fail if
+                    // anything ever sorts membership (§4.3).
+                    "members": [format!("char.pc.{slug}"), format!("char.npc.{slug}")],
                     "cohesion_level": "cohesive",
                     "stock": [{"item_ref": format!("item.catalog.{slug}"), "qty": 1}],
                     "scope_anchor": scope_id
@@ -333,6 +350,9 @@ fn two_packs_independent() {
         "SELECT entry_id FROM rule_entries",
         "SELECT instance_id FROM scope_instances",
         "SELECT cal_id FROM cal_declarations",
+        "SELECT catalog_id FROM item_catalog",
+        "SELECT id FROM characters",
+        "SELECT org_id FROM orgs",
     ] {
         assert!(column(&store, sql).is_empty(), "main leaked: {sql}");
     }
@@ -557,4 +577,187 @@ fn missing_pack_rejected() {
         "named game-pack error surfaces: {message}"
     );
     assert_no_branches(&parent);
+}
+
+// --- T8: §4 baseline content materialization ------------------------------------
+
+/// Parse an entity id or panic (test convenience — all ids here are
+/// well-formed by construction).
+fn entity_id(raw: &str) -> EntityId {
+    EntityId::parse(raw).expect("valid entity id")
+}
+
+/// T8 (D5.1 + D5.2): §4 baseline content materializes into the story
+/// store at creation — item catalog rows, character rows, org rows —
+/// each with Baseline provenance, verbatim membership order, correct
+/// stock mapping (item_ref + qty), and the T6 asset defaults
+/// (NULL/'[]'). The org's cross-refs ARE the D5.2 order pin: org
+/// membership is existence-gated against live chars and stock against
+/// item_catalog, so a wrong materialization order (orgs before
+/// chars/items) would hit the store's named refusals and fail
+/// creation — success proves items → characters → orgs.
+#[test]
+fn baseline_content_materialized() {
+    let parent = TempParent::new("baseline-content");
+    let games = parent.path().join("games");
+    write_pack(&games, "alpha", "region");
+
+    let created = create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("story-alpha", "alpha"),
+    )
+    .expect("cross-referencing pack materializes");
+    let store = &created.store;
+
+    // Item catalog: row present, Baseline provenance (D5.1).
+    let item = items::get_catalog_item(store, &entity_id("item.catalog.alpha"))
+        .expect("get item")
+        .expect("catalog row materialized");
+    assert_eq!(item.provenance, items::Provenance::Baseline);
+    assert_eq!(item.name, "Test item");
+
+    // Characters: both pack chars present, Baseline provenance, body/
+    // stats as stored, asset fields at defaults (D5.1: NULL/'[]').
+    for (id, label, kind) in [
+        ("char.npc.alpha", "Test archetype", "npc"),
+        ("char.pc.alpha", "Second archetype", "pc"),
+    ] {
+        let rec = characters::get_character(store, &entity_id(id), None)
+            .expect("get character")
+            .expect("character row materialized");
+        assert_eq!(rec.provenance, characters::Provenance::Baseline);
+        assert_eq!(rec.label, label);
+        assert_eq!(rec.kind, kind);
+        assert_eq!(rec.archetype_ref, None);
+        assert_eq!(rec.body, json!({}));
+        assert_eq!(rec.stats, json!({}));
+        assert_eq!(rec.location, None);
+        assert_eq!(rec.health, None);
+        assert_eq!(rec.status_flags, None);
+        assert_eq!(rec.avatar_ref, None);
+        assert_eq!(rec.portrait_ref, None);
+        assert!(rec.voice_refs.is_empty());
+    }
+
+    // Org: Baseline provenance, membership order VERBATIM (pc before
+    // npc — the fixture is deliberately NON-alphabetical, so any
+    // sorting implementation fails this pin; array order IS membership
+    // order, §4.3), stock mapping (item_ref + qty), scope_ref ←
+    // scope_anchor, cohesion_level passthrough, purpose empty,
+    // visibility the T8 ruling (player), structure default (packs
+    // carry no structure data yet).
+    let org = orgs::get_org(store, &entity_id("org.faction.alpha"), None)
+        .expect("get org")
+        .expect("org row materialized");
+    assert_eq!(org.provenance, orgs::Provenance::Baseline);
+    assert_eq!(
+        org.membership,
+        vec![entity_id("char.pc.alpha"), entity_id("char.npc.alpha")],
+        "membership order verbatim (fixture deliberately NON-alphabetical)"
+    );
+    assert_eq!(
+        org.cohesion_inputs.stock,
+        vec![orgs::StockItem {
+            item_ref: entity_id("item.catalog.alpha"),
+            qty: 1
+        }],
+        "stock mapping: item_ref + qty"
+    );
+    assert_eq!(org.cohesion_level, "cohesive");
+    assert_eq!(org.scope_ref, Some(entity_id("scope.region.alpha")));
+    assert_eq!(org.purpose, "");
+    assert_eq!(org.visibility, visibility::Visibility::Player);
+    assert_eq!(org.structure, orgs::OrgStructure::default());
+    assert_eq!(org.archetype_ref, None);
+}
+
+/// T8 (D5.3): dangling fatality unchanged for the new ref classes — an
+/// org MEMBER ref to a char NOT in the pack rejects creation at the
+/// pack stage with the rendered dangling report, and NO story branch
+/// survives (the pack stage is pre-branch; T7's cross-file refs feed
+/// the same report).
+#[test]
+fn dangling_member_rejected() {
+    let parent = TempParent::new("dangling-member");
+    let games = parent.path().join("games");
+    write_pack(&games, "alpha", "region");
+    // Rewrite orgs.json: membership refs a char absent from the pack.
+    let orgs_file = json!({
+        "orgs": [{
+            "id": "org.faction.alpha",
+            "label": "Test guild",
+            "kind": "faction",
+            "body": {},
+            "members": ["char.npc.alpha", "char.npc.absent"],
+            "cohesion_level": "cohesive",
+            "stock": [{"item_ref": "item.catalog.alpha", "qty": 1}],
+            "scope_anchor": "scope.region.alpha"
+        }]
+    });
+    fs::write(games.join("alpha").join("orgs.json"), orgs_file.to_string())
+        .expect("corrupt orgs file");
+
+    let err = match create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("story-alpha", "alpha"),
+    ) {
+        Ok(_) => panic!("dangling member must fail"),
+        Err(e) => e,
+    };
+    let message = match &err {
+        CampaignError::Flow(FlowError::StageFailed { step, message }) if *step == "pack" => {
+            message.clone()
+        }
+        other => panic!("expected pack-stage rejection, got {other}"),
+    };
+    assert!(
+        message.contains("unresolved references"),
+        "report names the failure: {message}"
+    );
+    assert!(
+        message.contains("char.npc.absent"),
+        "report names the dangling ref: {message}"
+    );
+    assert_no_branches(&parent);
+}
+
+/// T8 (D5.4): manifest pins — `story.game_hash` present post-creation
+/// (the pack-content provenance row; NO new baseline-provenance rows
+/// are added, D2), and every materialized §4 row reads back as
+/// Baseline provenance.
+#[test]
+fn manifest_pins_baseline() {
+    let parent = TempParent::new("manifest-baseline");
+    let games = parent.path().join("games");
+    write_pack(&games, "alpha", "region");
+
+    let created = create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("story-alpha", "alpha"),
+    )
+    .expect("create story");
+
+    let hash = manifest_get(&created.store, "story.game_hash")
+        .expect("get")
+        .expect("game_hash row");
+    assert_eq!(hash.len(), 64, "content hash is 64 hex chars: {hash}");
+
+    let item = items::get_catalog_item(&created.store, &entity_id("item.catalog.alpha"))
+        .expect("get item")
+        .expect("catalog row");
+    assert_eq!(item.provenance, items::Provenance::Baseline);
+    let character = characters::get_character(&created.store, &entity_id("char.npc.alpha"), None)
+        .expect("get character")
+        .expect("character row");
+    assert_eq!(character.provenance, characters::Provenance::Baseline);
+    let org = orgs::get_org(&created.store, &entity_id("org.faction.alpha"), None)
+        .expect("get org")
+        .expect("org row");
+    assert_eq!(org.provenance, orgs::Provenance::Baseline);
 }
