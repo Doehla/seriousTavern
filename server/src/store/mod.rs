@@ -29,6 +29,7 @@
 //! Split by concern: format (version guard), errors, stories (branches),
 //! writes (row effects + guards), scope (§3.3 hierarchy tables/queries),
 //! lore (§3.1 two-tier lore tables/queries + static-immutability guard),
+//! event (§3.5/§3.6 event tables/CRUD + dangling report),
 //! db (the [`Store`] impl); executor and refs remain public submodules. The
 //! public surface is unchanged: everything below is re-exported here exactly
 //! as the former flat `store/mod.rs` exposed it.
@@ -38,6 +39,7 @@ pub mod refs;
 
 mod db;
 mod errors;
+mod event;
 mod format;
 mod lore;
 mod scope;
@@ -46,6 +48,10 @@ mod writes;
 
 pub use db::Store;
 pub use errors::StoreError;
+pub use event::{
+    EventError, EventRecord, EventStatus, ResourceReq, create_event, dangling_report, delete_event,
+    get_event, list_events_scheduled_between, update_event,
+};
 pub use format::{FORMAT_VERSION, FormatInfo, probe_format};
 pub use lore::{LoreError, LoreKindDecl, LoreRecord, LoreTier};
 // The lore write/query API carries §1.6 visibility tags; re-export the

@@ -8,6 +8,7 @@ use super::format::FORMAT_VERSION;
 use super::lore::LoreError;
 use super::scope::ScopeError;
 use crate::rules::RulesError;
+use crate::store::event::EventError;
 
 // --- errors --------------------------------------------------------------------
 
@@ -38,6 +39,11 @@ pub enum StoreError {
     /// (task 0006-T5). Boxed: `RulesError` wraps `StoreError` back, so an
     /// unboxed cycle would be infinitely sized.
     Rules(Box<RulesError>),
+    /// Event failure (§3.5/§3.6): named variants for malformed ids/bad
+    /// domain/duplicate events/unknown scope anchors/contradictory flags/
+    /// bad windows/bad quantities/bad ref domains/bad dates/invalid
+    /// bodies (task 0006-T6). Boxed for the same cycle reason as Rules.
+    Events(Box<EventError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -66,6 +72,7 @@ impl fmt::Display for StoreError {
             StoreError::Scope(e) => write!(f, "scope error: {e}"),
             StoreError::Lore(e) => write!(f, "lore error: {e}"),
             StoreError::Rules(e) => write!(f, "rule error: {e}"),
+            StoreError::Events(e) => write!(f, "event error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -98,5 +105,11 @@ impl From<LoreError> for StoreError {
 impl From<RulesError> for StoreError {
     fn from(e: RulesError) -> Self {
         StoreError::Rules(Box::new(e))
+    }
+}
+
+impl From<EventError> for StoreError {
+    fn from(e: EventError) -> Self {
+        StoreError::Events(Box::new(e))
     }
 }
