@@ -164,7 +164,8 @@ fn crud_roundtrip_and_filters() {
     let scope = id("scope.region.theland");
     let guild = id("org.faction.guild");
 
-    // Org endpoints are grammar-only at T3 — no org row needed (D2).
+    // The guild is an ungated WITNESS (never write-gated — T3 ruling),
+    // so no org row is needed; org ENDPOINT refs are write-gated (T4).
     seed_edge(
         &store,
         "rel.edge.alice-bob",

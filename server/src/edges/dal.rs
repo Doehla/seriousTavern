@@ -153,8 +153,7 @@ fn edge_exists(store: &Store, id: &EntityId) -> Result<bool, EdgeError> {
 }
 
 /// Whether a `char.*` endpoint resolves to a LIVE character row (§4.2
-/// endpoint gate; T2 `archetype_ref` precedent — org endpoints are
-/// grammar-only at T3, existence resolution lands with T4).
+/// endpoint gate; T2 `archetype_ref` precedent).
 fn character_live(store: &Store, id: &EntityId) -> Result<bool, EdgeError> {
     let rows = store.query(
         "SELECT id FROM characters WHERE id = ?",
@@ -163,18 +162,32 @@ fn character_live(store: &Store, id: &EntityId) -> Result<bool, EdgeError> {
     Ok(!rows.is_empty())
 }
 
+/// Whether an `org.*` endpoint resolves to a LIVE org row (§4.2
+/// endpoint gate at T4; per-module private helper — the characters/
+/// edges `character_live` pattern, no shared helper).
+fn org_live(store: &Store, id: &EntityId) -> Result<bool, EdgeError> {
+    let rows = store.query(
+        "SELECT org_id FROM orgs WHERE org_id = ?",
+        &[Value::Text(id.as_str().to_string())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// Pass-1 id set for the two-pass report (§1.2; characters
 /// `live_ref_ids` precedent — duplicated per-module rather than shared,
-/// the event `live_event_ids` pattern): character ids ∪ scope-instance
-/// ids ∪ rule module/entry ids. The live set spans every domain edge
-/// refs point at, so char endpoints/witnesses (`char.*`) and `scope_ref`
-/// (`scope.*`) each resolve against their own domain's live rows. Org
-/// endpoints join the union at T4 (orgs table). Duplicate ids are
-/// impossible (PKs) — `index_ids` would name one as a data bug.
+/// the event `live_event_ids` pattern): character ids ∪ org ids ∪
+/// scope-instance ids ∪ rule module/entry ids. The live set spans
+/// every domain edge refs point at, so char/org endpoints
+/// (`char.*`/`org.*`) and `scope_ref` (`scope.*`) each resolve against
+/// their own domain's live rows (orgs join the union at T4). Duplicate
+/// ids are impossible (PKs) — `index_ids` would name one as a data bug.
 fn live_ref_ids(store: &Store) -> Result<IdIndex, EdgeError> {
     let mut ids: Vec<EntityId> = Vec::new();
     for row in store.query("SELECT id FROM characters ORDER BY id", &[])? {
         ids.push(parse_id(&text(&row, 0, "id")?)?);
+    }
+    for row in store.query("SELECT org_id FROM orgs ORDER BY org_id", &[])? {
+        ids.push(parse_id(&text(&row, 0, "org_id")?)?);
     }
     for row in store.query(
         "SELECT instance_id FROM scope_instances ORDER BY instance_id",
@@ -192,8 +205,8 @@ fn live_ref_ids(store: &Store) -> Result<IdIndex, EdgeError> {
 }
 
 /// Validate one endpoint id: `char.*` or `org.*` domain grammar (§4.2).
-/// CHAR existence is checked by the caller (needs the store); org is
-/// grammar-only at T3.
+/// EXISTENCE of both domains is checked by the caller (needs the store):
+/// char endpoints at T2, org endpoints at T4 (D2).
 fn check_endpoint_domain(id: &EntityId) -> Result<(), EdgeError> {
     match id.domain() {
         "char" | "org" => Ok(()),
@@ -220,7 +233,8 @@ fn check_witness_domain(id: &EntityId) -> Result<(), EdgeError> {
 /// Create one typed relationship edge (§4.2; ids assigned by the caller —
 /// this module validates, never generates). Validation order
 /// (deterministic): id domain/kind-segment (`rel.edge.*`) → duplicate
-/// guard → endpoint grammar + char-liveness → `kind` grammar →
+/// guard → endpoint grammar + char/org liveness (org gate lands with
+/// T4, D2) → `kind` grammar →
 /// `visibility` parse → `scope_ref` grammar + live-scope-instance gate →
 /// `belief_ref` grammar (seam only, no existence gate until 0008) →
 /// witness grammar → INSERT. Relation `kind`s are registered data,
@@ -257,7 +271,15 @@ pub fn create_edge(
     }
     for endpoint in [from, to] {
         check_endpoint_domain(endpoint)?;
-        if endpoint.domain() == "char" && !character_live(store, endpoint)? {
+        // Endpoint liveness gate (§4.2; T4 D2): char endpoints resolve
+        // against characters (T2), org endpoints against orgs (T4) —
+        // both refuse as the single named `UnknownEndpoint`.
+        let live = match endpoint.domain() {
+            "char" => character_live(store, endpoint)?,
+            "org" => org_live(store, endpoint)?,
+            _ => true, // grammar already refused anything else
+        };
+        if !live {
             return Err(EdgeError::UnknownEndpoint {
                 id: id.as_str().to_string(),
                 endpoint: endpoint.as_str().to_string(),
@@ -678,13 +700,13 @@ pub fn traverse_from(
 // --- two-pass load-time dangling report (§1.2/§1.8) ---------------------------------
 
 /// Pass-1 live set + pass-2 report (T2 `dangling_report` precedent): for
-/// every edge row, refs = `from_id`/`to_id` char entries (org entries
-/// grammar-only until T4 — no orgs table to resolve against yet) +
-/// `believed_by` char entries (same union; secondary knowledge refs —
-/// dangling-only, never write-gated) + `scope_ref` (scope instances).
-/// `belief_ref` is EXCLUDED (no belief storage until 0008 — seam only).
-/// Resolved against the union live id set (chars ∪ scope instances ∪ rule
-/// modules/entries — extend with orgs at T4) and the tombstone index —
+/// every edge row, refs = `from_id`/`to_id` char/org entries (org
+/// entries join the union at T4, D2 — the orgs table is now resolvable),
+/// plus `believed_by` char/org entries (same union; secondary knowledge
+/// refs — dangling-only, never write-gated), and `scope_ref` (scope
+/// instances). `belief_ref` is EXCLUDED (no belief storage until 0008 —
+/// seam only). Resolved against the union live id set (chars ∪ orgs ∪
+/// scope instances ∪ rule modules/entries) and the tombstone index —
 /// retired ≠ missing ([`crate::ids::find_dangling`]).
 pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, EdgeError> {
     let live = live_ref_ids(store)?;
@@ -699,9 +721,10 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Edge
                 idx,
                 if idx == 0 { "from_id" } else { "to_id" },
             )?)?;
-            // Org endpoints join the report at T4 (orgs table); until
-            // then they are grammar-only — never reported Missing.
-            if id.domain() == "char" {
+            // Char AND org endpoint refs join the report (T4 D2 — the
+            // orgs table is now resolvable; the grammar gate already
+            // restricted endpoints to char.*/org.*).
+            if id.domain() == "char" || id.domain() == "org" {
                 refs.push(id);
             }
         }
@@ -709,7 +732,10 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Edge
             refs.push(parse_id(&raw)?);
         }
         for witness in parse_believed_by(&text(&row, 3, "believed_by")?)? {
-            if witness.domain() == "char" {
+            // Org witnesses join at T4 too (D2: "dangling-only" = never
+            // write-gated, but REPORTED — the same classification class
+            // as char witnesses; §1.2 "never fatal, never silent").
+            if witness.domain() == "char" || witness.domain() == "org" {
                 refs.push(witness);
             }
         }

@@ -26,12 +26,11 @@ pub enum EdgeError {
     /// at `rel.edge.*`).
     BadKindSegment { raw: String },
     /// An endpoint (`from_id`/`to_id`) is not a `char.*` or `org.*`
-    /// id (§4.2 endpoint domains; org existence resolution lands
-    /// with T4).
+    /// id (§4.2 endpoint domains; existence resolution — char at T2,
+    /// org at T4 — is the caller's named [`Self::UnknownEndpoint`]).
     BadEndpoint { raw: String },
-    /// A `char.*` endpoint does not resolve to a live character row
-    /// (T2 archetype_ref precedent; org endpoints are grammar-only at
-    /// T3).
+    /// An endpoint (`char.*` or `org.*`) does not resolve to a live
+    /// row — characters (T2 archetype_ref precedent) or orgs (T4 D2).
     UnknownEndpoint { id: String, endpoint: String },
     /// The relation `kind` violates the §1.2 word-segment grammar —
     /// grammar check ONLY, never a hard-coded enum (§4.2: relation

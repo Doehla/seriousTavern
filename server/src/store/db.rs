@@ -117,6 +117,7 @@ impl Store {
         crate::calendar::ensure_tables(&store)?;
         crate::characters::ensure_tables(&store)?;
         crate::edges::ensure_tables(&store)?;
+        crate::orgs::ensure_tables(&store)?;
         Ok(store)
     }
 
@@ -144,6 +145,7 @@ impl Store {
         crate::calendar::ensure_tables(&store)?;
         crate::characters::ensure_tables(&store)?;
         crate::edges::ensure_tables(&store)?;
+        crate::orgs::ensure_tables(&store)?;
         Ok(store)
     }
 

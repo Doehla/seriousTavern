@@ -17,6 +17,7 @@ pub mod ids;
 pub mod llm;
 pub mod mcp;
 pub mod migrations;
+pub mod orgs;
 pub mod rules;
 pub mod store;
 pub mod tombstone;
