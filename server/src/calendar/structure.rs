@@ -5,6 +5,7 @@
 //! implementation).
 
 use super::errors::{CalendarError, StructureFault};
+use serde::{Deserialize, Serialize};
 
 // --- declarations -----------------------------------------------------------
 
@@ -19,7 +20,7 @@ use super::errors::{CalendarError, StructureFault};
 /// epochs are listed in increasing `start_day` order, the first starts at
 /// absolute day 0, and every `start_day` is a multiple of the year length,
 /// so epoch boundaries always fall on year boundaries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpochDecl {
     /// In-fiction epoch name, e.g. `"Dawn Age"`.
     pub name: String,
@@ -32,7 +33,7 @@ pub struct EpochDecl {
 /// lengths are declared individually, which covers both regular years
 /// (equal lengths) and irregular ones (a trailing festival month, a
 /// leap-style intercalation, …) with no special cases in code.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonthDecl {
     /// Month name as rendered by both formatting modes, e.g. `"Fairmoon"`.
     pub name: String,
@@ -44,7 +45,7 @@ pub struct MonthDecl {
 /// anchor to (events §3.5). Festivals recur every year at the declared
 /// (month, day) position; they are pure declaration data — the surface
 /// only enumerates them, it never schedules anything.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FestivalDecl {
     /// Festival name, e.g. `"Harvest Fair"`.
     pub name: String,
@@ -74,7 +75,7 @@ pub struct FestivalDecl {
 /// [`validate`](Self::validate) before use. Declarations built in code
 /// (the baseline) validate once at construction; declarations loaded from
 /// records validate at load time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarStructure {
     /// Calendar name as declared, e.g. `"Standard 7x12"`.
     pub name: String,

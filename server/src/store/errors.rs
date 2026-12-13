@@ -7,6 +7,7 @@ use std::fmt;
 use super::format::FORMAT_VERSION;
 use super::lore::LoreError;
 use super::scope::ScopeError;
+use crate::calendar::CalendarStateError;
 use crate::rules::RulesError;
 use crate::store::event::EventError;
 
@@ -44,6 +45,12 @@ pub enum StoreError {
     /// bad windows/bad quantities/bad ref domains/bad dates/invalid
     /// bodies (task 0006-T6). Boxed for the same cycle reason as Rules.
     Events(Box<EventError>),
+    /// Calendar-state failure (§3.4): named variants for malformed ids/
+    /// duplicate declarations/corrupt structure blobs/uninitialized play
+    /// state/bad days/no advance/bad ref domains/unknown events/missing
+    /// or undeclared manifest selections (task 0006-T7). Boxed for the
+    /// same cycle reason as Rules/Events.
+    Calendar(Box<CalendarStateError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -73,6 +80,7 @@ impl fmt::Display for StoreError {
             StoreError::Lore(e) => write!(f, "lore error: {e}"),
             StoreError::Rules(e) => write!(f, "rule error: {e}"),
             StoreError::Events(e) => write!(f, "event error: {e}"),
+            StoreError::Calendar(e) => write!(f, "calendar error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -111,5 +119,11 @@ impl From<RulesError> for StoreError {
 impl From<EventError> for StoreError {
     fn from(e: EventError) -> Self {
         StoreError::Events(Box::new(e))
+    }
+}
+
+impl From<CalendarStateError> for StoreError {
+    fn from(e: CalendarStateError) -> Self {
+        StoreError::Calendar(Box::new(e))
     }
 }

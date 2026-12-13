@@ -10,16 +10,20 @@
 //! just data. [`standard_7x12`] / [`Standard7x12`] ship as the baseline
 //! default; consumers depend on the surface, never the concrete default.
 //!
-//! Split by concern: errors (named [`CalendarError`]), structure (the
-//! declaration data model), date (the [`Date`] day-number type and its
-//! structure-driven conversions), surface (the trait), standard (the
-//! default declaration + implementation). Wiring to the campaign store
-//! and the §7.1 day-rollover tick lands in later tasks (T7) — this module
-//! stays the pure core they call.
+//! Split by concern: errors (named [`CalendarError`], [`CalendarStateError`]),
+//! structure (the declaration data model), date (the [`Date`] day-number
+//! type and its structure-driven conversions), surface (the trait),
+//! standard (the default declaration + implementation), state (task
+//! 0006-T7: the store-backed §3.4 side — declarations, play state, day
+//! entries — free functions over `&Store`, the rules/dal.rs layout
+//! precedent: state access lives IN this module, never a separate DAL
+//! type). The pure core stays pure; the §7.1 day-rollover tick is still
+//! deferred, consuming the state surface's rollover predicate.
 
 mod date;
 mod errors;
 mod standard;
+mod state;
 mod structure;
 mod surface;
 
@@ -27,7 +31,12 @@ mod surface;
 mod tests;
 
 pub use date::{Date, Ymd};
-pub use errors::{CalendarError, StructureFault};
+pub use errors::{CalendarError, CalendarStateError, StructureFault};
 pub use standard::{Standard7x12, standard_7x12};
+pub use state::{
+    advance_day, dangling_report, declare_calendar, ensure_tables, entries_for_day,
+    get_current_day, get_declaration, init_play_state, list_calendars, rollover_happened,
+    schedule_event, unschedule_event, validate_manifest_selection,
+};
 pub use structure::{CalendarStructure, EpochDecl, FestivalDecl, MonthDecl};
 pub use surface::CalendarSurface;

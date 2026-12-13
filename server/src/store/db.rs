@@ -114,6 +114,7 @@ impl Store {
         store.ensure_lore_tables()?;
         crate::rules::ensure_tables(&store)?;
         crate::store::event::ensure_event_tables(&store)?;
+        crate::calendar::ensure_tables(&store)?;
         Ok(store)
     }
 
@@ -138,6 +139,7 @@ impl Store {
         store.ensure_lore_tables()?;
         crate::rules::ensure_tables(&store)?;
         crate::store::event::ensure_event_tables(&store)?;
+        crate::calendar::ensure_tables(&store)?;
         Ok(store)
     }
 
