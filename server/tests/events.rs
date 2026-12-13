@@ -105,6 +105,22 @@ fn event_ids(records: &[EventRecord]) -> Vec<String> {
         .collect()
 }
 
+/// Seed one live catalog entry (task 0007-T5 seam flip: item-domain
+/// resource reqs must name a LIVE `item_catalog` row).
+fn seed_catalog_item(store: &Store, id: &str) {
+    serious_tavern::items::create_catalog_item(
+        store,
+        &EntityId::parse(id).expect("valid item id"),
+        serious_tavern::items::Provenance::Campaign,
+        "Ration pack",
+        "Standard travel rations.",
+        "supplies",
+        None,
+        &serde_json::json!({}),
+    )
+    .expect("seed catalog item");
+}
+
 // --- group 1: CRUD + flag round-trips ----------------------------------------
 
 #[test]
@@ -418,12 +434,16 @@ fn resource_reqs_roundtrip_and_named_rejections() {
     let tmp = TempStore::new("resources");
     let store = tmp.create();
     scope_fixture(&store);
+    // T5 seam flip: item-domain resource reqs resolve against live
+    // catalog rows — seed the ref before creating the event.
+    seed_catalog_item(&store, "item.catalog.ration-pack");
 
-    // item.* with qty + resclass.* bare round-trip through create/get.
+    // item.catalog.* with qty + resclass.* bare round-trip through
+    // create/get.
     let mut record = ev("event.main.provision", 1);
     record.resource_reqs = vec![
         ResourceReq {
-            id: EntityId::parse("item.main.ration-pack").unwrap(),
+            id: EntityId::parse("item.catalog.ration-pack").unwrap(),
             qty: Some(3),
         },
         ResourceReq {
@@ -438,6 +458,9 @@ fn resource_reqs_roundtrip_and_named_rejections() {
     assert_eq!(loaded.resource_reqs, record.resource_reqs);
 
     // Quantity 0 is rejected: quantities are ≥ 1 when present (§3.6).
+    // The id is deliberately a non-resolvable `item.main.*` ref: the
+    // qty gate (step 5b) fires BEFORE the item-domain gate (step 7b),
+    // so this pins the validation-chain order.
     let mut zero = ev("event.main.zero-qty", 2);
     zero.resource_reqs = vec![ResourceReq {
         id: EntityId::parse("item.main.ration-pack").unwrap(),

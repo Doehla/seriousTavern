@@ -30,9 +30,10 @@
 //!   ([`EventError::BadRefDomain`]).
 //! * **Dangling policy (§1.2):** apply-time named rejection
 //!   ([`create_event`]/[`update_event`] gate event/scope prereqs against
-//!   the live event + scope-instance id set) plus a load-time
-//!   [`dangling_report`] collecting EVERY ref column (prereqs, resource
-//!   ids, scope anchors). `pred`/`item`/`resclass` are GRAMMAR-ONLY
+//!   the live event + scope-instance id set, and item-domain resource
+//!   reqs against the live item id set — task 0007-T5 seam flip) plus a
+//!   load-time [`dangling_report`] collecting EVERY ref column (prereqs,
+//!   resource ids, scope anchors). `pred`/`resclass` are GRAMMAR-ONLY
 //!   until their registration tables land (T8/T9) — skipped by both the
 //!   gate and the report, never silently dropped from the docs.
 //! * **History vs schedule (§3.5):** history queries ("what happened on
@@ -475,6 +476,30 @@ fn live_event_ids(store: &Store) -> Result<IdIndex, EventError> {
     Ok(ids::index_ids(ids.iter())?)
 }
 
+/// Pass-1 id set for the item-domain resource-req gate (§1.2; task
+/// 0007-T5 seam flip): every LIVE `item_catalog` id UNION every live
+/// `item_owned` id (both item tables; retired items leave the sets via
+/// hard delete + tombstone, so later refs classify Retired, never
+/// Missing). Deliberately NOT merged into [`live_event_ids`] — prereqs
+/// never name items; only resource reqs do (separate gate step,
+/// separate live set). Corrupt rows refuse loudly; duplicate ids are
+/// impossible within a table (PKs) — the union of two disjoint id
+/// domains (`item.catalog.*`/`item.owned.*` vs prereq domains) can
+/// still not collide.
+fn live_item_ids(store: &Store) -> Result<IdIndex, EventError> {
+    let mut ids: Vec<EntityId> = Vec::new();
+    for row in store.query(
+        "SELECT catalog_id FROM item_catalog ORDER BY catalog_id",
+        &[],
+    )? {
+        ids.push(parse_id(&text(&row, 0, "catalog_id")?)?);
+    }
+    for row in store.query("SELECT owned_id FROM item_owned ORDER BY owned_id", &[])? {
+        ids.push(parse_id(&text(&row, 0, "owned_id")?)?);
+    }
+    Ok(ids::index_ids(ids.iter())?)
+}
+
 // --- validation chain (§3.5/§3.6, §1.2) ----------------------------------------
 
 /// Prereq reference domain whitelist (§3.6): other events, state
@@ -484,16 +509,19 @@ fn prereq_domain_ok(domain: &str) -> bool {
 }
 
 /// Resource reference domain whitelist (§3.6): items and resource
-/// classes (both registered §1.2 domains; their tables arrive in T8/T9).
+/// classes (both registered §1.2 domains; item tables landed in T5,
+/// resclass registry arrives T8/T9).
 fn resource_domain_ok(domain: &str) -> bool {
     matches!(domain, "item" | "resclass")
 }
 
-/// Filter refs to the domains the apply-time gate can resolve TODAY
-/// (§1.2): `event`/`scope` have live tables; `pred`/`item`/`resclass`
-/// are GRAMMAR-ONLY until their registration tables land (T8/T9) —
-/// gating those would false-reject valid content, so they skip the gate
-/// (documented here and in [`dangling_report`]).
+/// Filter prereq refs to the domains the prereq apply-time gate can
+/// resolve (§1.2): `event`/`scope` have live tables; `pred` is
+/// GRAMMAR-ONLY until its registration table lands (T8/T9) — gating
+/// it would false-reject valid content, so it skips the gate
+/// (documented here and in [`dangling_report`]). Item-domain refs are
+/// NOT prereqs and never pass through this filter — they are gated
+/// separately against [`live_item_ids`] (task 0007-T5 seam flip).
 fn gateable(refs: &[EntityId]) -> Vec<EntityId> {
     refs.iter()
         .filter(|id| matches!(id.domain(), "event" | "scope"))
@@ -503,8 +531,9 @@ fn gateable(refs: &[EntityId]) -> Vec<EntityId> {
 
 /// The full write-time validation chain (deterministic order): domain
 /// check → existence guard → scope anchor → flag consistency →
-/// window/qty → ref domain whitelist → apply-time ref gate. `is_update`
-/// inverts the existence guard (update requires the event to exist).
+/// window/qty → ref domain whitelist → apply-time ref gate → item-domain
+/// resource-req gate (task 0007-T5). `is_update` inverts the existence
+/// guard (update requires the event to exist).
 fn validate_record(store: &Store, record: &EventRecord, is_update: bool) -> Result<(), EventError> {
     // 1. id domain (grammar is guaranteed by the typed EntityId; the
     //    domain segment must be `event` — §3.5).
@@ -572,6 +601,20 @@ fn validate_record(store: &Store, record: &EventRecord, is_update: bool) -> Resu
     //    id (sorted, deduped).
     let gate_refs = gateable(&record.prereqs);
     ids::check_apply_refs(gate_refs.iter(), &live_event_ids(store)?).map_err(EventError::Id)?;
+    // 7b. item-domain resource-req gate (§3.6; task 0007-T5 seam flip):
+    //    every item-domain ref (ANY kind — item.catalog.*/item.owned.*)
+    //    must name a LIVE row in the item tables; `pred`/`resclass`
+    //    remain grammar-only until T8/T9. Reuses the UnresolvedRefs
+    //    shape (sorted, deduped) via the shared ids gate — no new error
+    //    variant. Deterministic: step 7 (prereq gate) fires first when
+    //    both fail.
+    let item_refs: Vec<&EntityId> = record
+        .resource_reqs
+        .iter()
+        .filter(|req| req.id.domain() == "item")
+        .map(|req| &req.id)
+        .collect();
+    ids::check_apply_refs(item_refs, &live_item_ids(store)?).map_err(EventError::Id)?;
     Ok(())
 }
 
@@ -730,20 +773,26 @@ pub fn list_events_scheduled_between(
 /// event id AND scope-instance id (prereqs resolve against both) plus
 /// every event's refs — prereqs AND the scope anchor itself (an anchor
 /// naming a deleted scope must show up here, not silently — rules
-/// MINOR-1 lesson); pass 2 resolves each ref against live + tombstoned
+/// MINOR-1 lesson) AND the item-domain resource-req ids (task 0007-T5
+/// seam flip); pass 2 resolves each ref against live + tombstoned
 /// (`crate::tombstone`) and returns ONE report (retired ≠ missing,
 /// sorted, deduped). Dangling refs are never fatal and never silent —
 /// event data stays readable alongside the report; corrupt stored cells
 /// still refuse loudly as named errors (the strict-parse rule).
 ///
 /// Grammar-only domains are skipped until their registration tables
-/// land (T8/T9): `pred.*` prereqs and every resource-req id
-/// (`item.*`/`resclass.*` — the §3.6 whitelist) have no table to
-/// resolve against yet, so they leave no report entries (revisit then —
-/// same skip as the apply-time gate).
+/// land (T8/T9): `pred.*` prereqs and `resclass.*` resource-req ids
+/// (the §3.6 whitelist) have no table to resolve against yet, so they
+/// leave no report entries (revisit then — same skip as the apply-time
+/// gate). Item-domain resource refs DO enter the report since T5: they
+/// resolve against a SEPARATE live item id set (item tables — the same
+/// separation the apply-time gate keeps; see [`live_item_ids`]), with
+/// retired items classifying Retired via the tombstone index.
 pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, EventError> {
     let live = live_event_ids(store)?;
+    let live_items = live_item_ids(store)?;
     let mut refs: Vec<EntityId> = Vec::new();
+    let mut item_refs: Vec<EntityId> = Vec::new();
     for row in store.query(
         "SELECT scope_anchor, prereqs, resource_reqs FROM events ORDER BY event_id",
         &[],
@@ -754,14 +803,36 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Even
                 .into_iter()
                 .filter(|id| matches!(id.domain(), "event" | "scope")),
         );
-        // resource_reqs (col 2) skipped: item/resclass are grammar-only
-        // until T8/T9 (doc comment above).
+        // resource_reqs (col 2): item-domain refs enter the report
+        // (task 0007-T5 seam flip); resclass stays grammar-only until
+        // T8/T9 (doc comment above). Stored as an object array — parse
+        // with the resource-reqs parser, not the plain id-array parser.
+        item_refs.extend(
+            parse_resource_reqs(&text(&row, 2, "resource_reqs")?)?
+                .into_iter()
+                .filter(|req| req.id.domain() == "item")
+                .map(|req| req.id),
+        );
     }
     let tombstoned = tombstone::index(store).map_err(|e| match e {
         crate::tombstone::TombstoneError::Store(e) => EventError::Store(e),
         crate::tombstone::TombstoneError::Id(e) => EventError::Id(e),
     })?;
-    Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
+    // Two live sets, ONE report: anchors/prereqs resolve against the
+    // event/scope set, item refs against the item set. The id domains
+    // are disjoint, so the two resolutions cannot collide; the merge
+    // re-sorts to keep the report contract (sorted by (status, id),
+    // deduped — [`crate::ids::find_dangling`] ordering).
+    let mut report = ids::find_dangling(refs.iter(), &live, &tombstoned);
+    let items = ids::find_dangling(item_refs.iter(), &live_items, &tombstoned);
+    report.entries.extend(items.entries);
+    report
+        .entries
+        .sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.id.cmp(&b.id)));
+    report
+        .entries
+        .dedup_by(|a, b| a.status == b.status && a.id == b.id);
+    Ok(report)
 }
 
 /// Ensure the event table + index exist (idempotent; called on every

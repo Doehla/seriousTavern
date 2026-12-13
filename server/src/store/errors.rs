@@ -10,6 +10,7 @@ use super::scope::ScopeError;
 use crate::calendar::CalendarStateError;
 use crate::characters::CharacterError;
 use crate::edges::EdgeError;
+use crate::items::ItemError;
 use crate::orgs::OrgError;
 use crate::rules::RulesError;
 use crate::store::event::EventError;
@@ -78,6 +79,14 @@ pub enum StoreError {
     /// (task 0007-T4). Boxed for the same cycle reason as
     /// Rules/Events/Calendar/Character/Edge.
     Org(Box<OrgError>),
+    /// Item-record failure (§4.4): named variants for malformed ids/bad
+    /// domain/bad kind/empty name/duplicate catalog or owned items/
+    /// unknown catalog refs/bad resclass refs/unknown owners/bad or
+    /// unknown scope refs/bad qty/unknown items/no-change updates/
+    /// immutable-baseline violations/invalid provenance or properties
+    /// (task 0007-T5). Boxed for the same cycle reason as
+    /// Rules/Events/Calendar/Character/Edge/Org.
+    Item(Box<ItemError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -111,6 +120,7 @@ impl fmt::Display for StoreError {
             StoreError::Character(e) => write!(f, "character error: {e}"),
             StoreError::Edge(e) => write!(f, "edge error: {e}"),
             StoreError::Org(e) => write!(f, "org error: {e}"),
+            StoreError::Item(e) => write!(f, "item error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -173,5 +183,11 @@ impl From<EdgeError> for StoreError {
 impl From<OrgError> for StoreError {
     fn from(e: OrgError) -> Self {
         StoreError::Org(Box::new(e))
+    }
+}
+
+impl From<ItemError> for StoreError {
+    fn from(e: ItemError) -> Self {
+        StoreError::Item(Box::new(e))
     }
 }

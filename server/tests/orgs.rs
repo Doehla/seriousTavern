@@ -2,7 +2,8 @@
 //! ordering + cohesion level round-trip (acceptance items), orgs as
 //! edge endpoints (acceptance item; org endpoint write-gate D2), named
 //! rejections, and the two-pass org dangling report (retired ≠ missing;
-//! stock/rep seams EXCLUDED). Every error path is a NAMED error.
+//! stock refs resolve against the item catalog since T5, rep seam
+//! EXCLUDED). Every error path is a NAMED error.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -124,6 +125,22 @@ fn seed_event(store: &Store, raw: &str, day_number: i64) {
         },
     )
     .expect("seed event");
+}
+
+/// Seed one live catalog entry (task 0007-T5 seam flip: cohesion stock
+/// refs gate to LIVE `item_catalog` rows at write).
+fn seed_catalog_item(store: &Store, raw: &str) {
+    serious_tavern::items::create_catalog_item(
+        store,
+        &id(raw),
+        serious_tavern::items::Provenance::Campaign,
+        "Iron ingot",
+        "Standard worked iron.",
+        "materials",
+        None,
+        &json!({}),
+    )
+    .expect("seed catalog item");
 }
 
 /// Seed an edge through the gated surface (fixture for cohesion
@@ -283,6 +300,8 @@ fn crud_roundtrip_fields_exact() {
     scope_fixture(&store);
     seed_event(&store, "event.main.harvest", 10);
     seed_edge(&store, "rel.edge.alice-bob", &alice, &bob, "ally");
+    // T5 seam flip: stock refs gate to LIVE catalog rows — seed the ref.
+    seed_catalog_item(&store, "item.catalog.iron");
 
     let mut structure = OrgStructure {
         leadership: vec![alice.clone()],
@@ -812,6 +831,8 @@ fn create_rejections_refs() {
     scope_fixture(&store);
     seed_event(&store, "event.main.harvest", 10);
     seed_edge(&store, "rel.edge.alice-bob", &alice, &bob, "ally");
+    // T5 seam flip: stock refs gate to LIVE catalog rows — seed the ref.
+    seed_catalog_item(&store, "item.catalog.iron");
 
     // Ghost char in membership / leadership / offices → ONE named error.
     let mut a = OrgArgs::new("org.faction.ghost-mem");
@@ -910,7 +931,7 @@ fn create_rejections_refs() {
     a.structure.leadership = vec![bob.clone()];
     a.cohesion_inputs.stock = vec![StockItem {
         item_ref: id("item.catalog.iron"),
-        qty: 0, // grammar-only until T5; qty 0 is legal
+        qty: 0, // qty 0 is legal (T5: existence gate is live, qty unchanged)
     }];
     a.cohesion_inputs.conflicts = vec![id("rel.edge.alice-bob")];
     a.cohesion_inputs.pressure.events = vec![id("event.main.harvest")];
@@ -993,13 +1014,14 @@ fn org_report_retired_vs_missing_deterministic() {
 }
 
 #[test]
-fn org_report_excludes_stock_and_rep_seams() {
+fn org_report_resolves_stock_refs_rep_stays_excluded() {
     let tmp = TempStore::new("seams");
     let store = tmp.create();
-    // item.catalog.* (grammar-only until T5) and rep.* (seam until
-    // 0008) refs NEVER appear in the org dangling report — even though
-    // they resolve against nothing (the live union does not contain
-    // those domains; the exclusion is deliberate, D2/D3).
+    // T5 seam flip: item.catalog.* stock refs now RESOLVE in the org
+    // dangling report (live catalog row → silent; retired row →
+    // Retired). rep.* stays EXCLUDED (grammar-only seam until 0008 —
+    // no table to resolve against; deliberate, D3).
+    seed_catalog_item(&store, "item.catalog.iron");
     let mut a = OrgArgs::new("org.faction.seams");
     a.cohesion_inputs.stock = vec![StockItem {
         item_ref: id("item.catalog.iron"),
@@ -1008,7 +1030,37 @@ fn org_report_excludes_stock_and_rep_seams() {
     a.cohesion_inputs.rep = vec![id("rep.fame.honor")];
     a.create(&store).expect("org with seam refs");
     let report = dangling_report(&store).expect("report");
-    assert!(report.is_empty(), "seam refs leaked: {}", report.render());
+    assert!(
+        report.is_empty(),
+        "live stock ref + excluded rep leaked: {}",
+        report.render()
+    );
+
+    // A retired catalog entry shows up as Retired (tombstone beats
+    // absence, §1.8) — never Missing.
+    serious_tavern::items::retire_catalog_item(&store, &id("item.catalog.iron"), "melted down")
+        .expect("retire catalog item");
+    let report = dangling_report(&store).expect("report");
+    let status = report
+        .entries
+        .iter()
+        .find(|e| e.id.as_str() == "item.catalog.iron")
+        .map(|e| e.status);
+    assert_eq!(
+        status,
+        Some(RefStatus::Retired),
+        "retired stock ref misclassified: {:?}",
+        report.render()
+    );
+    // rep.* still never appears.
+    assert!(
+        !report
+            .entries
+            .iter()
+            .any(|e| e.id.as_str().starts_with("rep.")),
+        "rep refs leaked: {}",
+        report.render()
+    );
 }
 
 // --- update/retire guards (D4: changed-field gates re-run BEFORE the

@@ -542,8 +542,12 @@ fn history_no_second_log() {
         "(day, scope, type) recall index present"
     );
 
-    // Table census: no side table named like a second log/history store
-    // (engine-internal tables excluded).
+    // Table census: no side table named like a second log/history
+    // store (engine-internal tables excluded). "log" is matched as an
+    // underscore-delimited word, NOT a bare substring — `item_catalog`
+    // (T5) contains "cata-LOG" but is a definition table, not a log;
+    // a genuine second log store would be named `*_log`/`log_*`-style
+    // or contain `history`.
     let all_tables = tables(store);
     let suspicious: Vec<&String> = all_tables
         .iter()
@@ -551,7 +555,7 @@ fn history_no_second_log() {
             let lower = name.to_lowercase();
             !lower.starts_with("dolt")
                 && !lower.starts_with("sqlite")
-                && (lower.contains("log") || lower.contains("history"))
+                && (lower.contains("_log") || lower.starts_with("log") || lower.contains("history"))
         })
         .collect();
     assert!(

@@ -194,16 +194,31 @@ fn event_live(store: &Store, id: &EntityId) -> Result<bool, OrgError> {
     Ok(!rows.is_empty())
 }
 
+/// Whether an `item.catalog.*` ref resolves to a LIVE `item_catalog`
+/// row (cohesion stock gate; task 0007-T5 seam flip — stock is
+/// catalog-only, owned rows never satisfy a stock ref). Private
+/// per-module copy of the items-module existence check (characters/
+/// edges/orgs precedent: modules own their ref resolution).
+fn catalog_live(store: &Store, id: &EntityId) -> Result<bool, OrgError> {
+    let rows = store.query(
+        "SELECT catalog_id FROM item_catalog WHERE catalog_id = ?",
+        &[Value::Text(id.as_str().to_string())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// Pass-1 id set for the two-pass report (§1.2; characters
 /// `live_ref_ids` precedent — duplicated per-module rather than shared,
 /// the T3 review verdict): character ids ∪ edge ids ∪ event ids ∪
-/// scope-instance ids. UNION RATIONALE (D2): org refs point at chars
-/// (membership/structure), edges (cohesion conflicts), events
-/// (pressure), and scope instances (scope_ref + pressure scopes);
-/// over-inclusion is safe because ids are domain-qualified (§1.2) — an
-/// extra domain in the union can never shadow a ref it does not own.
-/// Duplicate ids are impossible (PKs) — `index_ids` would name one as
-/// a data bug.
+/// scope-instance ids ∪ item-catalog ids (task 0007-T5 seam flip —
+/// stock refs resolve against the catalog; owned ids are EXCLUDED,
+/// stock is catalog-only). UNION RATIONALE (D2): org refs point at
+/// chars (membership/structure), edges (cohesion conflicts), events
+/// (pressure), scope instances (scope_ref + pressure scopes), and item
+/// catalog entries (cohesion stock); over-inclusion is safe because ids
+/// are domain-qualified (§1.2) — an extra domain in the union can never
+/// shadow a ref it does not own. Duplicate ids are impossible (PKs) —
+/// `index_ids` would name one as a data bug.
 fn live_ref_ids(store: &Store) -> Result<IdIndex, OrgError> {
     let mut ids: Vec<EntityId> = Vec::new();
     for row in store.query("SELECT id FROM characters ORDER BY id", &[])? {
@@ -220,6 +235,12 @@ fn live_ref_ids(store: &Store) -> Result<IdIndex, OrgError> {
         &[],
     )? {
         ids.push(parse_id(&text(&row, 0, "instance_id")?)?);
+    }
+    for row in store.query(
+        "SELECT catalog_id FROM item_catalog ORDER BY catalog_id",
+        &[],
+    )? {
+        ids.push(parse_id(&text(&row, 0, "catalog_id")?)?);
     }
     Ok(ids::index_ids(ids.iter())?)
 }
@@ -296,9 +317,13 @@ fn validate_structure(
 }
 
 /// Gate the cohesion inputs blob (§4.3/D3):
-/// * `stock` — `item.catalog.*` refs GRAMMAR-ONLY until T5 (items do
-///   not exist yet — sequencing note; T5 adds the existence gate) and
-///   `qty` integer ≥ 0 (integer-ness is type-enforced by `i64`).
+/// * `stock` — `item.catalog.*` refs EXISTENCE-GATED vs the
+///   `item_catalog` table (task 0007-T5 seam flip; catalog-only —
+///   owned rows never satisfy a stock ref) and `qty` integer ≥ 0
+///   (integer-ness is type-enforced by `i64`). Gate order inside the
+///   loop is grammar → qty → live-row: the grammar and qty gates keep
+///   firing first, so the T4 negative-qty/grammar refusals are
+///   unchanged (minimal blast radius).
 /// * `conflicts` — EXISTENCE-GATED vs the edges table; NO kind check
 ///   (discord/hostility filtering is consumer-side; kind is data).
 ///   Membership-conformance ("among member chars") is deliberately NOT
@@ -326,6 +351,15 @@ fn validate_cohesion_inputs(
         if item.qty < 0 {
             return Err(OrgError::BadStockQty {
                 raw: item.qty.to_string(),
+            });
+        }
+        // Existence gate LAST (T5 flip): grammar/qty refusals above
+        // fire first — the T4 test suite's neg-qty case (a well-formed
+        // ref + negative qty) must keep its named error unchanged.
+        if !catalog_live(store, &item.item_ref)? {
+            return Err(OrgError::UnknownStockRef {
+                id: id.as_str().to_string(),
+                stock_ref: item.item_ref.as_str().to_string(),
             });
         }
     }
@@ -710,12 +744,13 @@ pub fn retire_org(store: &Store, id: &EntityId, reason: &str) -> Result<(), OrgE
 /// `dangling_report` precedents): for every org row, refs =
 /// `scope_ref` anchor + membership char refs + structure leadership and
 /// office char refs + cohesion conflict edge refs + cohesion pressure
-/// event and scope refs; resolved against the union live id set (chars ∪
-/// edges ∪ events ∪ scope instances — [`live_ref_ids`] rationale) and
-/// the tombstone index — retired ≠ missing
+/// event and scope refs + cohesion stock item refs (task 0007-T5 seam
+/// flip); resolved against the union live id set (chars ∪ edges ∪
+/// events ∪ scope instances ∪ item-catalog entries — [`live_ref_ids`]
+/// rationale) and the tombstone index — retired ≠ missing
 /// ([`crate::ids::find_dangling`]). EXCLUDED (D2/D3, recorded so the
-/// exclusion is deliberate): `item.catalog.*` stock refs (grammar-only
-/// until T5) and `rep.*` refs (seam until 0008).
+/// exclusion is deliberate): `rep.*` refs (grammar-only seam until
+/// 0008 — no table to resolve against).
 pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, OrgError> {
     let live = live_ref_ids(store)?;
     let mut refs: Vec<EntityId> = Vec::new();
@@ -738,6 +773,10 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, OrgE
         refs.extend(inputs.conflicts.iter().cloned());
         refs.extend(inputs.pressure.events.iter().cloned());
         refs.extend(inputs.pressure.scopes.iter().cloned());
+        // Stock refs enter the report since T5 (write-gated to live
+        // catalog rows at create/update; a retired catalog entry shows
+        // up here as Retired, never Missing).
+        refs.extend(inputs.stock.iter().map(|stock| stock.item_ref.clone()));
     }
     let tombstoned = tombstone::index(store).map_err(|e| match e {
         crate::tombstone::TombstoneError::Store(e) => OrgError::Store(e),

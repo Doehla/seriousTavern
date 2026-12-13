@@ -97,6 +97,22 @@ fn day(n: i64) -> Date {
     Date::try_from_day_number(n).expect("valid day number")
 }
 
+/// Seed one live catalog entry (task 0007-T5 seam flip: item-domain
+/// resource reqs must name a LIVE `item_catalog` row).
+fn seed_catalog_item(store: &Store, id: &str) {
+    serious_tavern::items::create_catalog_item(
+        store,
+        &EntityId::parse(id).expect("valid item id"),
+        serious_tavern::items::Provenance::Campaign,
+        "Torch",
+        "A pitch-soaked torch.",
+        "adventuring",
+        None,
+        &json!({}),
+    )
+    .expect("seed catalog item");
+}
+
 /// Canonical event record builder (mirrors events.rs): proposed,
 /// player-facing, anchored at `scope.region.theland`.
 fn ev(id: &str, scheduled: i64) -> EventRecord {
@@ -338,13 +354,16 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
     let tmp = TempStore::new("schedule");
     let store = tmp.create();
     scope_fixture(&store);
+    // T5 seam flip: item-domain resource reqs resolve against live
+    // catalog rows — seed the ref before creating the event.
+    seed_catalog_item(&store, "item.catalog.torch");
 
     let mut e = ev("event.main.feast", 3);
     e.window_start = Some(day(2));
     e.window_end = Some(day(4));
     e.prereqs = vec![EntityId::parse("pred.check.attack-roll").expect("prereq")];
     e.resource_reqs = vec![serious_tavern::store::ResourceReq {
-        id: EntityId::parse("item.main.torch").expect("resource ref"),
+        id: EntityId::parse("item.catalog.torch").expect("resource ref"),
         qty: Some(2),
     }];
     create_event(&store, &e).expect("create event");
@@ -373,7 +392,7 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
     assert_eq!(rec0["prereqs"], json!(["pred.check.attack-roll"]));
     assert_eq!(
         rec0["resource_reqs"],
-        json!([{ "id": "item.main.torch", "qty": 2 }])
+        json!([{ "id": "item.catalog.torch", "qty": 2 }])
     );
 
     // By range: both events (days 2..=9); scope filter is client-side.

@@ -28,17 +28,17 @@
 //!   list, not a set. Leadership ⊆ membership is NOT gated (leadership
 //!   may precede membership formalization).
 //! * **Cohesion inputs are stored, not computed** (§4.3/D3; computation
-//!   is simulation-side §7): `stock` refs grammar-only until T5 (qty
-//!   gated now), `conflicts` existence-gated vs edges (NO kind check —
-//!   kind is data), `pressure` events/scopes existence-gated, `rep`
-//!   grammar-only seam until 0008. `cohesion_level` is free text,
-//!   required non-empty.
+//!   is simulation-side §7): `stock` refs existence-gated vs the item
+//!   catalog since T5 (qty gated at T4), `conflicts` existence-gated vs
+//!   edges (NO kind check — kind is data), `pressure` events/scopes
+//!   existence-gated, `rep` grammar-only seam until 0008.
+//!   `cohesion_level` is free text, required non-empty.
 //! * **Edges may reference orgs as endpoints** (D2): the `edges`
 //!   create path write-gates `org.*` endpoints to LIVE org rows; org
 //!   refs join the edges dangling-report union (endpoints; witnesses
 //!   stay char-only). Org's OWN dangling report resolves refs against
-//!   chars ∪ edges ∪ events ∪ scope instances, EXCLUDING item.catalog
-//!   stock refs (grammar-only until T5) and rep refs (seam until 0008).
+//!   chars ∪ edges ∪ events ∪ scope instances ∪ item-catalog entries
+//!   (T5 flip), EXCLUDING rep refs (grammar-only seam until 0008).
 
 mod dal;
 mod error;

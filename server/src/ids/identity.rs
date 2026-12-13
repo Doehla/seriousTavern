@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use super::errors::{IdError, MalformedReason};
 
 // --- identity -------------------------------------------------------------
@@ -69,6 +71,28 @@ impl EntityId {
 impl fmt::Display for EntityId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+// --- serde impl (§1.2 ids travel as JSON strings; NIT-1 relocation from
+// orgs/types.rs — the type's natural home; T5 is the second consumer) ---
+
+/// `EntityId` serializes as its canonical string form; deserialization
+/// re-runs the §1.2 grammar (a malformed stored id refuses loudly via
+/// the caller's named error, never silently defaults). The impl lives
+/// with the type so every module with typed serde blobs (orgs
+/// structure/cohesion blobs, items) gets it for free — additive, no
+/// per-module impl needed.
+impl Serialize for EntityId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for EntityId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        EntityId::parse(&raw).map_err(serde::de::Error::custom)
     }
 }
 

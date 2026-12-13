@@ -14,6 +14,7 @@ pub mod flow;
 pub mod game;
 pub mod health;
 pub mod ids;
+pub mod items;
 pub mod llm;
 pub mod mcp;
 pub mod migrations;

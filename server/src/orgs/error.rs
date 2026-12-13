@@ -65,11 +65,16 @@ pub enum OrgError {
     /// also the corrupt-row refusal for the stored column.
     BadCohesionInputs { raw: String },
     /// A cohesion stock ref is not an `item.catalog.*` id (§4.3/D3;
-    /// grammar-only until T5 — the existence gate lands with items).
+    /// grammar gate — the existence gate lands as `UnknownStockRef`
+    /// since T5).
     BadStockRef { raw: String },
     /// A cohesion stock `qty` is negative (§4.3/D3: integer ≥ 0 gated
     /// at T4; integer-ness is type-enforced).
     BadStockQty { raw: String },
+    /// A cohesion stock ref does not resolve to a LIVE `item_catalog`
+    /// row (§4.3/D3; existence-gated vs the items module since T5 —
+    /// stock is catalog-only, owned rows never satisfy a stock ref).
+    UnknownStockRef { id: String, stock_ref: String },
     /// A cohesion rep-seam ref is not a `rep.*` id (§4.3/D3: grammar
     /// -only seam until 0008 — no existence gate by design).
     BadRepRef { raw: String },
@@ -157,6 +162,11 @@ impl fmt::Display for OrgError {
                     "invalid cohesion stock qty `{raw}`: expected an integer >= 0"
                 )
             }
+            Self::UnknownStockRef { id, stock_ref } => write!(
+                f,
+                "org `{id}` cohesion stock `{stock_ref}` does not resolve to a live \
+                 item catalog entry"
+            ),
             Self::BadRepRef { raw } => {
                 write!(f, "invalid cohesion rep ref `{raw}`: expected a `rep.*` id")
             }

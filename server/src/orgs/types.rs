@@ -7,30 +7,13 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 use crate::ids::EntityId;
 use crate::visibility::Visibility;
 
-// --- serde impl for EntityId (§1.2 ids travel as JSON strings) ------------------
-
-/// `EntityId` serializes as its canonical string form; deserialization
-/// re-runs the §1.2 grammar (a malformed stored id refuses loudly via
-/// the caller's named error, never silently defaults). Impl lives here
-/// (same crate as the type) so the orgs blobs can be typed structs with
-/// serde — additive, no ids-module change.
-impl Serialize for EntityId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for EntityId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = String::deserialize(deserializer)?;
-        EntityId::parse(&raw).map_err(serde::de::Error::custom)
-    }
-}
+// NOTE: the crate-wide `EntityId` serde impl (NIT-1) now lives in
+// `crate::ids::identity` — the type's natural home (T5 relocation).
 
 // --- enums (bare lowercase TEXT in storage; parse/as_str helpers) ------------
 
@@ -73,13 +56,14 @@ impl Provenance {
 // --- typed blobs (structure / cohesion_inputs; §4.3/D3) --------------------------
 
 /// One stock entry of [`CohesionInputs`]: an `item.catalog.*` ref + a
-/// quantity. The ref is GRAMMAR-ONLY until T5 (items do not exist yet —
-/// task 0007 sequencing note; T5 adds the existence gate). `qty` is an
-/// integer ≥ 0 (write-gated at T4).
+/// quantity. The ref is write-gated to a LIVE `item_catalog` row since
+/// T5 (prefix + existence; the T4 grammar-only seam flipped with the
+/// items module). `qty` is an integer ≥ 0 (write-gated at T4).
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct StockItem {
     /// The stocked item ref (JSON key `ref` — a Rust keyword, hence the
-    /// rename); `item.catalog.*` by write gate until T5.
+    /// rename); `item.catalog.*` prefix + LIVE catalog row by write
+    /// gate (since T5).
     #[serde(rename = "ref")]
     pub item_ref: EntityId,
     /// Stock quantity (integer ≥ 0, write-gated).
@@ -106,8 +90,8 @@ pub struct CohesionPressure {
 /// (§3.2/§4.1) are read from character stat state at compute time.
 ///
 /// Gate tiering per field (D3):
-/// * `stock` — `item.catalog.*` refs GRAMMAR-ONLY until T5 (existence
-///   gate lands with items); `qty` integer ≥ 0 gated NOW.
+/// * `stock` — `item.catalog.*` refs EXISTENCE-GATED vs the
+///   `item_catalog` table (since T5); `qty` integer ≥ 0 gated at T4.
 /// * `conflicts` — `rel.edge.*` refs, EXISTENCE-GATED vs the edges
 ///   table. NO kind check (discord/hostility filtering is consumer-side;
 ///   kind is data). Membership-conformance ("among member chars") is
@@ -122,7 +106,8 @@ pub struct CohesionPressure {
 ///   gate, and rep refs are EXCLUDED from the dangling report.
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct CohesionInputs {
-    /// Stocked goods (see struct docs; grammar-only ref until T5).
+    /// Stocked goods (see struct docs; existence-gated vs the item
+    /// catalog since T5).
     #[serde(default)]
     pub stock: Vec<StockItem>,
     /// Conflicting-edge refs (`rel.edge.*`; existence-gated).
