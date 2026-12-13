@@ -9,6 +9,7 @@ pub mod characters;
 pub mod chronicle;
 pub mod cli;
 pub mod config;
+pub mod edges;
 pub mod flow;
 pub mod game;
 pub mod health;

@@ -9,6 +9,7 @@ use super::lore::LoreError;
 use super::scope::ScopeError;
 use crate::calendar::CalendarStateError;
 use crate::characters::CharacterError;
+use crate::edges::EdgeError;
 use crate::rules::RulesError;
 use crate::store::event::EventError;
 
@@ -59,6 +60,13 @@ pub enum StoreError {
     /// (task 0007-T2). Boxed for the same cycle reason as
     /// Rules/Events/Calendar.
     Character(Box<CharacterError>),
+    /// Relationship-edge failure (§4.2): named variants for malformed
+    /// ids/bad domain/bad kind segment/bad endpoint/unknown endpoint/
+    /// bad kind grammar/bad visibility/duplicate edges/unknown edges/
+    /// no-change updates/bad scope refs/unknown scope instances/bad
+    /// belief refs/invalid witness lists (task 0007-T3). Boxed for the
+    /// same cycle reason as Rules/Events/Calendar/Character.
+    Edge(Box<EdgeError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -90,6 +98,7 @@ impl fmt::Display for StoreError {
             StoreError::Events(e) => write!(f, "event error: {e}"),
             StoreError::Calendar(e) => write!(f, "calendar error: {e}"),
             StoreError::Character(e) => write!(f, "character error: {e}"),
+            StoreError::Edge(e) => write!(f, "edge error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -140,5 +149,11 @@ impl From<CalendarStateError> for StoreError {
 impl From<CharacterError> for StoreError {
     fn from(e: CharacterError) -> Self {
         StoreError::Character(Box::new(e))
+    }
+}
+
+impl From<EdgeError> for StoreError {
+    fn from(e: EdgeError) -> Self {
+        StoreError::Edge(Box::new(e))
     }
 }
