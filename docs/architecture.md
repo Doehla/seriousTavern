@@ -45,7 +45,16 @@ process, see [workflow.md](workflow.md).
   apply, `campaign/story_materialize.rs`), domain set 16→19, and the
   §3.7 expressiveness test suite (`server/tests/expressiveness.rs`) —
   T1–T12 shipped, including the calendar + rules MCP query paths
-  (T11/T12).
+  (T11/T12). Task 0007 (2026-12-13, shipped) lands Phase 3 §4 —
+  Entities: character/edge/org/item tables + asset assignment columns
+  in the shared store with free-function DALs (`characters/`, `edges/`,
+  `orgs/`, `items/`), pack loader extension (content files 5→8:
+  baseline characters/orgs/items), creation-time materialization of
+  §4 baseline content (items→chars→orgs, Baseline provenance), the
+  §4.7 expressiveness suite
+  (`server/tests/expressiveness_entities.rs`), and the §8.3 R-class
+  entity MCP read paths (`char_query`, `edge_query`, `org_query`,
+  `inventory_query` + `tracker_read` resolution) — T1–T10 shipped.
 
 ## Decisions
 
@@ -265,24 +274,30 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   it applies changes at the end of the loop via the §9 pipeline (user
   clarification). Query paths now exist where the domain state has
   landed: the calendar MCP serves the 4 §8.3 calendar/event tools; the
-  rules MCP serves `rule_fetch_applicable` (store query via the rules
-  module) while `tracker_read` stays a named deferral to Phase 3/4
-  character stat state (§4.1, clarification 2026-12-12); the lore MCP
-  stays catalog-only. The seam (fetch-tool shape, registry, one
+  rules MCP serves `rule_fetch_applicable` and delegates `tracker_read`
+  to the character MCP seam (resolution landed 0007-T10: the name keeps
+  its Rules & checks catalog position; the query reads character stat
+  state per the 2026-12-12 user clarification); the lore MCP stays
+  catalog-only; the entity MCPs (`mcp/{characters,edges,orgs,items}/`)
+  serve the §8.3 R-class entity tools (0007-T10) — W-class names stay
+  excluded to the Phase 5+ pipeline consumer, documented only as
+  "NOT here:" comments. The seam (fetch-tool shape, registry, one
   subdirectory per MCP) was extended additively — query dispatch plus
   named error variants (`QueryHandler`, `McpError::InvalidArgs/Query`)
   — with zero public-API removals. No protocol transport yet.
 
 - **2026-12-12 — Game content packs + materialize-at-creation; §3 data
   in the shared campaign store** (task 0006). A game directory (manifest
-  + five content files: rules, calendar structure, lore, events, scope)
+  + content files — rules, calendar structure, lore, events, scope,
+  plus characters/orgs/items added by 0007)
   is the per-game content source, read ONCE at story creation by a thin
   loader (`game/`) — the database is the runtime system of record, so
   creation materializes the selected pack into the story's store (pack →
   branch → validate → apply) and stories stay self-contained saves (no
   runtime reads of the game directory). The pack format REQUIRES all
-  five known content files listed in the manifest inventory (a game with
-  no events ships an empty `events.json`); unlisted known files are
+  eight known content files listed in the manifest inventory (a game
+  with no events ships an empty `events.json`; 0007 added
+  characters/orgs/items the same way); unlisted known files are
   named authoring errors, extra on-disk files are ignored (T8). §3
   tables (lore, scope kinds/instances, rule modules/entries, cal.*
   declarations, events) join the chronicle's DoltLite store rather than a
@@ -304,6 +319,46 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   `story.rs`: creation flow and content materialization are separate
   concerns (module-layout guideline).
 
+- **2026-12-13 — Phase 3 §4 entities in the shared store; baseline
+  layering; `tracker_read` resolution** (task 0007). §4 data joins the
+  one DoltLite store (0006 rationale): `characters` (§4.1 field groups
+  incl. visibility-tagged secrets; stat state keyed by `rule.tracker.*`
+  IDs), `rel.edge` (typed/dated edges w/ strength + evolution series,
+  believed-by + `belief.*` seam only, retire → tombstone, recursive-CTE
+  traversal — derived views are queries, never stored copies), `orgs`
+  (ordered-membership JSON, never positional; cohesion inputs stored +
+  free-text `cohesion_level` campaign state — the computation stays
+  simulation-side §7), `item_catalog` (immutable baseline,
+  ImmutableBaseline-guarded) + `item_owned` (qty/location mutable;
+  catalog_ref/owner immutable — transfer is a chronicle event; location
+  IS `scope_ref` §3.3; no visibility on items). Assets (§4.5–4.6): no
+  index table — content-addressing IS the index; avatar/portrait refs
+  are 64-char lowercase-hex sha256, voice refs a JSON array; three
+  columns appended LAST on `characters` via the first ALTER migration
+  (PRAGMA-guarded; backfills '[]' for `voice_refs`, avatar/portrait
+  NULL); a revisit trigger is recorded for
+  Phase 5+ writers. `rel` domain registered 19→20 (§1.2
+  extensibility). Baseline layering: new pack content files
+  (characters/orgs/items.json; CONTENT_FILES 5→8 append-last; typed
+  recs; cross-file refs reported, never fatal) materialize at creation
+  in MANDATORY order items→chars→orgs (store existence gates) with
+  `Provenance::Baseline` on every row; NO new manifest rows — §1.8
+  `story.branch_point`/`game_hash` already record provenance
+  (supersedes the ticket's "manifest provenance rows" wording). Org
+  wire rulings: visibility defaults "player" (Gm < Player so
+  GM-visible; wire has no org visibility field), no body column
+  (pack `OrgRec.body` dropped, §4.3-consistent). `tracker_read`
+  resolution (user ruling 2026-12-12): character lookup keyed by
+  tracker IDs — catalog name stays under Rules & checks, implementation
+  hosted in `mcp/characters::query_tracker_read`, delegated from the
+  rules dispatch arm; semantics: parse → char exists → tracker_id
+  must be a LIVE `rule.tracker.*` catalog entry → stats value; missing
+  key is a fail-loud named error. `char_query`'s audience seam filters
+  LIVE (the pre-existing DAL `filter_secrets` already filters
+  `body.secrets` per audience — code-faithful over spec-literal;
+  narrows 0008's wiring scope). Residual report-only: `BadAssetRef`
+  field naming skew ("avatar" vs column `avatar_ref`, T6-era).
+
 ## Open questions
 
 - DoltLite commit hashes are **salted, not content-deterministic**: two
@@ -320,4 +375,11 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   the static tier to baseline origin + GM-directed proposals. When the
   §1.1 proposal machinery / provenance lands, promotion must be gated
   (proposal path or provenance column) (task 0006-T9 follow-up MINOR-1).
+- 0007-T2 review deferrals: `list_characters` fetches each row's
+  baseline archetype references individually (N+1) — batch when it
+  matters; health/condition cell error-naming refinement deferred
+  pending a consumer that needs the finer taxonomy.
+- Edge depth-order test fixture: id ordering coincides with depth
+  ordering, so the pin catches reversal but cannot distinguish
+  depth-order from id-order (0007-T10 OBS-1; strengthening optional).
   (New questions land here.)

@@ -1922,8 +1922,9 @@ contract; R entries state the query surface they read.
       `rule.tracker.*` IDs (§3.2, §4.1). *(Clarification 2026-12-12,
       user-confirmed: the values are §4.1 character state, so this is a
       character lookup keyed by tracker IDs, not a rules-domain query.
-      It lands with character stat state (Phase 3/4), not the rules
-      module.)*
+      Landed 2026-12-13 (task 0007-T10): the catalog name stays under
+      Rules & checks, but the query is served by the character MCP seam
+      reading character stat state — the named deferral is gone.)*
     - `tracker_update` — W — propose a tracked-stat change; apply:
       code-owned stat state update + chronicle event (§3.2).
 - **Lore (§3.1).**
