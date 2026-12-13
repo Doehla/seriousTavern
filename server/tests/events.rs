@@ -490,9 +490,10 @@ fn event_history_is_served_by_the_chronicle_index() {
     let found = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: Some(5),
-            scope: Some("town"),
-            rtype: Some("events"),
+            scope: Some("town".to_string()),
+            rtype: Some("events".to_string()),
             visibility: None,
         },
         None,

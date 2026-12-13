@@ -111,6 +111,7 @@ fn append_then_query_by_day_scope_type() {
     let all = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
             scope: None,
             rtype: None,
@@ -133,6 +134,7 @@ fn append_then_query_by_day_scope_type() {
     let day1 = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: Some(1),
             scope: None,
             rtype: None,
@@ -145,8 +147,9 @@ fn append_then_query_by_day_scope_type() {
     let town = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
-            scope: Some("town"),
+            scope: Some("town".to_string()),
             rtype: None,
             visibility: None,
         },
@@ -157,9 +160,10 @@ fn append_then_query_by_day_scope_type() {
     let combo = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: Some(1),
-            scope: Some("town"),
-            rtype: Some("greet"),
+            scope: Some("town".to_string()),
+            rtype: Some("greet".to_string()),
             visibility: None,
         },
         None,
@@ -171,6 +175,7 @@ fn append_then_query_by_day_scope_type() {
     let capped = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
             scope: None,
             rtype: None,
@@ -228,6 +233,7 @@ fn append_effect_roundtrip_through_executor() {
     let rows = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
             scope: None,
             rtype: None,
@@ -499,6 +505,7 @@ fn player_audience_excludes_gm_records_gm_audience_sees_all() {
     let to_player = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
             scope: None,
             rtype: None,
@@ -512,6 +519,7 @@ fn player_audience_excludes_gm_records_gm_audience_sees_all() {
     let to_gm = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
             scope: None,
             rtype: None,
@@ -529,6 +537,7 @@ fn player_audience_excludes_gm_records_gm_audience_sees_all() {
     let unfiltered = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
             scope: None,
             rtype: None,
@@ -564,6 +573,7 @@ fn visibility_tags_round_trip_through_store() {
     let rows = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
             scope: None,
             rtype: None,
@@ -614,6 +624,7 @@ fn predicate_matches_query_filter() {
     let all = chronicle::query(
         &store,
         &RecordFilter {
+            day_range: None,
             day: None,
             scope: None,
             rtype: None,
@@ -626,6 +637,7 @@ fn predicate_matches_query_filter() {
         let rows = chronicle::query(
             &store,
             &RecordFilter {
+                day_range: None,
                 day: None,
                 scope: None,
                 rtype: None,
@@ -679,6 +691,7 @@ fn unknown_visibility_text_is_a_strict_read_error() {
         chronicle::query(
             &store,
             &RecordFilter {
+                day_range: None,
                 day: None,
                 scope: None,
                 rtype: None,

@@ -39,4 +39,4 @@ pub use state::{
     schedule_event, unschedule_event, validate_manifest_selection,
 };
 pub use structure::{CalendarStructure, EpochDecl, FestivalDecl, MonthDecl};
-pub use surface::CalendarSurface;
+pub use surface::{CalendarSurface, DeclaredCalendar};

@@ -33,5 +33,5 @@ pub use bootstrap::{
 };
 pub use creation::CreationInput;
 pub use errors::{CampaignError, sha256_hex};
-pub use manifest::manifest_get;
+pub use manifest::{manifest_get, set_manifest};
 pub use story::{CREATION_PASS_ID, CreatedStory, create_story};

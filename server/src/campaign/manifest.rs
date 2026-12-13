@@ -25,7 +25,7 @@ pub fn manifest_get(store: &Store, key: &str) -> Result<Option<String>, Campaign
     }
 }
 
-pub(super) fn set_manifest(store: &Store, key: &str, value: &str) -> Result<(), CampaignError> {
+pub fn set_manifest(store: &Store, key: &str, value: &str) -> Result<(), CampaignError> {
     store
         .query(
             "INSERT OR REPLACE INTO manifest (key, value) VALUES (?, ?)",

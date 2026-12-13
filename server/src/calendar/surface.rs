@@ -218,3 +218,31 @@ fn weekday_name(structure: &CalendarStructure, date: Date) -> Result<&str, Calen
             fault: super::errors::StructureFault::WeekLengthMismatch,
         })
 }
+
+// --- declared calendars --------------------------------------------------------------
+
+/// Data-only [`CalendarSurface`] impl bound to a declared
+/// [`CalendarStructure`] (§3.4: "declared as data, not hard-coded"; the
+/// trait's default methods derive every capability from the structure, so
+/// a fantasy calendar needs no new code — only a new declaration).
+///
+/// This is the runtime-binding seam: the manifest-chosen calendar module
+/// (§3.4) resolves to a stored declaration, and this wrapper makes it a
+/// surface consumers can call.
+#[derive(Debug, Clone)]
+pub struct DeclaredCalendar {
+    structure: CalendarStructure,
+}
+
+impl DeclaredCalendar {
+    /// Bind a surface to a declared structure.
+    pub fn new(structure: CalendarStructure) -> Self {
+        Self { structure }
+    }
+}
+
+impl CalendarSurface for DeclaredCalendar {
+    fn structure(&self) -> &CalendarStructure {
+        &self.structure
+    }
+}

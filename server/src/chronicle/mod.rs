@@ -46,7 +46,7 @@ pub use crate::visibility::Visibility;
 pub use append::{append, append_effect};
 pub use error::ChronicleError;
 pub use filter::RecordFilter;
-pub use provenance::Provenance;
+pub use provenance::{Provenance, provenance_to_text};
 pub use query::{history, query};
 pub use rebuild::{RebuildReport, divergent_range, rebuild};
 pub use record::ChronicleRecord;

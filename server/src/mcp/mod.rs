@@ -7,16 +7,23 @@
 //! path is NOT MCP: it applies changes at the end of the loop via the
 //! §9 pipeline.
 //!
-//! Structure only for now: the common tool seam (tool shape, registry,
-//! named error) plus one subdirectory per MCP. No protocol transport,
-//! and no tool implementations — the domain state the tools query does
-//! not exist in code yet (game_system.md §3 is design-complete,
-//! unimplemented).
+//! Structure for now: the common tool seam (tool shape, registry, named
+//! error) plus one subdirectory per MCP. No protocol transport yet; the
+//! calendar MCP carries a query path (§8.3 read tools over store state)
+//! via [`QueryHandler`]; the lore MCP is still catalog-only.
 
 pub mod calendar;
 pub mod lore;
 
 use std::fmt;
+
+use crate::store::Store;
+
+/// The seam's query shape (§8.2 READ/QUERY class): a pure read taking the
+/// store and the tool's JSON args, returning JSON. Fn pointer (not
+/// closure) — handlers stay stateless and deterministic; the future
+/// transport owns sessions, handlers own queries.
+pub type QueryHandler = fn(&Store, &serde_json::Value) -> Result<serde_json::Value, McpError>;
 
 /// A fetch tool exposed through MCP.
 ///
@@ -36,6 +43,11 @@ pub struct FetchTool {
 pub enum McpError {
     /// The named tool is not registered.
     UnknownTool { name: String },
+    /// Args missing, wrong-typed, or out of range for the named tool.
+    InvalidArgs { tool: &'static str, message: String },
+    /// The query itself failed for the named tool: no state, not found,
+    /// or a store/domain error (message carries the domain error).
+    Query { tool: &'static str, message: String },
 }
 
 impl fmt::Display for McpError {
@@ -43,6 +55,12 @@ impl fmt::Display for McpError {
         match self {
             McpError::UnknownTool { name } => {
                 write!(f, "unknown MCP tool: {name}")
+            }
+            McpError::InvalidArgs { tool, message } => {
+                write!(f, "invalid args for MCP tool {tool}: {message}")
+            }
+            McpError::Query { tool, message } => {
+                write!(f, "MCP query {tool} failed: {message}")
             }
         }
     }

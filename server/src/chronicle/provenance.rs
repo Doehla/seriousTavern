@@ -34,7 +34,7 @@ impl Provenance {
 }
 
 /// TEXT form of a [`Provenance`] (matches the serde lowercase rename).
-pub(super) fn provenance_to_text(p: Provenance) -> &'static str {
+pub fn provenance_to_text(p: Provenance) -> &'static str {
     match p {
         Provenance::Observed => "observed",
         Provenance::Simulated => "simulated",

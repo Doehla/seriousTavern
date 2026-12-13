@@ -16,6 +16,7 @@ use serious_tavern::store::Store;
 
 fn empty_filter() -> RecordFilter {
     RecordFilter {
+        day_range: None,
         day: None,
         scope: None,
         rtype: None,
