@@ -69,6 +69,20 @@ pub enum CharacterError {
     /// non-`Option` parameter + `NOT NULL` DDL, non-emptiness at
     /// runtime — checked FIRST in the create validation chain).
     EmptyLabel { id: String },
+    /// An avatar/portrait assignment reference is not a valid content
+    /// hash (§4.5/§4.6): exactly 64 chars of lowercase hex (sha256).
+    /// `field` names the assignment field (`avatar`/`portrait`);
+    /// `raw` names the offending string verbatim (grammar-only
+    /// validation — no asset index table, T6 D2).
+    BadAssetRef { field: String, raw: String },
+    /// A `voice_refs` value violates the §4.6 grammar: not a JSON
+    /// array of content hashes, or an element that is not a string, or
+    /// a string that is not a valid 64-char lowercase hex hash. `raw`
+    /// names the first offending element verbatim (or the whole value
+    /// when it is not an array); `index` is the element's position
+    /// (`None` for the whole-value case). Also the corrupt-row refusal
+    /// for a stored `voice_refs` cell (T2 loud-row convention).
+    BadVoiceRefs { raw: String, index: Option<usize> },
 }
 
 impl fmt::Display for CharacterError {
@@ -137,6 +151,22 @@ impl fmt::Display for CharacterError {
             Self::EmptyLabel { id } => {
                 write!(f, "character `{id}`: label must not be empty")
             }
+            Self::BadAssetRef { field, raw } => write!(
+                f,
+                "invalid `{field}` asset reference `{raw}`: \
+                 expected a 64-char lowercase hex content hash"
+            ),
+            Self::BadVoiceRefs { raw, index } => match index {
+                Some(index) => write!(
+                    f,
+                    "invalid voice_refs element `{raw}` at index {index}: \
+                     expected a 64-char lowercase hex content hash"
+                ),
+                None => write!(
+                    f,
+                    "invalid voice_refs `{raw}`: expected a JSON array of content hashes"
+                ),
+            },
         }
     }
 }

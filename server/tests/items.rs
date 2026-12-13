@@ -108,6 +108,9 @@ fn seed_char(store: &Store, raw: &str, label: &str) -> EntityId {
         label,
         &json!({ "basics": { "name": label } }),
         &json!({}),
+        None,
+        None,
+        None,
     )
     .expect("seed character");
     cid

@@ -43,6 +43,14 @@
 //!   resolve to a live scope instance) and a load-time
 //!   [`dangling_report`] (two-pass: load all → resolve refs → report
 //!   unresolved, retired ≠ missing via [`crate::tombstone`]).
+//! * **Asset assignments are state** (§4.5–§4.6, task 0007-T6):
+//!   avatar/portrait/voice-sample assignments live on the character
+//!   record as bare content hashes (64-char lowercase hex sha256)
+//!   referencing files at the shared asset root — no second storage
+//!   mechanism for pixels/audio, no asset index table (grammar-only
+//!   validation; see [`dal`] module docs for the D2 rationale). They
+//!   enter NO dangling report: grammar-valid by construction, with no
+//!   retirement semantics for assets.
 
 mod dal;
 mod error;
@@ -50,7 +58,7 @@ mod types;
 
 pub use dal::{
     create_character, dangling_report, ensure_tables, get_character, list_characters,
-    retire_character, update_body_fields, update_state, update_stats,
+    retire_character, update_assets, update_body_fields, update_state, update_stats,
 };
 pub use error::CharacterError;
 pub use types::{CharacterRecord, Provenance};

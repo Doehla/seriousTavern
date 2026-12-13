@@ -4,17 +4,24 @@
 //! (references, not duplication — §1.1), the D4 immutability guard,
 //! retirement via tombstone (§1.8), and the two-pass dangling report
 //! (§1.2, retired ≠ missing). Every error path is a NAMED error.
+//!
+//! T6 (task 0007) adds the asset-assignment area (§4.5/§4.6): avatar/
+//! portrait/voice-sample assignments as content-hash references on the
+//! character record — round-trip, the `update_assets` field group,
+//! grammar-gate rejections, gate ordering, the pre-T6 column migration,
+//! and corrupt-row loudness.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use doltlite::Value;
+use doltlite::{Connection, Value};
 use serde_json::json;
 
 use serious_tavern::characters::{
-    CharacterError, Provenance, create_character, dangling_report, get_character, list_characters,
-    retire_character, update_body_fields, update_state, update_stats,
+    CharacterError, Provenance, create_character, dangling_report, ensure_tables, get_character,
+    list_characters, retire_character, update_assets, update_body_fields, update_state,
+    update_stats,
 };
 use serious_tavern::ids::{EntityId, RefStatus};
 use serious_tavern::rules::{Provenance as RuleProvenance, create_entry, create_module};
@@ -88,6 +95,9 @@ fn seed_archetype(store: &Store) -> EntityId {
             ]
         }),
         &json!({}),
+        None,
+        None,
+        None,
     )
     .expect("seed archetype");
     id
@@ -111,6 +121,9 @@ fn seed_campaign(store: &Store, archetype: &EntityId) -> EntityId {
             ]
         }),
         &json!({}),
+        None,
+        None,
+        None,
     )
     .expect("seed campaign");
     id
@@ -214,6 +227,9 @@ fn crud_round_trip_and_order_by_id() {
         "Hero",
         &body,
         &stats,
+        None,
+        None,
+        None,
     )
     .expect("create hero");
     // Created out of order to prove ORDER BY id determinism.
@@ -226,6 +242,9 @@ fn crud_round_trip_and_order_by_id() {
         "Zed",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     )
     .expect("create zed");
     create_character(
@@ -237,6 +256,9 @@ fn crud_round_trip_and_order_by_id() {
         "Arch",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     )
     .expect("create arch");
 
@@ -285,6 +307,9 @@ fn crud_round_trip_and_order_by_id() {
         "Hero",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::DuplicateCharacter { id }) => assert_eq!(id, hero.as_str()),
         other => panic!("expected DuplicateCharacter, got {other:?}"),
@@ -470,6 +495,9 @@ fn layering_composes_archetype_with_campaign_overrides() {
         "Solo",
         &json!({ "basics": { "name": "Solo" } }),
         &json!({}),
+        None,
+        None,
+        None,
     )
     .expect("solo");
     let solo_view = get_character(&store, &solo, None)
@@ -652,6 +680,9 @@ fn create_gates_reject_with_named_errors() {
         "",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::EmptyLabel { id }) => assert_eq!(id, "char.pc.nolabel"),
         other => panic!("expected EmptyLabel, got {other:?}"),
@@ -668,6 +699,9 @@ fn create_gates_reject_with_named_errors() {
         "X",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::BadDomain { raw }) => assert_eq!(raw, "npc.hero.one"),
         other => panic!("expected BadDomain, got {other:?}"),
@@ -683,6 +717,9 @@ fn create_gates_reject_with_named_errors() {
         "X",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::BadKind { .. }) => {}
         other => panic!("expected BadKind, got {other:?}"),
@@ -696,6 +733,9 @@ fn create_gates_reject_with_named_errors() {
         "X",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::BadKind { .. }) => {}
         other => panic!("expected BadKind (kind mismatch), got {other:?}"),
@@ -716,6 +756,9 @@ fn create_gates_reject_with_named_errors() {
             "X",
             &json!({}),
             &bad,
+            None,
+            None,
+            None,
         )
         .expect_err("stats gate");
         assert!(
@@ -737,6 +780,9 @@ fn create_gates_reject_with_named_errors() {
         "X",
         &json!({ "secrets": [ { "text": "t", "visibility": "everyone" } ] }),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::BadVisibility { raw }) => assert_eq!(raw, "everyone"),
         other => panic!("expected BadVisibility, got {other:?}"),
@@ -750,6 +796,9 @@ fn create_gates_reject_with_named_errors() {
         "X",
         &json!({ "secrets": "nope" }),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::InvalidSecrets { .. }) => {}
         other => panic!("expected InvalidSecrets, got {other:?}"),
@@ -765,6 +814,9 @@ fn create_gates_reject_with_named_errors() {
         "X",
         &json!([]),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::InvalidBody { .. }) => {}
         other => panic!("expected InvalidBody, got {other:?}"),
@@ -780,6 +832,9 @@ fn create_gates_reject_with_named_errors() {
         "X",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::UnknownArchetype { archetype_ref, .. }) => {
             assert_eq!(archetype_ref, "char.npc.nobody")
@@ -795,6 +850,9 @@ fn create_gates_reject_with_named_errors() {
         "X",
         &json!({}),
         &json!({}),
+        None,
+        None,
+        None,
     ) {
         Err(CharacterError::NonBaselineArchetype { archetype_ref, .. }) => {
             assert_eq!(archetype_ref, camp.as_str())
@@ -815,5 +873,757 @@ fn create_gates_reject_with_named_errors() {
     ) {
         Err(CharacterError::BadVisibility { .. }) => {}
         other => panic!("expected BadVisibility on patch, got {other:?}"),
+    }
+}
+
+// --- 7. T6 asset assignments (§4.5/§4.6) ----------------------------------------
+
+/// Valid content-hash fixtures: 64-char lowercase hex (sha256 shape).
+const HASH_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const HASH_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// Invalid-hash fixtures — each violates the §4.5 grammar differently
+/// (length short/long, case, alphabet).
+fn hash_too_short() -> String {
+    HASH_A[..63].to_string()
+}
+fn hash_too_long() -> String {
+    format!("{HASH_A}0")
+}
+fn hash_uppercase() -> String {
+    format!("A{}", &HASH_A[1..])
+}
+fn hash_non_hex() -> String {
+    "g".repeat(64)
+}
+
+#[test]
+fn asset_assignments_round_trip() {
+    let ts = TempStore::new("assets-roundtrip");
+    let store = ts.create();
+
+    // Campaign record WITH all three assignments: order + duplicates in
+    // voice_refs survive verbatim (§4.6: order preserved, dups allowed).
+    let hero = id("char.pc.hero");
+    create_character(
+        &store,
+        &hero,
+        "pc",
+        Provenance::Campaign,
+        None,
+        "Hero",
+        &json!({ "basics": { "name": "Hero" } }),
+        &json!({}),
+        Some(HASH_A),
+        Some(HASH_B),
+        Some(&json!([HASH_B, HASH_A, HASH_B])),
+    )
+    .expect("create hero with assets");
+    let record = get_character(&store, &hero, None)
+        .expect("get ok")
+        .expect("hero present");
+    assert_eq!(record.avatar_ref.as_deref(), Some(HASH_A));
+    assert_eq!(record.portrait_ref.as_deref(), Some(HASH_B));
+    assert_eq!(record.voice_refs, vec![HASH_B, HASH_A, HASH_B]);
+
+    // The list view carries the same fields (ORDER BY id determinism).
+    let listed = list_characters(&store, Some(Provenance::Campaign), None).expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, hero);
+    assert_eq!(listed[0].avatar_ref.as_deref(), Some(HASH_A));
+    assert_eq!(listed[0].portrait_ref.as_deref(), Some(HASH_B));
+    assert_eq!(listed[0].voice_refs, vec![HASH_B, HASH_A, HASH_B]);
+
+    // Baseline WITHOUT assignments: None/None/[] (storage defaults).
+    let arch = seed_archetype(&store);
+    let record = get_character(&store, &arch, None)
+        .expect("get ok")
+        .expect("archetype present");
+    assert_eq!(record.avatar_ref, None);
+    assert_eq!(record.portrait_ref, None);
+    assert_eq!(record.voice_refs, Vec::<String>::new());
+    // Storage-level pin: avatar/portrait cells are NULL, voice cell '[]'
+    // (the NOT NULL DEFAULT — None on create stores '[]', never NULL).
+    let rows = store
+        .query(
+            "SELECT avatar_ref, portrait_ref, voice_refs FROM characters WHERE id = ?",
+            &[Value::Text(arch.as_str().to_string())],
+        )
+        .expect("raw asset cells");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(
+        row.get(0).and_then(|v| v.as_str()).is_none(),
+        "avatar cell is NULL"
+    );
+    assert!(
+        row.get(1).and_then(|v| v.as_str()).is_none(),
+        "portrait cell is NULL"
+    );
+    assert_eq!(
+        row.get(2).and_then(|v| v.as_str()),
+        Some("[]"),
+        "voice cell defaults to '[]'"
+    );
+
+    // Explicit empty voice array == no samples; a partially-assigned
+    // record keeps the untouched fields at their defaults.
+    let partial = id("char.pc.partial");
+    create_character(
+        &store,
+        &partial,
+        "pc",
+        Provenance::Campaign,
+        None,
+        "Partial",
+        &json!({}),
+        &json!({}),
+        Some(HASH_A),
+        None,
+        Some(&json!([])),
+    )
+    .expect("create partial");
+    let record = get_character(&store, &partial, None)
+        .expect("get ok")
+        .expect("partial present");
+    assert_eq!(record.avatar_ref.as_deref(), Some(HASH_A));
+    assert_eq!(record.portrait_ref, None);
+    assert_eq!(record.voice_refs, Vec::<String>::new());
+
+    // Baseline created WITH assignments reads back identical (frozen
+    // packaging path — §4.1 layer 1 carries assets too).
+    let frozen = id("char.npc.frozen");
+    create_character(
+        &store,
+        &frozen,
+        "npc",
+        Provenance::Baseline,
+        None,
+        "Frozen",
+        &json!({}),
+        &json!({}),
+        Some(HASH_A),
+        Some(HASH_B),
+        Some(&json!([HASH_A])),
+    )
+    .expect("create baseline with assets");
+    let record = get_character(&store, &frozen, None)
+        .expect("get ok")
+        .expect("frozen present");
+    assert_eq!(record.avatar_ref.as_deref(), Some(HASH_A));
+    assert_eq!(record.portrait_ref.as_deref(), Some(HASH_B));
+    assert_eq!(record.voice_refs, vec![HASH_A]);
+}
+
+#[test]
+fn update_assets_patches_per_field_and_replaces_voice_wholesale() {
+    let ts = TempStore::new("assets-update");
+    let store = ts.create();
+    let hero = id("char.pc.hero");
+    create_character(
+        &store,
+        &hero,
+        "pc",
+        Provenance::Campaign,
+        None,
+        "Hero",
+        &json!({}),
+        &json!({}),
+        Some(HASH_A),
+        None,
+        Some(&json!([HASH_A])),
+    )
+    .expect("create hero");
+
+    // Per-field isolation: an avatar-only patch leaves portrait/voice alone.
+    update_assets(&store, &hero, Some(HASH_B), None, None).expect("avatar patch");
+    let record = get_character(&store, &hero, None)
+        .expect("get ok")
+        .expect("hero present");
+    assert_eq!(record.avatar_ref.as_deref(), Some(HASH_B));
+    assert_eq!(record.portrait_ref, None);
+    assert_eq!(record.voice_refs, vec![HASH_A]);
+
+    // Portrait patch likewise isolated.
+    update_assets(&store, &hero, None, Some(HASH_A), None).expect("portrait patch");
+    let record = get_character(&store, &hero, None)
+        .expect("get ok")
+        .expect("hero present");
+    assert_eq!(record.avatar_ref.as_deref(), Some(HASH_B));
+    assert_eq!(record.portrait_ref.as_deref(), Some(HASH_A));
+    assert_eq!(record.voice_refs, vec![HASH_A]);
+
+    // Voice patch REPLACES wholesale: old elements gone, order as passed.
+    update_assets(&store, &hero, None, None, Some(&json!([HASH_B]))).expect("voice patch");
+    let record = get_character(&store, &hero, None)
+        .expect("get ok")
+        .expect("hero present");
+    assert_eq!(record.voice_refs, vec![HASH_B], "old elements gone");
+    assert_eq!(record.avatar_ref.as_deref(), Some(HASH_B));
+
+    // All-None patch = no-op SUCCESS (not NoChange; record untouched).
+    update_assets(&store, &hero, None, None, None).expect("all-None no-op");
+    let record = get_character(&store, &hero, None)
+        .expect("get ok")
+        .expect("hero present");
+    assert_eq!(record.avatar_ref.as_deref(), Some(HASH_B));
+    assert_eq!(record.portrait_ref.as_deref(), Some(HASH_A));
+    assert_eq!(record.voice_refs, vec![HASH_B]);
+
+    // Unknown id refuses with the named error.
+    match update_assets(&store, &id("char.pc.nope"), Some(HASH_A), None, None) {
+        Err(CharacterError::UnknownCharacter { id }) => assert_eq!(id, "char.pc.nope"),
+        other => panic!("expected UnknownCharacter, got {other:?}"),
+    }
+
+    // Baseline rows are immutable (D4 guard covers the asset field group).
+    let arch = seed_archetype(&store);
+    match update_assets(&store, &arch, Some(HASH_A), None, None) {
+        Err(CharacterError::ImmutableBaseline { id }) => assert_eq!(id, arch.as_str()),
+        other => panic!("expected ImmutableBaseline, got {other:?}"),
+    }
+}
+
+#[test]
+fn asset_gates_reject_invalid_refs_at_create() {
+    let ts = TempStore::new("assets-create-gates");
+    let store = ts.create();
+
+    // One helper per rejected create: unique id, the three asset params.
+    let create_bad = |n: u8,
+                      avatar: Option<&str>,
+                      portrait: Option<&str>,
+                      voice: Option<&serde_json::Value>|
+     -> CharacterError {
+        create_character(
+            &store,
+            &id(&format!("char.pc.bad{n}")),
+            "pc",
+            Provenance::Campaign,
+            None,
+            "X",
+            &json!({}),
+            &json!({}),
+            avatar,
+            portrait,
+            voice,
+        )
+        .expect_err("asset gate refuses")
+    };
+
+    // Avatar grammar refusals — each NAMED, naming the raw verbatim.
+    let err = create_bad(1, Some(&hash_too_short()), None, None);
+    assert!(
+        err.to_string().contains(&hash_too_short()),
+        "Display names the offending raw string"
+    );
+    match err {
+        CharacterError::BadAssetRef { field, raw } => {
+            assert_eq!(field, "avatar");
+            assert_eq!(raw, hash_too_short());
+        }
+        other => panic!("expected BadAssetRef (63-char), got {other:?}"),
+    }
+
+    let err = create_bad(2, Some(&hash_too_long()), None, None);
+    match err {
+        CharacterError::BadAssetRef { field, raw } => {
+            assert_eq!(field, "avatar");
+            assert_eq!(raw, hash_too_long());
+        }
+        other => panic!("expected BadAssetRef (65-char), got {other:?}"),
+    }
+
+    let err = create_bad(3, Some(&hash_uppercase()), None, None);
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "avatar"),
+        other => panic!("expected BadAssetRef (uppercase), got {other:?}"),
+    }
+
+    let err = create_bad(4, Some(&hash_non_hex()), None, None);
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "avatar"),
+        other => panic!("expected BadAssetRef (non-hex), got {other:?}"),
+    }
+
+    let err = create_bad(5, Some(""), None, None);
+    match err {
+        CharacterError::BadAssetRef { field, raw } => {
+            assert_eq!(field, "avatar");
+            assert_eq!(raw, "");
+        }
+        other => panic!("expected BadAssetRef (empty), got {other:?}"),
+    }
+
+    let err = create_bad(6, None, Some(&hash_too_short()), None);
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "portrait"),
+        other => panic!("expected BadAssetRef (portrait), got {other:?}"),
+    }
+
+    // voice_refs grammar refusals: non-array, non-string element, bad
+    // element hash; the index names the FIRST offending element.
+    let err = create_bad(7, None, None, Some(&json!("nope")));
+    assert!(
+        err.to_string().contains(&json!("nope").to_string()),
+        "Display names the offending raw value"
+    );
+    match err {
+        CharacterError::BadVoiceRefs { raw, index } => {
+            assert_eq!(index, None);
+            assert_eq!(raw, json!("nope").to_string());
+        }
+        other => panic!("expected BadVoiceRefs (non-array), got {other:?}"),
+    }
+
+    let err = create_bad(8, None, None, Some(&json!([1])));
+    match err {
+        CharacterError::BadVoiceRefs { raw, index } => {
+            assert_eq!(index, Some(0));
+            assert_eq!(raw, "1");
+        }
+        other => panic!("expected BadVoiceRefs (non-string element), got {other:?}"),
+    }
+
+    let err = create_bad(9, None, None, Some(&json!(["nope"])));
+    match err {
+        CharacterError::BadVoiceRefs { raw, index } => {
+            assert_eq!(index, Some(0));
+            assert_eq!(raw, "nope");
+        }
+        other => panic!("expected BadVoiceRefs (bad element), got {other:?}"),
+    }
+
+    let err = create_bad(10, None, None, Some(&json!([HASH_A, "nope"])));
+    match err {
+        CharacterError::BadVoiceRefs { raw, index } => {
+            assert_eq!(index, Some(1));
+            assert_eq!(raw, "nope");
+        }
+        other => panic!("expected BadVoiceRefs (index 1), got {other:?}"),
+    }
+
+    // Control: a fully valid assignment passes...
+    create_character(
+        &store,
+        &id("char.pc.good"),
+        "pc",
+        Provenance::Campaign,
+        None,
+        "Good",
+        &json!({}),
+        &json!({}),
+        Some(HASH_A),
+        Some(HASH_B),
+        Some(&json!([HASH_A])),
+    )
+    .expect("valid assets accepted");
+
+    // ...and NOTHING else was inserted: every gate refusal is atomic
+    // (the asset gates run before INSERT).
+    let rows = store
+        .query("SELECT COUNT(*) FROM characters", &[])
+        .expect("count");
+    assert_eq!(rows.len(), 1);
+    let count = rows[0]
+        .get(0)
+        .and_then(|v| v.as_i64())
+        .expect("integer count");
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn asset_gates_reject_invalid_refs_on_update() {
+    let ts = TempStore::new("assets-update-gates");
+    let store = ts.create();
+    let hero = id("char.pc.hero");
+    create_character(
+        &store,
+        &hero,
+        "pc",
+        Provenance::Campaign,
+        None,
+        "Hero",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("create hero");
+
+    // Every refusal names the offending field/element.
+    let err = update_assets(&store, &hero, Some(&hash_too_short()), None, None)
+        .expect_err("bad avatar must be refused");
+    if let CharacterError::BadAssetRef { field, raw } = &err {
+        assert_eq!(field.as_str(), "avatar");
+        assert!(
+            err.to_string().contains(raw.as_str()),
+            "Display must carry the raw offending string: {err}"
+        );
+    } else {
+        panic!("expected BadAssetRef (avatar), got {err:?}");
+    }
+    let err = update_assets(&store, &hero, None, Some(&hash_uppercase()), None)
+        .expect_err("uppercase portrait hash must be refused");
+    if let CharacterError::BadAssetRef { field, raw } = &err {
+        assert_eq!(field.as_str(), "portrait");
+        assert!(
+            err.to_string().contains(raw.as_str()),
+            "Display must carry the raw offending string: {err}"
+        );
+    } else {
+        panic!("expected BadAssetRef (portrait), got {err:?}");
+    }
+    let err = update_assets(&store, &hero, None, None, Some(&json!([HASH_A, "nope"])))
+        .expect_err("bad voice ref must be refused");
+    if let CharacterError::BadVoiceRefs { raw, index } = &err {
+        assert_eq!(index.as_ref(), Some(&1));
+        assert_eq!(raw.as_str(), "nope");
+        assert!(
+            err.to_string().contains(raw.as_str()),
+            "Display must carry the raw offending string: {err}"
+        );
+    } else {
+        panic!("expected BadVoiceRefs, got {err:?}");
+    }
+
+    // ATOMICITY: a good avatar + a bad voice in ONE update_assets call
+    // refuses the whole call — the good field is NOT written.
+    match update_assets(&store, &hero, Some(HASH_A), None, Some(&json!("bad"))) {
+        Err(CharacterError::BadVoiceRefs { .. }) => {}
+        other => panic!("expected BadVoiceRefs, got {other:?}"),
+    }
+    let record = get_character(&store, &hero, None)
+        .expect("get ok")
+        .expect("hero present");
+    assert_eq!(record.avatar_ref, None, "good avatar must NOT be written");
+    assert_eq!(record.portrait_ref, None);
+    assert_eq!(record.voice_refs, Vec::<String>::new());
+}
+
+#[test]
+fn asset_gate_ordering_pins() {
+    let ts = TempStore::new("assets-order");
+    let store = ts.create();
+
+    // Empty label beats a bad asset hash (label gate is first).
+    match create_character(
+        &store,
+        &id("char.pc.order1"),
+        "pc",
+        Provenance::Campaign,
+        None,
+        "",
+        &json!({}),
+        &json!({}),
+        Some("nope"),
+        None,
+        None,
+    ) {
+        Err(CharacterError::EmptyLabel { id }) => assert_eq!(id, "char.pc.order1"),
+        other => panic!("expected EmptyLabel before asset gates, got {other:?}"),
+    }
+
+    // Bad stats beat a bad asset hash (asset gates sit AFTER the stats
+    // gate, before INSERT — D3 gate order pinned).
+    match create_character(
+        &store,
+        &id("char.pc.order2"),
+        "pc",
+        Provenance::Campaign,
+        None,
+        "X",
+        &json!({}),
+        &json!({ "char.pc.hero": 1 }),
+        Some("nope"),
+        None,
+        None,
+    ) {
+        Err(CharacterError::BadStatKey { raw }) => assert_eq!(raw, "char.pc.hero"),
+        other => panic!("expected BadStatKey before asset gates, got {other:?}"),
+    }
+
+    // Intra-asset ordering (T6 D3): the asset gates run avatar →
+    // portrait → voice. A call violating TWO asset fields refuses with
+    // the EARLIER field's named error (deterministic named-refusal
+    // ordering — create path).
+    let create_bad_pair = |n: u8,
+                           avatar: Option<&str>,
+                           portrait: Option<&str>,
+                           voice: Option<&serde_json::Value>|
+     -> CharacterError {
+        create_character(
+            &store,
+            &id(&format!("char.pc.order{n}")),
+            "pc",
+            Provenance::Campaign,
+            None,
+            "X",
+            &json!({}),
+            &json!({}),
+            avatar,
+            portrait,
+            voice,
+        )
+        .expect_err("asset gate refuses")
+    };
+
+    let err = create_bad_pair(3, Some(&hash_too_short()), Some(&hash_uppercase()), None);
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "avatar"),
+        other => panic!("expected avatar to gate before portrait, got {other:?}"),
+    }
+    let err = create_bad_pair(4, Some(&hash_too_short()), None, Some(&json!("nope")));
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "avatar"),
+        other => panic!("expected avatar to gate before voice, got {other:?}"),
+    }
+    let err = create_bad_pair(5, None, Some(&hash_uppercase()), Some(&json!("nope")));
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "portrait"),
+        other => panic!("expected portrait to gate before voice, got {other:?}"),
+    }
+
+    // Update path mirror: the same intra-asset ordering in update_assets.
+    let hero = id("char.pc.order6");
+    create_character(
+        &store,
+        &hero,
+        "pc",
+        Provenance::Campaign,
+        None,
+        "Order",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("create order6");
+    let err = update_assets(
+        &store,
+        &hero,
+        Some(&hash_too_short()),
+        Some(&hash_uppercase()),
+        None,
+    )
+    .expect_err("update asset gate refuses");
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "avatar"),
+        other => panic!("expected avatar to gate before portrait on update, got {other:?}"),
+    }
+    let err = update_assets(
+        &store,
+        &hero,
+        Some(&hash_too_short()),
+        None,
+        Some(&json!("nope")),
+    )
+    .expect_err("update asset gate refuses");
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "avatar"),
+        other => panic!("expected avatar to gate before voice on update, got {other:?}"),
+    }
+    let err = update_assets(
+        &store,
+        &hero,
+        None,
+        Some(&hash_uppercase()),
+        Some(&json!("nope")),
+    )
+    .expect_err("update asset gate refuses");
+    match err {
+        CharacterError::BadAssetRef { field, .. } => assert_eq!(field, "portrait"),
+        other => panic!("expected portrait to gate before voice on update, got {other:?}"),
+    }
+}
+
+#[test]
+fn pre_t6_character_table_migrates_on_open() {
+    let ts = TempStore::new("assets-migration");
+    let path = ts.path();
+
+    // MIGRATION-PIN ROUTE (a) (brief D5.5): pre-create a PRE-T6 store
+    // file via a raw engine connection — bootstrap tables exactly as
+    // BOOTSTRAP_DDL would, plus the OLD 10-column characters table with
+    // one seeded row. Store::open must converge it: the PRAGMA-guarded
+    // ALTER step adds the asset columns; old rows backfill the defaults.
+    {
+        let conn = Connection::open(path).expect("raw open");
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS manifest (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS chronicle (
+                 id TEXT PRIMARY KEY,
+                 pass_id TEXT NOT NULL,
+                 step_seq INTEGER NOT NULL,
+                 day INTEGER NOT NULL,
+                 scope TEXT NOT NULL,
+                 type TEXT NOT NULL,
+                 payload TEXT NOT NULL,
+                 visibility TEXT NOT NULL,
+                 provenance TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS tombstone (
+                 id TEXT PRIMARY KEY,
+                 reason TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS save_refs (
+                 name TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 slug TEXT NOT NULL,
+                 pass_id TEXT,
+                 commit_hash TEXT NOT NULL,
+                 content_hashes TEXT NOT NULL
+             );
+             INSERT INTO manifest (key, value) VALUES ('schema_version', '1');
+             CREATE TABLE characters (
+                 id            TEXT PRIMARY KEY,
+                 label         TEXT NOT NULL,
+                 kind          TEXT NOT NULL,
+                 provenance    TEXT NOT NULL,
+                 archetype_ref TEXT,
+                 body          TEXT NOT NULL,
+                 location      TEXT,
+                 health        TEXT,
+                 status_flags  TEXT,
+                 stats         TEXT NOT NULL
+             );
+             INSERT INTO characters
+                 (id, label, kind, provenance, archetype_ref, body,
+                  location, health, status_flags, stats)
+             VALUES ('char.npc.oldtimer', 'Oldtimer', 'npc', 'baseline',
+                     NULL, '{}', NULL, NULL, NULL, '{}');",
+        )
+        .expect("pre-T6 DDL");
+        drop(conn);
+    }
+
+    // Open converges: the old row reads back with storage defaults
+    // (NULL/NULL/'[]' → None/None/empty).
+    let store = Store::open(path).expect("open migrates pre-T6 store");
+    let old = id("char.npc.oldtimer");
+    let record = get_character(&store, &old, None)
+        .expect("get ok")
+        .expect("old row present");
+    assert_eq!(record.avatar_ref, None);
+    assert_eq!(record.portrait_ref, None);
+    assert_eq!(record.voice_refs, Vec::<String>::new());
+    assert_eq!(record.label, "Oldtimer");
+
+    // The migrated table accepts new assignments (columns really exist).
+    let fresh = id("char.npc.newcomer");
+    create_character(
+        &store,
+        &fresh,
+        "npc",
+        Provenance::Campaign,
+        None,
+        "Newcomer",
+        &json!({}),
+        &json!({}),
+        Some(HASH_A),
+        None,
+        Some(&json!([HASH_B])),
+    )
+    .expect("create on migrated table");
+    let record = get_character(&store, &fresh, None)
+        .expect("get ok")
+        .expect("newcomer present");
+    assert_eq!(record.avatar_ref.as_deref(), Some(HASH_A));
+    assert_eq!(record.voice_refs, vec![HASH_B]);
+
+    // Re-running the convergence step is a no-op (idempotent migration —
+    // ensure runs on EVERY create/open).
+    ensure_tables(&store).expect("ensure_tables re-run after migration");
+
+    // Column-level pin: 13 columns, asset columns appended LAST in
+    // order (the positional row reader depends on this).
+    let rows = store
+        .query("PRAGMA table_info(characters)", &[])
+        .expect("pragma");
+    assert_eq!(rows.len(), 13);
+    let names: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            r.get_named("name")
+                .and_then(|v| v.as_str())
+                .expect("column name")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(names[10], "avatar_ref");
+    assert_eq!(names[11], "portrait_ref");
+    assert_eq!(names[12], "voice_refs");
+}
+
+#[test]
+fn fresh_store_ensure_tables_is_a_noop() {
+    let ts = TempStore::new("assets-fresh");
+    let store = ts.create();
+    // Fresh DBs are born complete: the ALTER step is a no-op here, and
+    // the characters ensure path re-runs freely (idempotence, D5.5).
+    ensure_tables(&store).expect("ensure_tables on fresh store");
+    ensure_tables(&store).expect("ensure_tables re-run");
+    let rows = store
+        .query("PRAGMA table_info(characters)", &[])
+        .expect("pragma");
+    assert_eq!(rows.len(), 13);
+}
+
+#[test]
+fn corrupt_voice_refs_rows_refuse_loudly() {
+    let ts = TempStore::new("assets-corrupt");
+    let store = ts.create();
+
+    // Raw-seed rows bypassing the write gates (seed_dangling_row
+    // precedent) with corrupt voice_refs cells.
+    let seed_corrupt = |char_id: &str, raw_voice: &str| {
+        store
+            .query(
+                "INSERT INTO characters
+                     (id, label, kind, provenance, body, stats, voice_refs)
+                 VALUES (?, 'Corrupt', 'npc', 'campaign', '{}', '{}', ?)",
+                &[
+                    Value::Text(char_id.to_string()),
+                    Value::Text(raw_voice.to_string()),
+                ],
+            )
+            .expect("seed corrupt row");
+    };
+    seed_corrupt("char.npc.c1", "not json");
+    seed_corrupt("char.npc.c2", &json!({ "a": 1 }).to_string());
+    seed_corrupt("char.npc.c3", &json!(["ok", HASH_A]).to_string());
+
+    // Unparseable JSON cell: named InvalidBody (parse_json precedent).
+    match get_character(&store, &id("char.npc.c1"), None) {
+        Err(CharacterError::InvalidBody { raw }) => assert_eq!(raw, "not json"),
+        other => panic!("expected InvalidBody, got {other:?}"),
+    }
+    // The list path refuses loudly too (first corrupt row in id order).
+    match list_characters(&store, None, None) {
+        Err(CharacterError::InvalidBody { raw }) => assert_eq!(raw, "not json"),
+        other => panic!("expected InvalidBody from list, got {other:?}"),
+    }
+
+    // Valid JSON but not an array: named BadVoiceRefs (no index).
+    match get_character(&store, &id("char.npc.c2"), None) {
+        Err(CharacterError::BadVoiceRefs { raw, index }) => {
+            assert_eq!(index, None);
+            assert_eq!(raw, json!({ "a": 1 }).to_string());
+        }
+        other => panic!("expected BadVoiceRefs (non-array), got {other:?}"),
+    }
+
+    // Bad element among good ones: the index names the FIRST offender.
+    match get_character(&store, &id("char.npc.c3"), None) {
+        Err(CharacterError::BadVoiceRefs { raw, index }) => {
+            assert_eq!(index, Some(0));
+            assert_eq!(raw, "ok");
+        }
+        other => panic!("expected BadVoiceRefs (bad element), got {other:?}"),
     }
 }

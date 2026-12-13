@@ -3,6 +3,23 @@
 //! load-time dangling report. Free functions over `&Store`
 //! (tombstone.rs style) — this module owns ALL character SQL; the store
 //! layer only calls [`ensure_tables`] for lifecycle convergence.
+//!
+//! # Asset assignments (§4.5–§4.6, task 0007-T6)
+//!
+//! Avatar/portrait/voice assignments live ON the character record
+//! (`avatar_ref`/`portrait_ref`/`voice_refs` columns) as bare content
+//! hashes (64-char lowercase hex sha256) referencing files at the
+//! shared asset root — no second storage mechanism for pixels/audio
+//! (decision log 2026-12-12: "the store never holds binary blobs").
+//! Refs are grammar-validated at every write path, never existence-
+//! checked (DAL is pure SQL; the shared root lives in
+//! `campaign/bootstrap`). They enter NO dangling report: grammar-valid
+//! by construction, with no retirement semantics for assets (the
+//! hash lifecycle is add-by-hash-never-update — enforced fs-side by
+//! [`crate::campaign::bootstrap::write_content_file`], which keeps an
+//! existing file as-is; store-side there is no UPDATE path for an
+//! asset file at all). Reassignment of a character's fields is state
+//! change, not asset mutation — allowed and expected (§4.5).
 
 use crate::ids::{self, EntityId, IdIndex};
 use crate::store::Store;
@@ -29,12 +46,36 @@ pub(super) const CHARACTER_TABLE_DDL: [&str; 1] = ["CREATE TABLE IF NOT EXISTS c
         location      TEXT,
         health        TEXT,
         status_flags  TEXT,
-        stats         TEXT NOT NULL
+        stats         TEXT NOT NULL,
+        avatar_ref    TEXT,
+        portrait_ref  TEXT,
+        voice_refs    TEXT NOT NULL DEFAULT '[]'
     )"];
 
 /// Column list shared by every SELECT (row indices are positional).
-const SELECT_COLUMNS: &str =
-    "id, label, kind, provenance, archetype_ref, body, location, health, status_flags, stats";
+/// The three asset columns (task 0007-T6) are appended LAST — matching
+/// the DDL column order, which the positional row reader depends on.
+const SELECT_COLUMNS: &str = "id, label, kind, provenance, archetype_ref, body, location, \
+                              health, status_flags, stats, avatar_ref, portrait_ref, voice_refs";
+
+/// The asset columns the migration step ([`ensure_asset_columns`]) adds
+/// to pre-T6 `characters` tables: (column name, ALTER statement).
+/// `voice_refs` carries `NOT NULL DEFAULT '[]'` so existing rows
+/// backfill automatically; avatar/portrait backfill NULL (unassigned).
+const ASSET_COLUMNS: [(&str, &str); 3] = [
+    (
+        "avatar_ref",
+        "ALTER TABLE characters ADD COLUMN avatar_ref TEXT",
+    ),
+    (
+        "portrait_ref",
+        "ALTER TABLE characters ADD COLUMN portrait_ref TEXT",
+    ),
+    (
+        "voice_refs",
+        "ALTER TABLE characters ADD COLUMN voice_refs TEXT NOT NULL DEFAULT '[]'",
+    ),
+];
 
 // --- row helpers (strict; corrupt rows refuse loudly) -------------------------
 
@@ -106,6 +147,25 @@ fn parse_status_flags(raw: &str) -> Result<Vec<String>, CharacterError> {
         );
     }
     Ok(out)
+}
+
+/// Parse a stored `voice_refs` cell: a JSON array of content-hash
+/// strings (§4.6). Corrupt rows refuse LOUDLY (T2 row-helper
+/// convention — never silently defaults): unparseable cells refuse as
+/// [`CharacterError::InvalidBody`] (parse_json precedent, shared with
+/// `parse_status_flags`), non-array / non-string / bad-hash elements
+/// refuse as [`CharacterError::BadVoiceRefs`] via the same grammar
+/// check the write gates enforce ([`validate_voice_refs`]).
+fn parse_voice_refs(raw: &str) -> Result<Vec<String>, CharacterError> {
+    let value = parse_json(raw)?;
+    validate_voice_refs(&value)?;
+    // `validate_voice_refs` proved the shape; the clone keeps the
+    // parser total without a second unwrap path.
+    let arr = value.as_array().expect("validated array");
+    Ok(arr
+        .iter()
+        .map(|item| item.as_str().expect("validated string").to_string())
+        .collect())
 }
 
 // --- write-time validation gates (§4.1 normative contracts) -------------------
@@ -201,15 +261,120 @@ fn validate_status_flags(flags: &serde_json::Value) -> Result<(), CharacterError
     }
 }
 
+/// Asset-hash grammar (§4.5/§4.6): exactly 64 chars, all lowercase hex
+/// (`[0-9a-f]`) — the sha256 content hash by which assets are keyed
+/// (files are `<hash>.<ext>`; identity is the hash, extension-agnostic:
+/// images and voice text share one scheme and the presentation layer
+/// resolves `<hash>.*`).
+///
+/// # Why grammar-only validation, with NO asset index table (T6 D2)
+///
+/// The content-addressed scheme IS the asset index: files are
+/// self-indexing (file name = sha256 of bytes), the store never holds
+/// blobs (decision log 2026-12-12), and the codebase's registry-table
+/// philosophy is explicit (architecture.md — stories enumerated via
+/// `dolt_branches()`, "no registry table"). Assets are GLOBAL across
+/// stories while store tables are per-branch state — a registry table
+/// would be per-branch state about global files (cross-branch drift
+/// hazard). No writer exists yet beyond bootstrap's FILE ingestion
+/// (§8.1 image-gen is Phase 5+), so an index table now would be
+/// speculative infrastructure with zero production writers. The
+/// acceptance criterion asks for INVALID-hash rejection (grammar), not
+/// unknown-hash rejection (existence). REVISIT TRIGGER: if a Phase 5+
+/// writer (§8.1 generation, pack asset manifests) ever needs existence
+/// tracking, add the insert-only index table THEN, with its writer.
+///
+/// Hash lifecycle: assets are added by hash, never updated in place —
+/// enforced fs-side by `write_content_file` (existing file kept
+/// as-is); store-side there is no UPDATE path for an asset file at
+/// all. Reassignment of a character's fields is state change, not
+/// asset mutation — allowed and expected (§4.5).
+fn validate_asset_hash(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Write-time gate for an avatar/portrait assignment (§4.5): the raw
+/// string must be a valid content hash ([`validate_asset_hash`]);
+/// refusals are named ([`CharacterError::BadAssetRef`]) and name the
+/// offending raw string verbatim.
+fn validate_asset_ref(field: &str, raw: &str) -> Result<(), CharacterError> {
+    if validate_asset_hash(raw) {
+        Ok(())
+    } else {
+        Err(CharacterError::BadAssetRef {
+            field: field.to_string(),
+            raw: raw.to_string(),
+        })
+    }
+}
+
+/// Write-time gate for a `voice_refs` assignment (§4.6): must be a
+/// JSON array whose every element is a string passing
+/// [`validate_asset_hash`]. Refusal is named
+/// ([`CharacterError::BadVoiceRefs`]) and names the first offending
+/// element + its index (order preserved verbatim; duplicates allowed;
+/// empty array = no samples).
+fn validate_voice_refs(value: &serde_json::Value) -> Result<(), CharacterError> {
+    let arr = value
+        .as_array()
+        .ok_or_else(|| CharacterError::BadVoiceRefs {
+            raw: value.to_string(),
+            index: None,
+        })?;
+    for (index, item) in arr.iter().enumerate() {
+        let Some(raw) = item.as_str() else {
+            return Err(CharacterError::BadVoiceRefs {
+                raw: item.to_string(),
+                index: Some(index),
+            });
+        };
+        if !validate_asset_hash(raw) {
+            return Err(CharacterError::BadVoiceRefs {
+                raw: raw.to_string(),
+                index: Some(index),
+            });
+        }
+    }
+    Ok(())
+}
+
 // --- lifecycle ------------------------------------------------------------------
+
+/// Migration step (task 0007-T6 — the first ALTER migration in this
+/// codebase; every table before it was born complete): add the asset
+/// columns to pre-T6 `characters` tables. Idempotent PRAGMA guard —
+/// `PRAGMA table_info(characters)` lists the existing columns and each
+/// missing one gets its `ALTER TABLE … ADD COLUMN` (existing rows
+/// backfill via the column defaults: NULL for avatar/portrait, `'[]'`
+/// for voice_refs). A no-op on fresh DBs and on re-runs (ensure runs on
+/// EVERY create/open — OQ-2 ruling B pattern). Module-owned here: the
+/// characters module owns its table.
+fn ensure_asset_columns(store: &Store) -> Result<(), CharacterError> {
+    let mut existing: Vec<String> = Vec::new();
+    for row in store.query("PRAGMA table_info(characters)", &[])? {
+        existing.push(text(&row, 1, "name")?);
+    }
+    for (column, ddl) in ASSET_COLUMNS {
+        if !existing.iter().any(|name| name == column) {
+            store.query(ddl, &[])?;
+        }
+    }
+    Ok(())
+}
 
 /// Idempotent convergence step: ensure the `characters` table exists so
 /// stores created before task 0007-T2 converge on open without a
 /// migration framework. Additive DDL only — existing tables untouched.
+/// Also converges pre-T6 tables onto the asset columns
+/// ([`ensure_asset_columns`]).
 pub fn ensure_tables(store: &Store) -> Result<(), CharacterError> {
     for statement in CHARACTER_TABLE_DDL {
         store.query(statement, &[])?;
     }
+    ensure_asset_columns(store)?;
     Ok(())
 }
 
@@ -279,8 +444,16 @@ fn character_provenance(
 /// id's kind segment) → duplicate guard → `archetype_ref` gate (must
 /// resolve to a LIVE character row with provenance `baseline`; named
 /// refusal otherwise) → `body.secrets` visibility gate → `stats` key/
-/// value gate → INSERT. Baseline rows are immutable content from here on
-/// (D4 guard on every update path).
+/// value gate → asset gates (§4.5/§4.6: avatar/portrait hash grammar,
+/// voice_refs array grammar — appended LAST, T6) → INSERT. Baseline
+/// rows are immutable content from here on (D4 guard on every update
+/// path).
+///
+/// Asset params (T6): `avatar_ref`/`portrait_ref` are optional content
+/// hashes (bare 64-char lowercase hex; `None` = unassigned → NULL);
+/// `voice_refs` is an optional JSON array of content hashes (`None`
+/// stores `[]`). All three are assignment state on the record — the
+/// asset files themselves live at the shared asset root, hash-keyed.
 #[allow(clippy::too_many_arguments)]
 pub fn create_character(
     store: &Store,
@@ -291,6 +464,9 @@ pub fn create_character(
     label: &str,
     body: &serde_json::Value,
     stats: &serde_json::Value,
+    avatar_ref: Option<&str>,
+    portrait_ref: Option<&str>,
+    voice_refs: Option<&serde_json::Value>,
 ) -> Result<(), CharacterError> {
     // Empty-label guard FIRST (§4.1: every record carries a human-
     // readable label; presence is type/DDL-enforced, non-emptiness is
@@ -338,11 +514,24 @@ pub fn create_character(
     }
     validate_body(body)?;
     validate_stats(stats)?;
+    // Asset gates (T6 §4.5/§4.6) — appended AFTER the existing last
+    // gate (stats) and BEFORE the INSERT: deterministic named-refusal
+    // ordering (pinned in tests/characters.rs). Grammar-only by
+    // design — see [`validate_asset_hash`]'s D2 rationale.
+    if let Some(raw) = avatar_ref {
+        validate_asset_ref("avatar", raw)?;
+    }
+    if let Some(raw) = portrait_ref {
+        validate_asset_ref("portrait", raw)?;
+    }
+    if let Some(voice) = voice_refs {
+        validate_voice_refs(voice)?;
+    }
     store.query(
         "INSERT INTO characters \
          (id, label, kind, provenance, archetype_ref, body, location, \
-          health, status_flags, stats) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          health, status_flags, stats, avatar_ref, portrait_ref, voice_refs) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             Value::Text(id.as_str().to_string()),
             Value::Text(label.to_string()),
@@ -356,6 +545,18 @@ pub fn create_character(
             Value::Null,
             Value::Null,
             Value::Text(stats.to_string()),
+            avatar_ref
+                .map(|r| Value::Text(r.to_string()))
+                .unwrap_or(Value::Null),
+            portrait_ref
+                .map(|r| Value::Text(r.to_string()))
+                .unwrap_or(Value::Null),
+            // None → store the empty array (§4.6: empty = no samples).
+            Value::Text(
+                voice_refs
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "[]".to_string()),
+            ),
         ],
     )?;
     Ok(())
@@ -390,6 +591,17 @@ fn parse_character_row(row: Row) -> Result<CharacterRecord, CharacterError> {
             None => None,
         },
         stats: parse_json(&text(&row, 9, "stats")?)?,
+        // Asset assignments (§4.5/§4.6; T6) — appended LAST in
+        // SELECT_COLUMNS (positional-index safety). avatar/portrait
+        // are bare hash strings (NULL = unassigned); voice_refs is a
+        // JSON array of hashes (strict parse — corrupt rows refuse
+        // loudly, never silently default).
+        avatar_ref: opt_text(&row, 10, "avatar_ref")?,
+        portrait_ref: opt_text(&row, 11, "portrait_ref")?,
+        voice_refs: match opt_text(&row, 12, "voice_refs")? {
+            Some(raw) => parse_voice_refs(&raw)?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -671,6 +883,68 @@ pub fn update_body_fields(
             Value::Text(id.as_str().to_string()),
         ],
     )?;
+    Ok(())
+}
+
+/// Update the three asset assignments (§4.5/§4.6, T6 field-group
+/// update — T2 pattern) — campaign rows only (D4: baseline rows'
+/// packaged assignments are frozen, `fetch_mutable` refuses them).
+/// Patch semantics: each parameter `None` leaves that column
+/// UNCHANGED; `Some` replaces it wholesale. Grammar gates run on ALL
+/// present fields BEFORE any UPDATE (write atomicity: a bad voice_refs
+/// in the same call as a good avatar leaves the avatar untouched).
+///
+/// KNOWN LIMITATION (mirrors T2 `update_state`): CLEARING an
+/// assignment is NOT supported — `Option` parameters cannot NULL a
+/// column, and no sentinel is invented. Revisit only if a consumer
+/// needs unassign.
+pub fn update_assets(
+    store: &Store,
+    id: &EntityId,
+    avatar: Option<&str>,
+    portrait: Option<&str>,
+    voice: Option<&serde_json::Value>,
+) -> Result<(), CharacterError> {
+    fetch_mutable(store, id)?;
+    if let Some(raw) = avatar {
+        validate_asset_ref("avatar", raw)?;
+    }
+    if let Some(raw) = portrait {
+        validate_asset_ref("portrait", raw)?;
+    }
+    if let Some(value) = voice {
+        validate_voice_refs(value)?;
+    }
+    // One UPDATE per present field (single-statement query channel;
+    // COALESCE-style patch via explicit column sets — update_state
+    // precedent).
+    if let Some(raw) = avatar {
+        store.query(
+            "UPDATE characters SET avatar_ref = ? WHERE id = ?",
+            &[
+                Value::Text(raw.to_string()),
+                Value::Text(id.as_str().to_string()),
+            ],
+        )?;
+    }
+    if let Some(raw) = portrait {
+        store.query(
+            "UPDATE characters SET portrait_ref = ? WHERE id = ?",
+            &[
+                Value::Text(raw.to_string()),
+                Value::Text(id.as_str().to_string()),
+            ],
+        )?;
+    }
+    if let Some(value) = voice {
+        store.query(
+            "UPDATE characters SET voice_refs = ? WHERE id = ?",
+            &[
+                Value::Text(value.to_string()),
+                Value::Text(id.as_str().to_string()),
+            ],
+        )?;
+    }
     Ok(())
 }
 

@@ -87,4 +87,23 @@ pub struct CharacterRecord {
     /// (§4.1; present when a rule module is selected). Empty object
     /// when no rule module is selected.
     pub stats: serde_json::Value,
+    /// Avatar assignment (§4.5): the bare content hash (64-char
+    /// lowercase hex sha256) of the representative image asset at the
+    /// shared asset root; `None` = unassigned. Assignment is a store
+    /// record — pixels live on disk, hash-keyed (decision log
+    /// 2026-12-12); the presentation layer resolves `<hash>.*`.
+    pub avatar_ref: Option<String>,
+    /// Portrait assignment (§4.5): same content-hash mechanism as
+    /// [`avatar_ref`](Self::avatar_ref) — the image the UI shows next
+    /// to spoken text; `None` = unassigned.
+    pub portrait_ref: Option<String>,
+    /// Voice-sample assignment (§4.6): the content hashes of the
+    /// authored example-dialogue files belonging to this character, in
+    /// a JSON array. Order is preserved verbatim (no ordering
+    /// semantics in the spec); duplicates are allowed (org-membership
+    /// precedent); empty = no samples. Retrieved on appearance by the
+    /// §6 recall pipeline (Phase 5+) — never context-hot, never
+    /// authoritative; the assignment itself lives HERE on the
+    /// character record ("assignment-as-state").
+    pub voice_refs: Vec<String>,
 }
