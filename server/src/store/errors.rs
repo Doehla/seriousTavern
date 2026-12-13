@@ -7,6 +7,7 @@ use std::fmt;
 use super::format::FORMAT_VERSION;
 use super::lore::LoreError;
 use super::scope::ScopeError;
+use crate::rules::RulesError;
 
 // --- errors --------------------------------------------------------------------
 
@@ -32,6 +33,11 @@ pub enum StoreError {
     /// duplicate records/unknown records/static-immutability violations
     /// (task 0006-T4).
     Lore(LoreError),
+    /// Rule-repository failure (§3.2): named variants for malformed ids/
+    /// duplicate ids/bad kind/unknown module/bad provenance/invalid body
+    /// (task 0006-T5). Boxed: `RulesError` wraps `StoreError` back, so an
+    /// unboxed cycle would be infinitely sized.
+    Rules(Box<RulesError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -59,6 +65,7 @@ impl fmt::Display for StoreError {
             StoreError::Ref(e) => write!(f, "ref error: {e}"),
             StoreError::Scope(e) => write!(f, "scope error: {e}"),
             StoreError::Lore(e) => write!(f, "lore error: {e}"),
+            StoreError::Rules(e) => write!(f, "rule error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -85,5 +92,11 @@ impl From<ScopeError> for StoreError {
 impl From<LoreError> for StoreError {
     fn from(e: LoreError) -> Self {
         StoreError::Lore(e)
+    }
+}
+
+impl From<RulesError> for StoreError {
+    fn from(e: RulesError) -> Self {
+        StoreError::Rules(Box::new(e))
     }
 }
