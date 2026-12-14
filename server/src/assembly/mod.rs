@@ -11,12 +11,13 @@
 //! `Stage { name: "assemble" }` over [`Pass`] (gs:1325); no new Effect
 //! variant — the prompt rides the pass context (A4).
 //!
-//! Visibility (§1.6, D-4): [`AssemblyInputs::audience`] filters tagged
-//! inputs via [`Visibility::visible_to_audience`]. SummaryRecord
-//! carries NO visibility field (memory/types.rs:74-90) — tier digests
-//! are GM-facing by construction (§6.5) — so summary/recall rows are
-//! untagged and pass through (A6); the filter applies to whatever tag
-//! a future tagged input carries. Default audience = Gm (sees all).
+//! Visibility (§1.6, D-4): [`AssemblyInputs::audience`] is carried for
+//! future tagged inputs — today every input is untagged and passes
+//! through unchanged (T7 ruling A6). SummaryRecord carries NO
+//! visibility field (memory/types.rs:74-90) — tier digests are
+//! GM-facing by construction (§6.5) — so the
+//! [`Visibility::visible_to_audience`] filter activates only when
+//! records gain tags. Default audience = Gm (sees all).
 //!
 //! RE-FIRE awareness (obligation 4): compaction re-fires (2→3 tier
 //! promotion) are T6's transition — T7 only READS tier rows and lists

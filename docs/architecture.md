@@ -66,6 +66,17 @@ process, see [workflow.md](workflow.md).
   `mcp/narrative/`, visibility-filtered), and the §5.5 expressiveness
   suite (`server/tests/expressiveness_narrative.rs`) — T1–T6 shipped;
   no new deps, zero public-API removals.
+  Task 0009 (2026-12-13/14, shipped) lands Phase 5 §6 — Runtime &
+  memory: `prompt_config` (§6.2 prompt configs — built-in defaults as
+  code constants + user overwrite w/ fallback), `memory` (§6.3–6.5
+  store tables: unit embeddings + salience side-table, tier 1–3
+  summaries, soul records; §6.5 tier transitions), `recall` (§6.4
+  salience-ranked hot-window retrieval), `compaction` (§6.5 tier
+  promotion, hash-gated supersede), `assembly` (§6.6 budgeted
+  layered prompt composition), and `pipeline` (§6.7 wired turn:
+  `flow/journal.rs` NDJSON sidecar journal + `pipeline/wiring.rs`
+  journaled-call exec + chronicle upsert commit path) — T1–T8
+  shipped, no new deps, no HTTP surface yet.
 
 ## Decisions
 
@@ -417,6 +428,74 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   ruling D7), cohesion computation stays simulation-side (§7), no new
   deps, zero public-API removals.
 
+- **2026-12-13 — Prompt configs are not versioned** (task 0009; user
+  decision supersedes the game_system.md §6.2 "versioned" wording).
+  Built-in defaults live as code constants (`prompt_config/defaults.rs`,
+  single version); a user overwrite is a current-state record whose
+  edits overwrite, falling back to the default when no override
+  exists — each edit is NOT retained (no history/version rows).
+- **2026-12-14 — Journal sidecars are per-pass NDJSON files, not
+  content-hash-keyed** (task 0009-T1; deviates from game_system.md
+  §1.3 L151–154 wording, resolves OQ L2238–45). The §6.7 replay
+  journal lives in `flow/journal.rs`: one append-only NDJSON sidecar
+  per pass — `journal/<pass_id>.jsonl` under `SharedRoots.journal` —
+  with `pass_id` caller-contracted to the §1.2 word-segment grammar
+  (filename safety). Spec content-hash keying rejected: per-pass
+  timestamps break hash stability, and pruning needs stable names.
+  Replay is a pure `replay_decision` over the sidecar — last-valid-
+  wins lookup (corrupt lines skipped, trailing partials tolerated,
+  journal.rs:188-204); discard = append-and-supersede, so a valid
+  record supersedes earlier corruption. Runner surface is additive
+  (`run_journal`/`resume_journal`/`recover_journal`; the existing
+  `run`/`resume`/`recover` stay untouched).
+- **2026-12-14 — Salience is a memory-DAL side table, not a column on
+  records** (task 0009-T3/T5; amends the game_system.md §6.4 L1241
+  "salience column on the record" wording). Shipped shape: a
+  `unit_salience` side table in the memory DAL — records span
+  incompatible shapes and salience is mutable derived state, so it
+  cannot be a column on each record. Scores are stored + recomputable
+  (pure recompute fn, additive 0.0 neutral seams); retrieval is
+  hot-window only (§6.4).
+- **2026-12-14 — Compaction 2→3 re-fire is intended; the dedup
+  contract is the summary_id PK** (task 0009-T6 carry F1, disposition
+  A5). The 2→3 distill trigger counts ALL tier-2 rows with no
+  already-distilled filter (`compaction/check.rs:99-110`), so it can
+  re-fire every pass once the threshold is met — asymmetric w/ the
+  1→2 `uncaptured_tier1` guard; caller cadence owns trigger frequency
+  (A5, non-blocking). Dedup contract: re-promotion supersedes in
+  place via the `summary_id` PK (documented `assembly/mod.rs:21-27`),
+  so assembly never sees duplicate ids.
+- **2026-12-14 — Assembly budget derivation: per-layer = Σ block
+  budgets** (task 0009-T7 ruling A2). Layer budgets derive from the
+  prompt-config block budgets (`assembly/budget.rs`); NO §6.2
+  prompt-config schema change was made. Overflow drops lowest-
+  salience WHOLE items L3→L2→L1, never mid-item; verbatim content is
+  never droppable; named `BudgetUnfittable` when nothing fits.
+- **2026-12-14 — The assembly stage emits no Effect** (task 0009-T7
+  ruling A4; game_system.md gs:1326 "as effects" is spec language
+  only). §6.6 ships `Stage { name: "assemble" }` over `Pass` and the
+  prompt rides the pass context: the assembly stage is zero-effects
+  (`assemble_for_turn` writes nothing, store-invariance pinned) and
+  `flow::Effect` stays a closed enum.
+- **2026-12-14 — §6.6 audience: assembly carries Visibility
+  pass-through** (task 0009-T7 ruling A6, review-approved). §6.6
+  audience: assembly carries Visibility pass-through (untagged
+  inputs); filtering activates when records gain tags (predicate
+  Visibility::visible_to_audience).
+- **2026-12-14 — Chronicle PK collision on pass re-run: upsert on the
+  pipeline commit path only** (task 0009-T8; resolves the chronicle
+  OQ-1 — the derived `{pass_id}#{step_seq}` id, `chronicle/mod.rs:7`).
+  `PipelineCommitExecutor` (`pipeline/wiring.rs`) commits chronicle
+  rows with `INSERT OR REPLACE` keyed `{pass_id}#{step_seq}`, so a
+  same-store pass re-run replaces instead of colliding (replay stays
+  idempotent); precedents `prompt_config/dal.rs:118` +
+  `calendar/state.rs:170`. The GENERAL chronicle DAL keeps its
+  current plain-insert behavior — OQ-5 (chronicle PK collision flag)
+  stays open for non-pipeline writers. Related: the promoted tier-1
+  summary reuses id `{pass_id}#0` in the SUMMARIES table — distinct
+  from the chronicle id space, hash-gated idempotent supersede, no
+  PK collision.
+
 ## Open questions
 
 - DoltLite commit hashes are **salted, not content-deterministic**: two
@@ -465,3 +544,26 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   segment | exactly one dot); a §1.5 "extensible by registration"
   type registry for rtypes is future work (0008-D4).
   (New questions land here.)
+- Chronicle PK collision for non-pipeline writers (OQ-5): the general
+  chronicle DAL still plain-INSERTs, so a same-store re-run of a pass
+  outside the pipeline executor hard-fails on the `{pass_id}#
+  {step_seq}` PK — flag/handle only if a non-pipeline writer ever
+  needs re-run semantics (the pipeline commit path upserts, see
+  Decisions; 0009-T8).
+- Compaction captured-id check shares the `{pass_id}#{step_seq}` id
+  space (0009-T6 carry F2, latent): `uncaptured_tier1` treats any id
+  appearing in tier≥2 `source_ids` as captured
+  (`compaction/check.rs:74-84`), and tier-2 rows also cite chronicle
+  ids — a chronicle/summary id collision would wrongly mark a
+  tier-1 row captured, starving 1→2 promotion. Disposition:
+  document caller pass-id disjointness; fix candidate = match captured
+  ids against the tier-1 own-id domain-namespaced.
+- `queued_tracker` slot wiring deferred: `AssemblyInputs.queued_tracker`
+  exists and assembly consumes it when present, but the wired turn
+  fills slots via inputs, not the tracker handoff — injecting
+  `QueuedTracker` into per-turn prompts is a future ticket (no Phase 5
+  D-item defines it; 0009-T8 carry).
+- First tagged-audience input source deferred: the assembly `audience`
+  field is inert in the wired turn (V1 disposition, `pipeline/wiring.rs`)
+  — audience-scoped rendering lands when a tagged input source does
+  (no Phase 5 D-item defines it).
