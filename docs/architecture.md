@@ -55,6 +55,17 @@ process, see [workflow.md](workflow.md).
   (`server/tests/expressiveness_entities.rs`), and the §8.3 R-class
   entity MCP read paths (`char_query`, `edge_query`, `org_query`,
   `inventory_query` + `tracker_read` resolution) — T1–T10 shipped.
+  Task 0008 (2026-12-13, shipped) lands Phase 4 §5 — Narrative state:
+  arcs/threads/beliefs/rep tables + free-function DALs in the shared
+  store (`arcs/`, `threads/`, `beliefs/`, `reputation/`), derived
+  projections never stored (progress-clock fill, deadline status, and
+  reputation standing computed from chronicle deltas), append-only
+  belief evidence, the edges `belief_ref` seam flip (existence-gated +
+  dangling-report coverage), the §8.3 R-class narrative MCP read paths
+  (`arc_query`, `thread_query`, `belief_query`, `rep_query` in
+  `mcp/narrative/`, visibility-filtered), and the §5.5 expressiveness
+  suite (`server/tests/expressiveness_narrative.rs`) — T1–T6 shipped;
+  no new deps, zero public-API removals.
 
 ## Decisions
 
@@ -359,6 +370,53 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   narrows 0008's wiring scope). Residual report-only: `BadAssetRef`
   field naming skew ("avatar" vs column `avatar_ref`, T6-era).
 
+- **2026-12-13 — Phase 4 §5 narrative state in the shared store;
+  derived projections; belief seam flip; R-class narrative MCP**
+  (task 0008). §5 data joins the one DoltLite store (0006 rationale):
+  `arcs` (§5.1 — status closed enum proposed/active/resolved/abandoned;
+  stakes + participants ordered char.*/org.*/scope.* refs, never
+  prose-only; linked events = chronicle (pass_id, step_seq) refs and/or
+  planned event.* beats, never a second list; grammar-only `chapter.*`
+  seam, no chapter table), `threads` (§5.2 — progress clock: `size`
+  authored constant, `filled` DERIVED = sum of `thread.progress`
+  increments, corrections = compensating negatives, never log rewrites;
+  deadline status derived vs current in-game date; objective
+  machine-checkable; status closed enum open/complete/failed/abandoned),
+  `beliefs` (§5.3 — subject ALWAYS anchored: chronicle/edge/char/org/
+  item refs liveness-gated, rep/pred grammar-only; stance frozen at
+  creation (Held/Disbelieved/Uncertain); evidence append-only via the
+  INSERT-ONLY `belief_evidence` side table, sole writer
+  `append_belief_evidence`), `rep` (§5.4 — one LIVE record per
+  holder+faction pair, write-time enforced; retired pair re-records
+  under a FRESH slug, retired ids never reused; standing NEVER stored —
+  derived from `rep.standing` chronicle delta events with strict
+  {rep, delta, evidence:{pass_id,step_seq}, provenance} payloads).
+  Derived projections are never stored (edges/dal precedent): clock
+  fill, deadline status, standing are queries over the chronicle log,
+  materialized values disposable. Status/stance are closed Rust enums
+  w/ exhaustive match; arc/thread kinds stay grammar-only per the id
+  registry's explicit design — registration is future work. Chronicle
+  rtype grammar relaxed to bare word segment | exactly one dot
+  (`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`, private `valid_rtype` in
+  chronicle/record.rs) to admit `thread.progress`/`rep.standing`.
+  Edges `belief_ref` seam FLIPPED (0008-D5): create-only existence
+  gate (`EdgeError::UnknownBeliefRef`) + dangling exclusion removed,
+  so belief refs join the dangling report; the mutable `believed_by`
+  JSON stays as a documented non-authoritative pointer; believed-by
+  views resolve ONLY over belief records (§5 owns records, §4 stores
+  the pointer). Narrative MCP (`mcp/narrative/`, 0008-T6): 4
+  READ/QUERY tools (`arc_query`, `thread_query`, `belief_query`,
+  `rep_query`) over the existing pub DAL fns — zero new
+  DAL/migration — visibility-filtered (gm/player audience), strict
+  3-segment `domain.kind.slug` ids, closed `McpError` vocab
+  (UnknownTool/InvalidArgs/Query); the 4 W siblings
+  (`arc_status_update`, `thread_progress`, `belief_disclose`,
+  `rep_adjust`) are documented exclusions only — no consumer until
+  the §9 request→validate→apply pipeline (0008-D1, 0007-D3 precedent,
+  MCP-is-fetch/read-only). No §5 pack content (CONTENT_FILES stays 8,
+  ruling D7), cohesion computation stays simulation-side (§7), no new
+  deps, zero public-API removals.
+
 ## Open questions
 
 - DoltLite commit hashes are **salted, not content-deterministic**: two
@@ -386,4 +444,24 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   cites "(§1.3, T6 OQ-3)" but that T6 is task 0002's (0007-T6 reuses
   sha2 for grammar-only hash gates) — qualify to avoid misattribution
   (0007 final review INFO-1, consciously deferred as out of scope).
+- History strict-reading gap: only the `thread.progress` and
+  `rep.standing` rtypes have landed as §5 chronicle consumers; the
+  §7.3/§9 "request → validate → apply" consumption of §5 history is
+  not landed (0008-T5 R1 / T6 brief R1 carry-forward).
+- §5 projection perf: per-row `thread_clock`/`standing_of` calls each
+  scan the type-filtered chronicle log (N+1 shape) — the thin filter
+  is brief-prescribed for 0008; the index/materialization decision is
+  deferred until scale demands it (0008-T6 INFO-1).
+- §5 W-class MCP tools + simulation consumption: `arc_status_update`,
+  `thread_progress`, `belief_disclose`, `rep_adjust`, and §7/§9
+  simulation consumption of §5 records (deadline-overrun detection,
+  revelation pacing, NPC standing decisions), are deferred to the §9
+  pipeline phase (0008-D1).
+- §5 baseline narrative content: 0008-D7 ruled no §5 pack content
+  (CONTENT_FILES stays 8; §5 records are runtime state); revisit if
+  the spec later demands baseline arcs/threads materialized at
+  creation (0008-D7).
+- Chronicle rtype registration: rtype stays grammar-only (bare word
+  segment | exactly one dot); a §1.5 "extensible by registration"
+  type registry for rtypes is future work (0008-D4).
   (New questions land here.)
