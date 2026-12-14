@@ -100,10 +100,11 @@ pub struct CohesionPressure {
 /// * `pressure` — event refs existence-gated vs the events table
 ///   (id-addressable, `event_id` PK); scope refs existence-gated vs
 ///   live scope instances.
-/// * `rep` — `rep.*` GRAMMAR-ONLY seam: §4.3's "T4 owns the reputation
-///   system" refers to the Narrative phase (§5 = task 0008, roadmap
-///   item 4), NOT this ticket — 0007 stores the seam only. No existence
-///   gate, and rep refs are EXCLUDED from the dangling report.
+/// * `rep` — `rep.*` refs EXISTENCE-GATED vs the `rep` table since
+///   the T4 flip of the grammar-only seam (§4.3's "T4 owns the
+///   reputation system" IS task 0008, which landed the table); rep
+///   refs resolve in the dangling report (live silent / retired →
+///   Retired / missing → Missing).
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub struct CohesionInputs {
     /// Stocked goods (see struct docs; existence-gated vs the item
@@ -116,7 +117,8 @@ pub struct CohesionInputs {
     /// Pressure event/scope refs (existence-gated).
     #[serde(default)]
     pub pressure: CohesionPressure,
-    /// Reputation seam refs (`rep.*`; grammar-only until 0008).
+    /// Reputation seam refs (`rep.*`; existence-gated vs the `rep`
+    /// table since the T4 flip — grammar-first, liveness-last).
     #[serde(default)]
     pub rep: Vec<EntityId>,
 }

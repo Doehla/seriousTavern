@@ -7,7 +7,8 @@
 //! create; dangling inclusion), D5 the believed-by query views (over
 //! belief RECORDS, never the §4.2 JSON pointer), D6 the named error
 //! taxonomy, and the two-pass dangling report (retired ≠ missing;
-//! chronicle/rep/pred/scope exclusions named). Every error path is a
+//! chronicle/pred/scope exclusions named; rep refs liveness-gated and
+//! report-included since the T4 flip of tension T3-a). Every error path is a
 //! NAMED error; corrupt cells refuse LOUDLY on read (raw-seed
 //! precedent — never silently default).
 
@@ -27,8 +28,9 @@ use serious_tavern::characters::Provenance as CharProvenance;
 use serious_tavern::characters::{create_character, retire_character};
 use serious_tavern::chronicle::Provenance;
 use serious_tavern::edges::create_edge;
-use serious_tavern::ids::EntityId;
+use serious_tavern::ids::{EntityId, RefStatus};
 use serious_tavern::orgs::{CohesionInputs, OrgStructure, Provenance as OrgProvenance, create_org};
+use serious_tavern::reputation::{create_rep, retire_rep};
 use serious_tavern::store::Store;
 use serious_tavern::tombstone;
 use serious_tavern::visibility::Visibility;
@@ -612,43 +614,98 @@ fn subject_edge_char_org_item_liveness() {
 }
 
 #[test]
-fn subject_rep_pred_grammar_only() {
-    let tmp = TempStore::new("subject-rep-pred");
+fn subject_rep_liveness_gate() {
+    let tmp = TempStore::new("subject-rep-liveness");
+    let store = tmp.create();
+    let alice = seed_char(&store, "char.npc.alice", "Alice");
+    let guild = seed_org(&store, "org.faction.guild", "The Guild");
+
+    // T4 flip (tension T3-a): `rep.*` subjects are LIVENESS-GATED vs
+    // the `rep` table — unknown vs retired named distinctly (§1.2),
+    // mirroring the reputation module's own split. The T3 grammar-only
+    // coverage inverts here (not deleted): live creates, dead refuses.
+    let rep = id("rep.reputation.alice");
+    create_rep(&store, &rep, &alice, &guild, Visibility::Player).expect("create rep");
+
+    // Live rep: creates + reads back verbatim.
+    create_belief(
+        &store,
+        &id("belief.reputation.fear"),
+        &BeliefSubject::Rep(rep.clone()),
+        &alice,
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("create live-rep-subject belief");
+    let got = get_belief(&store, &id("belief.reputation.fear"), None)
+        .expect("get")
+        .expect("present");
+    assert_eq!(got.subject, BeliefSubject::Rep(rep.clone()));
+
+    // Retired rep: refuses RetiredRepSubject (tombstone beats absence).
+    retire_rep(&store, &rep).expect("retire rep");
+    assert!(
+        matches!(
+            create_belief(
+                &store,
+                &id("belief.reputation.retired"),
+                &BeliefSubject::Rep(rep.clone()),
+                &alice,
+                BeliefStance::Held,
+                None,
+                Visibility::Player,
+            ),
+            Err(BeliefError::RetiredRepSubject { .. })
+        ),
+        "retired rep must refuse with RetiredRepSubject"
+    );
+
+    // Never-created rep: refuses UnknownRepSubject — named distinctly.
+    assert!(
+        matches!(
+            create_belief(
+                &store,
+                &id("belief.reputation.ghost"),
+                &BeliefSubject::Rep(id("rep.reputation.ghost")),
+                &alice,
+                BeliefStance::Held,
+                None,
+                Visibility::Player,
+            ),
+            Err(BeliefError::UnknownRepSubject { .. })
+        ),
+        "unknown rep must refuse with UnknownRepSubject"
+    );
+}
+
+#[test]
+fn subject_pred_grammar_only() {
+    let tmp = TempStore::new("subject-pred");
     let store = tmp.create();
     let alice = seed_char(&store, "char.npc.alice", "Alice");
 
-    // T3-a/T3-f: `rep.*` and `pred.*` are GRAMMAR-ONLY at T3 — no rep
-    // liveness table until T4, no predicate table until T8/T9, so a
-    // rep/pred subject creates WITHOUT any liveness gate (arcs pred-skip
-    // precedent). T4/T8-T9 FLIP: add the gate + report participation.
-    for (raw, subject) in [
-        (
-            "belief.reputation.fear",
-            BeliefSubject::Rep(id("rep.reputation.alice")),
-        ),
-        (
-            "belief.predicate.knows",
-            BeliefSubject::Pred(id("pred.predicate.knows-alice")),
-        ),
-    ] {
-        create_belief(
-            &store,
-            &id(raw),
-            &subject,
-            &alice,
-            BeliefStance::Held,
-            None,
-            Visibility::Player,
-        )
-        .expect("create grammar-only-subject belief");
-        let got = get_belief(&store, &id(raw), None)
-            .expect("get")
-            .expect("present");
-        assert_eq!(got.subject, subject);
-        // ...and they carry no EntityId anchor — excluded from the
-        // dangling report (named in `dangling_report` docs).
-        assert!(subject.anchored_id().is_none());
-    }
+    // T3-f: `pred.*` STAYS GRAMMAR-ONLY until T8/T9 — no predicate
+    // table, so a pred subject creates WITHOUT any liveness gate (arcs
+    // pred-skip precedent) and carries no EntityId anchor (excluded
+    // from the dangling report, named in `dangling_report` docs).
+    // T8/T9 FLIP: add the gate + report participation.
+    let subject = BeliefSubject::Pred(id("pred.predicate.knows-alice"));
+    create_belief(
+        &store,
+        &id("belief.predicate.knows"),
+        &subject,
+        &alice,
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("create grammar-only-subject belief");
+    let got = get_belief(&store, &id("belief.predicate.knows"), None)
+        .expect("get")
+        .expect("present");
+    assert_eq!(got.subject, subject);
+    assert!(subject.anchored_id().is_none());
 }
 
 #[test]
@@ -725,6 +782,7 @@ fn subject_json_roundtrip() {
                 | BeliefSubject::Char(_)
                 | BeliefSubject::Org(_)
                 | BeliefSubject::Item(_)
+                | BeliefSubject::Rep(_)
         );
         assert_eq!(subject.anchored_id().is_some(), anchored);
     }
@@ -1726,13 +1784,16 @@ fn dangling_excluded_kinds() {
     let store = tmp.create();
     scope_fixture(&store);
     let alice = seed_char(&store, "char.npc.alice", "Alice");
+    let guild = seed_org(&store, "org.faction.guild", "The Guild");
     seed_raw_chronicle(&store, "pass.one", 1);
 
-    // The four EXCLUDED ref classes (named in `dangling_report` docs):
+    // The EXCLUDED ref classes (named in `dangling_report` docs):
     // chronicle PK pairs (not EntityIds — write-time gated, T3-e),
-    // rep/pred (grammar-only at T3 — T3-a/T3-f), scope_anchor
-    // (write-time gated, no retirement channel). With every OTHER ref
-    // live, the report is EMPTY even though these beliefs exist.
+    // pred (grammar-only at T3 — T3-f), scope_anchor (write-time
+    // gated, no retirement channel). rep JOINED the report at the T4
+    // flip of tension T3-a (liveness-gated at write) — the T3 rep
+    // exclusion inverts below, it is not deleted. With every OTHER
+    // ref live, the report is EMPTY even though these beliefs exist.
     create_belief(
         &store,
         &id("belief.excl.chronicle"),
@@ -1746,10 +1807,13 @@ fn dangling_excluded_kinds() {
         Visibility::Player,
     )
     .expect("create chronicle");
+    // rep: LIVE at write (the gate demands it) — silent while live.
+    let rep = id("rep.reputation.alice");
+    create_rep(&store, &rep, &alice, &guild, Visibility::Player).expect("create rep");
     create_belief(
         &store,
         &id("belief.excl.rep"),
-        &BeliefSubject::Rep(id("rep.reputation.ghost")),
+        &BeliefSubject::Rep(rep.clone()),
         &alice,
         BeliefStance::Held,
         None,
@@ -1782,6 +1846,35 @@ fn dangling_excluded_kinds() {
     assert!(!rendered.contains("rep."), "{rendered}");
     assert!(!rendered.contains("pred."), "{rendered}");
     assert!(!rendered.contains("scope."), "{rendered}");
+
+    // T4 flip: rep refs PARTICIPATE — retired → Retired (the lifecycle
+    // route: create → retire), missing → Missing (raw-seeded past the
+    // write gate, raw-seed precedent) — named distinctly (§1.2).
+    retire_rep(&store, &rep).expect("retire rep");
+    seed_raw_belief(
+        &store,
+        "belief.excl.rep-ghost",
+        BeliefSubject::Rep(id("rep.reputation.ghost")).to_json(),
+        "char.npc.alice",
+        "held",
+        "player",
+    );
+    let report = dangling_report(&store).expect("report");
+    assert_eq!(report.entries.len(), 2, "{}", report.render());
+    let status = |raw: &str| {
+        report
+            .entries
+            .iter()
+            .find(|e| e.id.as_str() == raw)
+            .map(|e| e.status)
+    };
+    assert_eq!(status("rep.reputation.alice"), Some(RefStatus::Retired));
+    assert_eq!(status("rep.reputation.ghost"), Some(RefStatus::Missing));
+    // Determinism: repeated runs are byte-equal.
+    assert_eq!(
+        report.render(),
+        dangling_report(&store).expect("report again").render()
+    );
 }
 
 // --- cross-cutting ------------------------------------------------------------------

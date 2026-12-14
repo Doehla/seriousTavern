@@ -25,6 +25,7 @@ use serious_tavern::orgs::{
     CohesionInputs, CohesionPressure, OrgError, OrgStructure, Provenance, StockItem, create_org,
     dangling_report, ensure_tables, get_org, list_orgs, retire_org, update_org,
 };
+use serious_tavern::reputation::{create_rep, retire_rep};
 use serious_tavern::store::{EventRecord, Store, create_event};
 use serious_tavern::tombstone;
 use serious_tavern::visibility::Visibility;
@@ -324,6 +325,20 @@ fn crud_roundtrip_fields_exact() {
         },
         rep: vec![id("rep.fame.honor")],
     };
+
+    // T4 flip: rep refs are LIVENESS-GATED at write — seed a live rep
+    // for the ref above (holder char + faction org must be live rows).
+    OrgArgs::new("org.faction.seed")
+        .create(&store)
+        .expect("seed faction org");
+    create_rep(
+        &store,
+        &id("rep.fame.honor"),
+        &alice,
+        &id("org.faction.seed"),
+        Visibility::Player,
+    )
+    .expect("seed live rep");
 
     let mut a = OrgArgs::new("org.faction.crown");
     a.label = "The Crown".to_string();
@@ -921,7 +936,8 @@ fn create_rejections_refs() {
         Err(OrgError::UnknownPressureScope { .. })
     ));
 
-    // rep seam: grammar-only (a non-rep ref refuses).
+    // rep seam: grammar fires FIRST (a non-rep ref refuses BadRepRef
+    // before any liveness gate — the T4 flip keeps grammar-first order).
     let mut a = OrgArgs::new("org.faction.bad-rep");
     a.cohesion_inputs.rep = vec![alice.clone()];
     assert!(matches!(a.create(&store), Err(OrgError::BadRepRef { .. })));
@@ -940,7 +956,23 @@ fn create_rejections_refs() {
         Err(OrgError::UnknownScopeRef { .. })
     ));
 
-    // Positive control: every live/grammar-only ref class passes.
+    // T4 flip: rep refs are LIVENESS-GATED — seed a live rep so the
+    // positive control's rep reference resolves (holder + faction must
+    // be live rows).
+    OrgArgs::new("org.faction.seed")
+        .create(&store)
+        .expect("seed faction org");
+    create_rep(
+        &store,
+        &id("rep.fame.honor"),
+        &alice,
+        &id("org.faction.seed"),
+        Visibility::Player,
+    )
+    .expect("seed live rep");
+
+    // Positive control: every live ref class passes (rep included —
+    // liveness-gated since the T4 flip).
     let mut a = OrgArgs::new("org.faction.live-refs");
     a.scope_ref = Some(id("scope.region.theland"));
     a.membership = vec![alice.clone()];
@@ -981,7 +1013,7 @@ fn org_report_retired_vs_missing_deterministic() {
             "events": ["event.main.ghost-event"],
             "scopes": ["scope.region.ghost-scope"],
         },
-        "rep": [],
+        "rep": ["rep.fame.ghost"],
     })
     .to_string();
     seed_raw_org(
@@ -1015,6 +1047,8 @@ fn org_report_retired_vs_missing_deterministic() {
     assert_eq!(status("rel.edge.ghost-edge"), Some(RefStatus::Missing));
     assert_eq!(status("event.main.ghost-event"), Some(RefStatus::Missing));
     assert_eq!(status("scope.region.ghost-scope"), Some(RefStatus::Missing));
+    // T4 flip: rep refs JOIN the report — a dangling rep ref is Missing.
+    assert_eq!(status("rep.fame.ghost"), Some(RefStatus::Missing));
     assert_eq!(
         status("scope.region.ghost-anchor"),
         Some(RefStatus::Missing)
@@ -1030,14 +1064,28 @@ fn org_report_retired_vs_missing_deterministic() {
 }
 
 #[test]
-fn org_report_resolves_stock_refs_rep_stays_excluded() {
+fn org_report_resolves_stock_and_rep_refs() {
     let tmp = TempStore::new("seams");
     let store = tmp.create();
-    // T5 seam flip: item.catalog.* stock refs now RESOLVE in the org
+    // T5 seam flip: item.catalog.* stock refs RESOLVE in the org
     // dangling report (live catalog row → silent; retired row →
-    // Retired). rep.* stays EXCLUDED (grammar-only seam until 0008 —
-    // no table to resolve against; deliberate, D3).
+    // Retired). T4 flip (tension T3-a): rep.* JOINS the report —
+    // liveness-gated at write, resolved here against the rep table +
+    // tombstones (live → silent; retired → Retired). The T3 "rep stays
+    // excluded" coverage inverts below — it is not deleted.
     seed_catalog_item(&store, "item.catalog.iron");
+    let alice = seed_char(&store, "char.npc.alice", "Alice");
+    OrgArgs::new("org.faction.seed")
+        .create(&store)
+        .expect("seed faction org");
+    create_rep(
+        &store,
+        &id("rep.fame.honor"),
+        &alice,
+        &id("org.faction.seed"),
+        Visibility::Player,
+    )
+    .expect("seed live rep");
     let mut a = OrgArgs::new("org.faction.seams");
     a.cohesion_inputs.stock = vec![StockItem {
         item_ref: id("item.catalog.iron"),
@@ -1048,7 +1096,7 @@ fn org_report_resolves_stock_refs_rep_stays_excluded() {
     let report = dangling_report(&store).expect("report");
     assert!(
         report.is_empty(),
-        "live stock ref + excluded rep leaked: {}",
+        "live stock + live rep refs leaked: {}",
         report.render()
     );
 
@@ -1068,14 +1116,36 @@ fn org_report_resolves_stock_refs_rep_stays_excluded() {
         "retired stock ref misclassified: {:?}",
         report.render()
     );
-    // rep.* still never appears.
+    // The LIVE rep ref stays silent — liveness, not exclusion.
     assert!(
         !report
             .entries
             .iter()
             .any(|e| e.id.as_str().starts_with("rep.")),
-        "rep refs leaked: {}",
+        "live rep ref leaked: {}",
         report.render()
+    );
+
+    // T4 flip: retiring the rep makes it RESOLVE as Retired in the
+    // report — the T3 "rep stays excluded" seam is inverted (rep refs
+    // are liveness-resolved like stock, named distinctly per §1.2).
+    retire_rep(&store, &id("rep.fame.honor")).expect("retire rep");
+    let report = dangling_report(&store).expect("report");
+    let rep_status = report
+        .entries
+        .iter()
+        .find(|e| e.id.as_str() == "rep.fame.honor")
+        .map(|e| e.status);
+    assert_eq!(
+        rep_status,
+        Some(RefStatus::Retired),
+        "retired rep ref misclassified: {:?}",
+        report.render()
+    );
+    // Determinism: repeated runs are byte-equal.
+    assert_eq!(
+        report.render(),
+        dangling_report(&store).expect("report again").render()
     );
 }
 

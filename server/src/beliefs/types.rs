@@ -67,10 +67,10 @@ impl BeliefStance {
 /// * `edge` — `rel.edge.*` id; liveness-gated vs `edges`.
 /// * `char` / `org` / `item` — liveness-gated vs `characters.id` /
 ///   `orgs.org_id` / `item_catalog.catalog_id`.
-/// * `rep` — GRAMMAR-ONLY at T3: no liveness gate (the rep table
-///   lands T4; tension T3-a — T4 FLIPS: add the liveness gate +
-///   dangling participation; threads `ObjectiveCondition::Pred`
-///   pattern).
+/// * `rep` — liveness-gated vs the `rep` table since the T4 flip of
+///   tension T3-a (unknown vs retired named distinctly at write);
+///   rep refs PARTICIPATE in the dangling report (`anchored_id` is
+///   `Some`).
 /// * `pred` — GRAMMAR-ONLY at T3: no liveness gate (no pred table
 ///   until T8/T9; tension T3-f; arcs stake `pred.*` skip precedent).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -143,20 +143,20 @@ impl BeliefSubject {
     }
 
     /// The `EntityId` this subject anchors by — `Some` for the
-    /// liveness-gated `edge`/`char`/`org`/`item` kinds, `None` for
-    /// `chronicle` (a PK pair, not an id — write-time gate is the
-    /// enforcement, tension T3-e) and `rep`/`pred` (grammar-only at
-    /// T3, tensions T3-a/T3-f — no live set to classify against).
-    /// Used by the two-pass dangling report.
+    /// liveness-gated `edge`/`char`/`org`/`item` kinds AND `rep`
+    /// (since the T4 flip of tension T3-a — rep refs participate in
+    /// the dangling report), `None` for `chronicle` (a PK pair, not
+    /// an id — write-time gate is the enforcement, tension T3-e) and
+    /// `pred` (grammar-only at T3, tension T3-f — no live set to
+    /// classify against). Used by the two-pass dangling report.
     pub fn anchored_id(&self) -> Option<&EntityId> {
         match self {
             BeliefSubject::Edge(id)
             | BeliefSubject::Char(id)
             | BeliefSubject::Org(id)
-            | BeliefSubject::Item(id) => Some(id),
-            BeliefSubject::Chronicle { .. } | BeliefSubject::Rep(_) | BeliefSubject::Pred(_) => {
-                None
-            }
+            | BeliefSubject::Item(id)
+            | BeliefSubject::Rep(id) => Some(id),
+            BeliefSubject::Chronicle { .. } | BeliefSubject::Pred(_) => None,
         }
     }
 }

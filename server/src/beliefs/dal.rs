@@ -243,6 +243,18 @@ fn item_live(store: &Store, id: &EntityId) -> Result<bool, BeliefError> {
     Ok(!rows.is_empty())
 }
 
+/// Whether a `rep.*` subject anchor resolves to a LIVE `rep` row (the
+/// T4 flip of tension T3-a; per-module private existence copy — orgs
+/// `catalog_live` precedent: modules own their ref resolution, the
+/// reputation module owns rep CRUD).
+fn rep_live(store: &Store, id: &EntityId) -> Result<bool, BeliefError> {
+    let rows = store.query(
+        "SELECT rep_id FROM rep WHERE rep_id = ?",
+        &[Value::Text(id.as_str().to_string())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// Chronicle record existence by `(pass_id, step_seq)` PK pair (the
 /// derived id `{pass_id}#{step_seq}` is not an `EntityId`, so the pair
 /// is queried directly — arcs `chronicle_live` precedent).
@@ -279,9 +291,13 @@ fn require_live(id: &EntityId, anchor: &EntityId, live: bool) -> Result<(), Beli
 ///   the pair is excluded from the dangling report (tension T3-e).
 /// * `edge`/`char`/`org`/`item` — the anchor id must resolve to a
 ///   LIVE row ([`BeliefError::UnknownSubject`]).
-/// * `rep`/`pred` — GRAMMAR-ONLY at T3: NO liveness gate (the rep
-///   table lands T4 — tension T3-a; the pred table lands T8/T9 —
-///   tension T3-f). T4/T8-T9 FLIP: add the gate + dangling
+/// * `rep` — LIVENESS-GATED since the T4 flip of tension T3-a: the
+///   anchor must resolve to a LIVE `rep` row; unknown vs retired are
+///   named distinctly ([`BeliefError::UnknownRepSubject`] /
+///   [`BeliefError::RetiredRepSubject`] — tombstone beats absence,
+///   §1.2), and rep refs PARTICIPATE in the dangling report.
+/// * `pred` — GRAMMAR-ONLY at T3: NO liveness gate (the pred table
+///   lands T8/T9 — tension T3-f). T8-T9 FLIP: add the gate + dangling
 ///   participation (threads `ObjectiveCondition::Pred` pattern).
 fn gate_subject(store: &Store, id: &EntityId, subject: &BeliefSubject) -> Result<(), BeliefError> {
     match subject {
@@ -299,7 +315,31 @@ fn gate_subject(store: &Store, id: &EntityId, subject: &BeliefSubject) -> Result
         BeliefSubject::Char(anchor) => require_live(id, anchor, char_live(store, anchor)?),
         BeliefSubject::Org(anchor) => require_live(id, anchor, org_live(store, anchor)?),
         BeliefSubject::Item(anchor) => require_live(id, anchor, item_live(store, anchor)?),
-        BeliefSubject::Rep(_) | BeliefSubject::Pred(_) => Ok(()),
+        // T4 flip (tension T3-a): rep refs are liveness-gated vs the
+        // `rep` table; unknown vs retired named distinctly (tombstone
+        // beats absence — §1.2; the reputation module's own gate
+        // split). `pred` stays grammar-only (tension T3-f).
+        BeliefSubject::Rep(anchor) => {
+            if rep_live(store, anchor)? {
+                return Ok(());
+            }
+            let tombstoned = tombstone::get(store, anchor).map_err(|e| match e {
+                crate::tombstone::TombstoneError::Store(e) => BeliefError::Store(e),
+                crate::tombstone::TombstoneError::Id(e) => BeliefError::Id(e),
+            })?;
+            if tombstoned.is_some() {
+                Err(BeliefError::RetiredRepSubject {
+                    id: id.as_str().to_string(),
+                    raw: anchor.as_str().to_string(),
+                })
+            } else {
+                Err(BeliefError::UnknownRepSubject {
+                    id: id.as_str().to_string(),
+                    raw: anchor.as_str().to_string(),
+                })
+            }
+        }
+        BeliefSubject::Pred(_) => Ok(()),
     }
 }
 
@@ -743,11 +783,12 @@ pub fn beliefs_held_by_holder(
 
 // --- two-pass load-time dangling report (§1.2/§1.8) ---------------------------------
 
-/// Pass-1 live-id set: characters ∪ orgs ∪ edges ∪ item_catalog — the
-/// domains belief refs point at (holder `char.*`/`org.*`; subject
-/// `edge.*`/`char.*`/`org.*`/`item.*`). Corrupt rows refuse loudly;
-/// duplicate ids are impossible (PKs) — [`crate::ids::index_ids`]
-/// would name one as a data bug.
+/// Pass-1 live-id set: characters ∪ orgs ∪ edges ∪ item_catalog ∪ rep
+/// — the domains belief refs point at (holder `char.*`/`org.*`;
+/// subject `edge.*`/`char.*`/`org.*`/`item.*`/`rep.*` — the rep
+/// domain joined with the T4 flip of tension T3-a). Corrupt rows
+/// refuse loudly; duplicate ids are impossible (PKs) —
+/// [`crate::ids::index_ids`] would name one as a data bug.
 fn live_ref_ids(store: &Store) -> Result<IdIndex, BeliefError> {
     let mut ids: Vec<EntityId> = Vec::new();
     for row in store.query("SELECT id FROM characters ORDER BY id", &[])? {
@@ -768,17 +809,21 @@ fn live_ref_ids(store: &Store) -> Result<IdIndex, BeliefError> {
             "item_catalog.catalog_id",
         )?);
     }
+    for row in store.query("SELECT rep_id FROM rep ORDER BY rep_id", &[])? {
+        ids.push(parse_id_cell(&text(&row, 0, "rep_id")?, "rep.rep_id")?);
+    }
     Ok(ids::index_ids(ids.iter())?)
 }
 
 /// Pass-1 live set + pass-2 report (threads/edges `dangling_report`
 /// precedent): for every belief row, refs = `holder` + subject refs of
-/// the LIVE kinds only (`edge`/`char`/`org`/`item` —
-/// [`BeliefSubject::anchored_id`]); resolved against the union live id
-/// set and the tombstone index — retired ≠ missing
+/// the LIVE kinds (`edge`/`char`/`org`/`item`/`rep` —
+/// [`BeliefSubject::anchored_id`]; `rep` joined with the T4 flip of
+/// tension T3-a); resolved against the union live id set and the
+/// tombstone index — retired ≠ missing
 /// ([`crate::ids::find_dangling`]).
 ///
-/// EXCLUDED (named loudly — tensions T3-a/T3-e/T3-f, deliberate):
+/// EXCLUDED (named loudly — tensions T3-e/T3-f, deliberate):
 ///
 /// * subject `chronicle` `(pass_id, step_seq)` pairs — the derived
 ///   record id `{pass_id}#{step_seq}` is NOT an `EntityId`, and the
@@ -788,11 +833,11 @@ fn live_ref_ids(store: &Store) -> Result<IdIndex, BeliefError> {
 ///   PK ([`BeliefError::UnknownChronicleSubject`]), and chronicle is
 ///   append-only (no retirement), so a stored Missing pair is already
 ///   impossible.
-/// * subject `rep.*` — GRAMMAR-ONLY at T3: no rep liveness table exists
-///   until T4 (tension T3-a), so a stored rep ref cannot be classified.
-///   T4 FLIPS: add the liveness gate + report participation.
 /// * subject `pred.*` — GRAMMAR-ONLY at T3: no predicate table until
-///   T8/T9 (tension T3-f; arcs pred-skip precedent). T8/T9 FLIP likewise.
+///   T8/T9 (tension T3-f; arcs pred-skip precedent). T8/T9 FLIP
+///   likewise. (Rep refs were EXCLUDED at T3 too — tension T3-a — and
+///   PARTICIPATE since the T4 flip: liveness-gated at write AND
+///   classified here.)
 /// * `scope_anchor` — liveness-gated at WRITE via
 ///   [`Store::get_scope_instance`], and scope instances have no
 ///   retirement channel, so a stored scope ref is always
@@ -815,8 +860,8 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Beli
             })?,
         );
         let subject = parse_subject_cell(&text(&row, 1, "subject")?)?;
-        // Only the live-kind anchors classify; chronicle/rep/pred are
-        // excluded, named above (T3-a/T3-e/T3-f).
+        // Only the live-kind anchors classify; chronicle/pred are
+        // excluded, named above (T3-e/T3-f; rep participates since T4).
         if let Some(anchor) = subject.anchored_id() {
             refs.push(anchor.clone());
         }

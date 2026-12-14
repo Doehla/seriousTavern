@@ -207,18 +207,33 @@ fn catalog_live(store: &Store, id: &EntityId) -> Result<bool, OrgError> {
     Ok(!rows.is_empty())
 }
 
+/// Whether a `rep.*` cohesion-seam ref resolves to a LIVE `rep` row
+/// (T4 flip of the grammar-only seam — mirrors [`catalog_live`] and
+/// the T5 gate ordering; private per-module copy of the
+/// reputation-module existence check, the same modules-own-their-ref-
+/// resolution rule catalog_live documents).
+fn rep_live(store: &Store, id: &EntityId) -> Result<bool, OrgError> {
+    let rows = store.query(
+        "SELECT rep_id FROM rep WHERE rep_id = ?",
+        &[Value::Text(id.as_str().to_string())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// Pass-1 id set for the two-pass report (§1.2; characters
 /// `live_ref_ids` precedent — duplicated per-module rather than shared,
 /// the T3 review verdict): character ids ∪ edge ids ∪ event ids ∪
-/// scope-instance ids ∪ item-catalog ids (task 0007-T5 seam flip —
-/// stock refs resolve against the catalog; owned ids are EXCLUDED,
-/// stock is catalog-only). UNION RATIONALE (D2): org refs point at
+/// scope-instance ids ∪ item-catalog ids ∪ rep ids (task 0007-T5 seam
+/// flip — stock refs resolve against the catalog; owned ids are
+/// EXCLUDED, stock is catalog-only; T4 flip — cohesion rep refs resolve
+/// against the `rep` table). UNION RATIONALE (D2): org refs point at
 /// chars (membership/structure), edges (cohesion conflicts), events
-/// (pressure), scope instances (scope_ref + pressure scopes), and item
-/// catalog entries (cohesion stock); over-inclusion is safe because ids
-/// are domain-qualified (§1.2) — an extra domain in the union can never
-/// shadow a ref it does not own. Duplicate ids are impossible (PKs) —
-/// `index_ids` would name one as a data bug.
+/// (pressure), scope instances (scope_ref + pressure scopes), item
+/// catalog entries (cohesion stock), and rep records (cohesion rep
+/// seam); over-inclusion is safe because ids are domain-qualified
+/// (§1.2) — an extra domain in the union can never shadow a ref it
+/// does not own. Duplicate ids are impossible (PKs) — `index_ids`
+/// would name one as a data bug.
 fn live_ref_ids(store: &Store) -> Result<IdIndex, OrgError> {
     let mut ids: Vec<EntityId> = Vec::new();
     for row in store.query("SELECT id FROM characters ORDER BY id", &[])? {
@@ -241,6 +256,9 @@ fn live_ref_ids(store: &Store) -> Result<IdIndex, OrgError> {
         &[],
     )? {
         ids.push(parse_id(&text(&row, 0, "catalog_id")?)?);
+    }
+    for row in store.query("SELECT rep_id FROM rep ORDER BY rep_id", &[])? {
+        ids.push(parse_id(&text(&row, 0, "rep_id")?)?);
     }
     Ok(ids::index_ids(ids.iter())?)
 }
@@ -332,11 +350,13 @@ fn validate_structure(
 /// * `pressure.events` — EXISTENCE-GATED vs the events table
 ///   (id-addressable, `event_id` PK); `pressure.scopes` — `scope.*`
 ///   grammar + live scope instance (same gate class as org `scope_ref`).
-/// * `rep` — `rep.*` GRAMMAR-ONLY seam: §4.3's "T4 owns the reputation
-///   system" refers to the Narrative phase (§5 = task 0008, roadmap
-///   item 4), NOT this ticket — 0007 stores the seam only. No existence
-///   gate, and rep refs are EXCLUDED from the dangling report (recorded
-///   here so the resolution is not relitigated).
+/// * `rep` — `rep.*` refs EXISTENCE-GATED vs the `rep` table (the T4
+///   flip of the grammar-only seam — §4.3's "T4 owns the reputation
+///   system" IS task 0008, which landed the table). Gate order inside
+///   the loop is grammar → live-row (the T5 stock ordering: grammar
+///   fires first, so the `BadRepRef` refusals are unchanged); rep refs
+///   resolve in the dangling report (live silent / retired → Retired /
+///   missing → Missing).
 fn validate_cohesion_inputs(
     store: &Store,
     id: &EntityId,
@@ -396,6 +416,15 @@ fn validate_cohesion_inputs(
         if rep.domain() != "rep" {
             return Err(OrgError::BadRepRef {
                 raw: rep.as_str().to_string(),
+            });
+        }
+        // Existence gate LAST (T4 flip — T5 stock ordering): the
+        // grammar refusal above fires first, so BadRepRef keeps its
+        // named error.
+        if !rep_live(store, rep)? {
+            return Err(OrgError::UnknownRepRef {
+                id: id.as_str().to_string(),
+                rep_ref: rep.as_str().to_string(),
             });
         }
     }
@@ -745,12 +774,11 @@ pub fn retire_org(store: &Store, id: &EntityId, reason: &str) -> Result<(), OrgE
 /// `scope_ref` anchor + membership char refs + structure leadership and
 /// office char refs + cohesion conflict edge refs + cohesion pressure
 /// event and scope refs + cohesion stock item refs (task 0007-T5 seam
-/// flip); resolved against the union live id set (chars ∪ edges ∪
-/// events ∪ scope instances ∪ item-catalog entries — [`live_ref_ids`]
-/// rationale) and the tombstone index — retired ≠ missing
-/// ([`crate::ids::find_dangling`]). EXCLUDED (D2/D3, recorded so the
-/// exclusion is deliberate): `rep.*` refs (grammar-only seam until
-/// 0008 — no table to resolve against).
+/// flip) + cohesion rep seam refs (T4 flip); resolved against the
+/// union live id set (chars ∪ edges ∪ events ∪ scope instances ∪
+/// item-catalog entries ∪ rep records — [`live_ref_ids`] rationale)
+/// and the tombstone index — retired ≠ missing
+/// ([`crate::ids::find_dangling`]).
 pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, OrgError> {
     let live = live_ref_ids(store)?;
     let mut refs: Vec<EntityId> = Vec::new();
@@ -777,6 +805,10 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, OrgE
         // catalog rows at create/update; a retired catalog entry shows
         // up here as Retired, never Missing).
         refs.extend(inputs.stock.iter().map(|stock| stock.item_ref.clone()));
+        // Rep refs enter the report since the T4 flip (write-gated to
+        // live rep rows at create/update; a retired rep shows up here
+        // as Retired, never Missing).
+        refs.extend(inputs.rep.iter().cloned());
     }
     let tombstoned = tombstone::index(store).map_err(|e| match e {
         crate::tombstone::TombstoneError::Store(e) => OrgError::Store(e),

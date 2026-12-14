@@ -31,8 +31,10 @@ pub enum BeliefError {
     /// The subject passed grammar but its anchor ref names a dead
     /// `edge`/`char`/`org`/`item` row. `id` is the belief id, `raw`
     /// the offending ref. (`chronicle` pairs refuse via
-    /// [`BeliefError::UnknownChronicleSubject`]; `rep`/`pred` refs are
-    /// GRAMMAR-ONLY at T3 — tensions T3-a/T3-f, no liveness to gate.)
+    /// [`BeliefError::UnknownChronicleSubject`]; `rep` refs refuse via
+    /// [`BeliefError::UnknownRepSubject`]/[`BeliefError::RetiredRepSubject`]
+    /// since the T4 flip of tension T3-a; `pred` refs are
+    /// GRAMMAR-ONLY — tension T3-f, no liveness to gate.)
     UnknownSubject { id: String, raw: String },
     /// A subject `chronicle` anchor's `(pass_id, step_seq)` PK pair is
     /// absent from the `chronicle` table (write-time gate — the derived
@@ -40,6 +42,17 @@ pub enum BeliefError {
     /// pair is excluded from the EntityId-shaped dangling report,
     /// tension T3-e).
     UnknownChronicleSubject { pass_id: String, step_seq: i64 },
+    /// A subject `rep` anchor names a rep record that was never
+    /// created (write-time gate; the T4 flip of tension T3-a — rep
+    /// refs are liveness-gated vs the `rep` table and participate in
+    /// the dangling report; unknown ≠ retired, §1.2). `id` is the
+    /// belief id, `raw` the offending ref.
+    UnknownRepSubject { id: String, raw: String },
+    /// A subject `rep` anchor names a RETIRED rep record (tombstoned
+    /// — retired ≠ missing, §1.2; the write gate refuses retired refs
+    /// with this distinct named error, mirroring the reputation
+    /// module's unknown-vs-retired split).
+    RetiredRepSubject { id: String, raw: String },
     /// `holder` is not a valid id, or is not in a `char`/`org` domain
     /// (threads `BadGiver` precedent; org-level beliefs are
     /// first-class, §5.3 — domain check only, no second mechanism).
@@ -94,6 +107,18 @@ impl fmt::Display for BeliefError {
                 f,
                 "belief subject references unknown chronicle record `{pass_id}#{step_seq}`"
             ),
+            Self::UnknownRepSubject { id, raw } => {
+                write!(
+                    f,
+                    "belief `{id}` subject references unknown rep record `{raw}`"
+                )
+            }
+            Self::RetiredRepSubject { id, raw } => {
+                write!(
+                    f,
+                    "belief `{id}` subject references retired rep record `{raw}`"
+                )
+            }
             Self::BadHolder { raw } => {
                 write!(f, "belief holder `{raw}`: must be a `char.*` or `org.*` id")
             }

@@ -14,6 +14,7 @@ use crate::characters::CharacterError;
 use crate::edges::EdgeError;
 use crate::items::ItemError;
 use crate::orgs::OrgError;
+use crate::reputation::RepError;
 use crate::rules::RulesError;
 use crate::store::event::EventError;
 use crate::threads::ThreadError;
@@ -114,6 +115,14 @@ pub enum StoreError {
     /// the same cycle reason as Rules/Events/Calendar/Character/Edge/Org/
     /// Item/Arc/Thread.
     Belief(Box<BeliefError>),
+    /// Reputation-record failure (§5.4, task 0008-T4): named variants for
+    /// bad rep ids/duplicate or unknown reps (retired named distinctly)/
+    /// bad or unknown holder refs (char.*/org.*)/bad or unknown faction refs
+    /// (org.*)/pair-taken (one live record per holder+faction)/bad visibility
+    /// TEXT/bad rep.standing payloads/unknown delta evidence chronicle pairs
+    /// (0008-D1-D5). Boxed for the same cycle reason as Rules/Events/
+    /// Calendar/Character/Edge/Org/Item/Arc/Thread/Belief.
+    Rep(Box<RepError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -151,6 +160,7 @@ impl fmt::Display for StoreError {
             StoreError::Arc(e) => write!(f, "arc error: {e}"),
             StoreError::Thread(e) => write!(f, "thread error: {e}"),
             StoreError::Belief(e) => write!(f, "belief error: {e}"),
+            StoreError::Rep(e) => write!(f, "rep error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -237,5 +247,11 @@ impl From<ThreadError> for StoreError {
 impl From<BeliefError> for StoreError {
     fn from(e: BeliefError) -> Self {
         StoreError::Belief(Box::new(e))
+    }
+}
+
+impl From<RepError> for StoreError {
+    fn from(e: RepError) -> Self {
+        StoreError::Rep(Box::new(e))
     }
 }

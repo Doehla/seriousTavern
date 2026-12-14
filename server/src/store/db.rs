@@ -122,6 +122,7 @@ impl Store {
         crate::arcs::ensure_tables(&store)?;
         crate::threads::ensure_tables(&store)?;
         crate::beliefs::ensure_tables(&store)?;
+        crate::reputation::ensure_tables(&store)?;
         Ok(store)
     }
 
@@ -154,6 +155,7 @@ impl Store {
         crate::arcs::ensure_tables(&store)?;
         crate::threads::ensure_tables(&store)?;
         crate::beliefs::ensure_tables(&store)?;
+        crate::reputation::ensure_tables(&store)?;
         Ok(store)
     }
 

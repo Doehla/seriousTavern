@@ -31,14 +31,16 @@
 //!   is simulation-side §7): `stock` refs existence-gated vs the item
 //!   catalog since T5 (qty gated at T4), `conflicts` existence-gated vs
 //!   edges (NO kind check — kind is data), `pressure` events/scopes
-//!   existence-gated, `rep` grammar-only seam until 0008.
+//!   existence-gated, `rep` existence-gated vs the `rep` table since
+//!   the T4 flip.
 //!   `cohesion_level` is free text, required non-empty.
 //! * **Edges may reference orgs as endpoints** (D2): the `edges`
 //!   create path write-gates `org.*` endpoints to LIVE org rows; org
 //!   refs join the edges dangling-report union (endpoints; witnesses
 //!   stay char-only). Org's OWN dangling report resolves refs against
 //!   chars ∪ edges ∪ events ∪ scope instances ∪ item-catalog entries
-//!   (T5 flip), EXCLUDING rep refs (grammar-only seam until 0008).
+//!   (T5 flip) ∪ rep records (T4 flip — rep refs resolve, no longer
+//!   excluded).
 
 mod dal;
 mod error;

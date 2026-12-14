@@ -75,9 +75,15 @@ pub enum OrgError {
     /// row (§4.3/D3; existence-gated vs the items module since T5 —
     /// stock is catalog-only, owned rows never satisfy a stock ref).
     UnknownStockRef { id: String, stock_ref: String },
-    /// A cohesion rep-seam ref is not a `rep.*` id (§4.3/D3: grammar
-    /// -only seam until 0008 — no existence gate by design).
+    /// A cohesion rep-seam ref is not a `rep.*` id (§4.3/D3; grammar
+    /// gate — the existence gate lands as `UnknownRepRef` since the
+    /// T4 flip of the grammar-only seam).
     BadRepRef { raw: String },
+    /// A cohesion rep-seam ref does not resolve to a LIVE `rep` row
+    /// (§4.3/D3; existence-gated vs the reputation table since T4 —
+    /// grammar-first/liveness-last ordering mirrors the T5 stock gate;
+    /// retired vs missing is classified by the dangling report).
+    UnknownRepRef { id: String, rep_ref: String },
     /// A cohesion conflict ref does not resolve to a live edge row
     /// (§4.3/D3: existence-gated vs the edges table; NO kind check —
     /// discord/hostility filtering is consumer-side).
@@ -170,6 +176,11 @@ impl fmt::Display for OrgError {
             Self::BadRepRef { raw } => {
                 write!(f, "invalid cohesion rep ref `{raw}`: expected a `rep.*` id")
             }
+            Self::UnknownRepRef { id, rep_ref } => write!(
+                f,
+                "org `{id}` cohesion rep `{rep_ref}` does not resolve to a live \
+                 reputation record"
+            ),
             Self::UnknownConflictEdge { id, conflict } => write!(
                 f,
                 "org `{id}` cohesion conflict `{conflict}` does not resolve to a live edge"

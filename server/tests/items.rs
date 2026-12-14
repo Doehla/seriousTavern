@@ -26,6 +26,7 @@ use serious_tavern::orgs::{
     CohesionInputs, OrgError, OrgStructure, Provenance as OrgProvenance, StockItem, create_org,
     dangling_report as org_dangling_report, get_org, update_org,
 };
+use serious_tavern::reputation::create_rep;
 use serious_tavern::store::{
     EventError, EventRecord, ResourceReq, Store, create_event,
     dangling_report as event_dangling_report, get_event, update_event,
@@ -1141,6 +1142,34 @@ fn orgs_stock_refs_gate_roundtrip_and_retire_classification() {
     let tmp = TempStore::new("org-stock-seam");
     let store = tmp.create();
     seed_catalog(&store, "item.catalog.ration");
+    // T4 flip: rep refs are LIVENESS-GATED at write — the rep ref
+    // riding along below needs a live rep row (holder char + faction
+    // org are live rows).
+    let alice = seed_char(&store, "char.npc.alice", "Alice");
+    create_org(
+        &store,
+        &id("org.faction.seed"),
+        "faction",
+        OrgProvenance::Campaign,
+        None,
+        "Seed",
+        "Rep-seed fixture.",
+        None,
+        "player",
+        &OrgStructure::default(),
+        &[],
+        &CohesionInputs::default(),
+        "stable",
+    )
+    .expect("seed faction org");
+    create_rep(
+        &store,
+        &id("rep.fame.honor"),
+        &alice,
+        &id("org.faction.seed"),
+        Visibility::Player,
+    )
+    .expect("seed live rep");
 
     // Unknown stock ref → named refusal (the existence gate landed at
     // T5; grammar + qty still fire FIRST — see tests/orgs.rs).
@@ -1175,7 +1204,8 @@ fn orgs_stock_refs_gate_roundtrip_and_retire_classification() {
     }
 
     // Live stock ref accepted + round-trips through the read boundary
-    // (a rep ref rides along — grammar-only, still accepted).
+    // (a rep ref rides along — liveness-gated since the T4 flip, and
+    // seeded live above).
     create_org(
         &store,
         &id("org.faction.stocked"),
@@ -1256,7 +1286,7 @@ fn orgs_stock_refs_gate_roundtrip_and_retire_classification() {
     let report = org_dangling_report(&store).expect("org report");
     assert!(
         report.is_empty(),
-        "live stock + excluded rep leaked: {}",
+        "live stock + live rep leaked: {}",
         report.render()
     );
 
@@ -1280,7 +1310,7 @@ fn orgs_stock_refs_gate_roundtrip_and_retire_classification() {
             .entries
             .iter()
             .any(|e| e.id.as_str().starts_with("rep.")),
-        "rep refs stay excluded (grammar-only seam until 0008)"
+        "live rep ref leaked (liveness-gated since T4, retired refs resolve Retired)"
     );
 }
 

@@ -37,7 +37,9 @@
 //!   secret by omission, the layer FILTERS, never deletes.
 //! * **Seams for later systems**: `scope_ref` anchors an edge to a live
 //!   scope instance (§3.3, write-gated); `belief_ref` is the §5 belief
-//!   seam (grammar-only until 0008, excluded from the dangling report).
+//!   seam — existence-gated at creation against the `beliefs` table
+//!   (0008-T3 D4 flip; `UnknownBeliefRef`) and belief refs join the
+//!   dangling report (retired ≠ missing via tombstone).
 //! * **References are gated twice** (§1.2): create-time named refusals
 //!   and a load-time [`dangling_report`] (two-pass: load all → resolve
 //!   refs → report unresolved, retired ≠ missing via
