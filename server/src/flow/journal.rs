@@ -147,6 +147,9 @@ impl Journal {
         if let Err(e) = fs::create_dir_all(&self.root) {
             return Err(io_err(&self.root, e));
         }
+        // Serialization of the closed `JournalRecord` shape (fixed field
+        // types, brief D2) cannot fail; the wrap keeps the error vocabulary
+        // closed (`Io`) — an unreachable arm, not a second error variant.
         let mut line = serde_json::to_string(rec)
             .map_err(|e| io_err(&path, std::io::Error::other(e.to_string())))?;
         line.push('\n');
@@ -242,15 +245,24 @@ impl Journal {
         }
         let entries = fs::read_dir(&self.root).map_err(|e| io_err(&self.root, e))?;
         let mut removed = Vec::new();
-        let mut names: Vec<String> = entries
-            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        // Scan collects (name, is_file): a DIRECTORY named `<valid>.jsonl`
+        // is skipped — pruning targets sidecar files only, and `remove_file`
+        // on a directory would abort the scan mid-way with partial removal.
+        // Genuine I/O errors on real sidecar files still propagate below.
+        let mut entries_by_name: Vec<(String, bool)> = entries
+            .filter_map(|e| {
+                let entry = e.ok()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+                Some((name, is_file))
+            })
             .collect();
-        names.sort(); // deterministic scan order
-        for name in names {
+        entries_by_name.sort(); // deterministic scan order
+        for (name, is_file) in entries_by_name {
             let Some(stem) = name.strip_suffix(".jsonl") else {
                 continue;
             };
-            if !valid_pass_id(stem) || !is_superseded(stem) {
+            if !is_file || !valid_pass_id(stem) || !is_superseded(stem) {
                 continue;
             }
             let path = self.root.join(&name);

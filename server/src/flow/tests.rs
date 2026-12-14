@@ -788,18 +788,21 @@ fn prune_hooks() {
     // strays in the root: non-sidecar + invalid-grammar stem — untouched.
     std::fs::write(root.path().join("notes.txt"), "x").expect("write stray");
     std::fs::write(root.path().join("BAD.jsonl"), "x").expect("write stray");
+    // F5: a DIRECTORY with a valid-grammar stem is skipped by the scan.
+    std::fs::create_dir(root.path().join("pass_c.jsonl")).expect("create dir stray");
 
     assert!(journal.remove_pass("pass_a").expect("remove"));
     assert!(!root.path().join("pass_a.jsonl").exists());
     assert!(!journal.remove_pass("pass_a").expect("remove again")); // false when absent
 
     let removed = journal
-        .prune_superseded(|id| id == "pass_b")
+        .prune_superseded(|id| id == "pass_b" || id == "pass_c")
         .expect("prune");
     assert_eq!(removed, vec!["pass_b".to_string()]); // deterministic (sorted)
     assert!(!root.path().join("pass_b.jsonl").exists());
     assert!(root.path().join("notes.txt").exists());
     assert!(root.path().join("BAD.jsonl").exists());
+    assert!(root.path().join("pass_c.jsonl").is_dir()); // non-file skipped
 
     // absent root: empty results, no errors.
     let ghost = TempRoot::new("prune-ghost");
@@ -886,4 +889,120 @@ fn nonjournaled_run_ignores_journal_sidecars() {
     let outcome = run(&p, "pass_a", Ctx { log: vec![] }, &mut executor);
     assert!(matches!(outcome, Outcome::Success { .. }));
     assert_eq!(journal_lookup("pass_a", 0), None);
+}
+
+// T1-R1 (F1). Pin the D3 journal hook at the run level: the consult at the
+// ModelCall arm is the ONLY place the journaled path touches the journal
+// (and validates the pass id), so a grammar-invalid id surfaces as
+// Err(InvalidPassId). Without the consult the run would be Ok(Success) —
+// the pass_id is only embedded into outcomes on the non-journaled path —
+// so this test fails if the hook is removed: a real pin, not a tautology.
+#[test]
+fn run_journal_invalid_pass_id_is_err() {
+    let root = TempRoot::new("invalid-pass-id");
+    let journal = root.journal();
+    let p = pass(vec![Stage {
+        name: "s0",
+        run: emit_model,
+    }]);
+    let mut executor = RecordingExecutor::default();
+    let result = run_journal(&p, "BAD_ID", Ctx { log: vec![] }, &mut executor, &journal);
+    match result {
+        Err(JournalError::InvalidPassId { pass_id }) => assert_eq!(pass_id, "BAD_ID"),
+        other => panic!("expected Err(InvalidPassId), got {other:?}"),
+    }
+    assert!(executor.log.is_empty()); // failed at the consult, before any effect
+}
+
+/// Test executor whose restore hook fails (F2: `recover_journal`'s
+/// restore-failure arm); execute() records entries for the "nothing
+/// replayed" assertion. Otherwise a plain default-effect executor.
+#[derive(Default)]
+struct FailingRestoreExecutor {
+    executed: Vec<Entry>,
+}
+
+impl EffectExecutor for FailingRestoreExecutor {
+    fn execute(
+        &mut self,
+        pass_id: &str,
+        step_seq: usize,
+        effect: &Effect,
+    ) -> Result<(), FlowError> {
+        self.executed.push(Entry {
+            pass_id: pass_id.to_string(),
+            step_seq,
+            effect: effect.clone(),
+        });
+        Ok(())
+    }
+
+    fn restore(&mut self, _pass_id: &str) -> Result<(), FlowError> {
+        Err(FlowError::StageFailed {
+            step: "restore",
+            message: "rewind failed".to_string(),
+        })
+    }
+}
+
+// T1-R1 (F2). resume_journal smoke: the out-of-range clamp arm shares the
+// Phase-1 `resume_out_of_range` helper — same defensive Failed outcome
+// (mirrors the clamp assertion in lifecycle_pause_resume_round_trip).
+#[test]
+fn resume_journal_out_of_range_clamp() {
+    let root = TempRoot::new("resume-clamp");
+    let journal = root.journal();
+    let p = pass(vec![Stage {
+        name: "gate",
+        run: gate,
+    }]);
+    let mut executor = RecordingExecutor::default();
+    let clamped = resume_journal(
+        &p,
+        "pass-r1",
+        Ctx { log: vec![] },
+        5,
+        &mut executor,
+        &journal,
+    )
+    .expect("clamp is not a journal error");
+    match clamped {
+        Outcome::Failed(failure) => {
+            assert_eq!(failure.step, "resume");
+            assert!(matches!(failure.error, FlowError::StageFailed { .. }));
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(executor.log.is_empty()); // clamp fires before any stage runs
+}
+
+// T1-R1 (F2). recover_journal smoke: the restore-failure arm passes the
+// failed outcome through unchanged — no replay over divergent state
+// (mirrors Phase-1 recover()'s restore guard).
+#[test]
+fn recover_journal_restore_failure_passes_through() {
+    let root = TempRoot::new("recover-restore");
+    let journal = root.journal();
+    let p = pass(vec![Stage {
+        name: "s0",
+        run: emit_w2,
+    }]);
+    let mut executor = FailingRestoreExecutor::default();
+    let failed = Outcome::Failed(Failure {
+        step: "s0",
+        step_seq: 0,
+        error: FlowError::StageFailed {
+            step: "s0",
+            message: "boom".to_string(),
+        },
+        checkpoint: Checkpoint {
+            pass_id: "pass-r2".to_string(),
+            at_step: 0,
+            context: Ctx { log: vec![] },
+        },
+    });
+    let result = recover_journal(&p, failed.clone(), &mut executor, &journal)
+        .expect("restore failure is not a journal error");
+    assert_eq!(result, failed); // unchanged passthrough
+    assert!(executor.executed.is_empty()); // nothing replayed
 }
