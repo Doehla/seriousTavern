@@ -21,8 +21,9 @@ pub enum MemoryError {
     /// (strict row helpers refuse loudly; also an empty write vector —
     /// dim 0 is not an embedding).
     BadEmbedding { raw: String },
-    /// A `dim` cell is missing or not a non-negative integer (corrupt
-    /// row — the pin invariant is unrepresentable without it).
+    /// A `dim` cell is missing or not a positive integer (dim ≥ 1 —
+    /// dim 0 is not an embedding; corrupt row, the pin invariant is
+    /// unrepresentable without it).
     BadDim { raw: String },
     /// A summary drill-down targets a `summary_id` with no row.
     UnknownSummary { id: String },

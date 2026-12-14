@@ -555,6 +555,62 @@ fn summaries_round_trip_provenance_and_validate_tiers() {
     assert_eq!(count(&store, "summaries"), 2, "bad tiers wrote nothing");
 }
 
+/// Test-only pin of the derived `{pass_id}#{step_seq}` id grammar
+/// (ruling A3: the id shape is caller-owned; the DAL only round-trips
+/// whatever string it is given). Exactly one `#` separator, both
+/// segments non-empty — nothing more is enforced at the store layer.
+fn derived_summary_id_shape_ok(id: &str) -> bool {
+    let mut parts = id.split('#');
+    let (Some(pass_id), Some(step_seq), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !pass_id.is_empty() && !step_seq.is_empty()
+}
+
+#[test]
+fn derived_summary_id_grammar_shape_pins_and_round_trips() {
+    // Pin the validator itself: only the exact `{pass_id}#{step_seq}`
+    // shape passes — no separator, extra separators, or empty segments
+    // are all refused.
+    assert!(derived_summary_id_shape_ok("pass-1#3"));
+    assert!(derived_summary_id_shape_ok("campaign-0009#12"));
+    assert!(!derived_summary_id_shape_ok("pass-1"), "no separator");
+    assert!(!derived_summary_id_shape_ok("pass-1#2#3"), "two separators");
+    assert!(!derived_summary_id_shape_ok("#3"), "empty pass segment");
+    assert!(
+        !derived_summary_id_shape_ok("pass-1#"),
+        "empty step segment"
+    );
+    assert!(!derived_summary_id_shape_ok(""), "empty id");
+
+    // The shared fixture helper produces conforming ids.
+    assert!(derived_summary_id_shape_ok(
+        &tier1_summary("pass-9#2", &["chron-1"]).summary_id
+    ));
+
+    // Round-trip: a well-formed derived id is stored and returned
+    // verbatim — through both the tier listing and the drill-down
+    // provenance path (AC6) — and still matches the shape contract.
+    let tmp = TempStore::new("id-grammar");
+    let store = tmp.create();
+    let summary = tier1_summary("pass-9#2", &["chron-1", "chron-2"]);
+    create_summary(&store, &summary).expect("create");
+    let rows = get_summaries(&store, 1, None).expect("get");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].summary_id, "pass-9#2");
+    assert!(derived_summary_id_shape_ok(&rows[0].summary_id));
+    assert_eq!(
+        summary_sources(&store, &rows[0].summary_id).expect("sources"),
+        vec!["chron-1".to_string(), "chron-2".to_string()]
+    );
+    // Reopen: the id survives the barrier unchanged (shape stable).
+    drop(store);
+    let store = tmp.open();
+    let rows = get_summaries(&store, 1, None).expect("get after open");
+    assert_eq!(rows[0].summary_id, "pass-9#2");
+    assert!(derived_summary_id_shape_ok(&rows[0].summary_id));
+}
+
 // --- 8. souls (upsert replaces; compression exemption marker) -----------------
 
 #[test]

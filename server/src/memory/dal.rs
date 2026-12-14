@@ -511,28 +511,25 @@ pub fn list_summaries(
     if let Some(t) = tier.filter(|t| !(1..=3).contains(t)) {
         return Err(MemoryError::BadTier { tier: t });
     }
+    // Build (clause, param) pairs in one pass so the WHERE text and the
+    // positional params can never drift out of order.
     let mut sql = String::from("SELECT ");
     sql.push_str(SUMMARY_COLUMNS);
     sql.push_str(" FROM summaries");
-    let mut params: Vec<Value> = Vec::new();
-    let mut clauses: Vec<&str> = Vec::new();
-    if tier.is_some() {
-        clauses.push("tier = ?");
+    let mut filters: Vec<(&str, Value)> = Vec::new();
+    if let Some(t) = tier {
+        filters.push(("tier = ?", Value::Integer(t)));
     }
-    if scope.is_some() {
-        clauses.push("scope = ?");
+    if let Some(s) = scope {
+        filters.push(("scope = ?", Value::Text(s.to_string())));
     }
-    if !clauses.is_empty() {
+    if !filters.is_empty() {
         sql.push_str(" WHERE ");
+        let clauses: Vec<&str> = filters.iter().map(|(clause, _)| *clause).collect();
         sql.push_str(&clauses.join(" AND "));
     }
     sql.push_str(" ORDER BY summary_id");
-    if let Some(t) = tier {
-        params.push(Value::Integer(t));
-    }
-    if let Some(s) = scope {
-        params.push(Value::Text(s.to_string()));
-    }
+    let params: Vec<Value> = filters.into_iter().map(|(_, v)| v).collect();
     let rows = store.query(&sql, &params).map_err(MemoryError::Store)?;
     rows.iter().map(row_to_summary).collect()
 }
