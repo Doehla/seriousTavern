@@ -20,7 +20,10 @@ mod tests;
 
 pub use effect::{Effect, ModelCallEffect};
 pub use executor::EffectExecutor;
-pub use journal::{JournalRecord, journal_lookup};
+pub use journal::{
+    BadReason, DiscardedObservation, GmDisposition, Journal, JournalError, JournalRecord,
+    ReplayDecision, gm_disposition, journal_lookup, load_bearing, replay_decision,
+};
 pub use outcome::{Checkpoint, Failure, FlowError, Lifecycle, Outcome};
-pub use runner::{recover, resume, run};
+pub use runner::{recover, recover_journal, resume, resume_journal, run, run_journal};
 pub use stage::{Pass, Stage, StageFn};

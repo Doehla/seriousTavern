@@ -1,6 +1,8 @@
 //! Unit tests for the §9 flow runner (split from the former flat file).
 
 use super::*;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Debug, PartialEq, Clone)]
 struct Ctx {
@@ -540,4 +542,348 @@ fn journal_lookup_stub_returns_none() {
     assert_eq!(journal_lookup("any-pass", 0), None);
     assert_eq!(journal_lookup("any-pass", usize::MAX), None);
     assert_eq!(journal_lookup("", 0), None);
+}
+
+// --- 0009-T1: journal sidecar I/O + replay re-injection -------------------------
+
+/// Test-scoped journal root: unique per test (pid + counter + label),
+/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
+struct TempRoot {
+    dir: PathBuf,
+}
+
+impl TempRoot {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "st-flow-journal-{}-{}-{}",
+            std::process::id(),
+            n,
+            label
+        ));
+        let _ = std::fs::remove_dir_all(&dir); // stale from a failed run
+        std::fs::create_dir_all(&dir).expect("create temp journal dir");
+        Self { dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Journal handle with a FIXED clock (D5): timestamps deterministic.
+    fn journal(&self) -> Journal {
+        Journal::with_clock(self.path(), || "t0".to_string())
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn record(pass_id: &str, step_seq: usize, input_hash: &str) -> JournalRecord {
+    JournalRecord {
+        pass_id: pass_id.to_string(),
+        step_seq,
+        profile_id: "profile".to_string(),
+        input_hash: input_hash.to_string(),
+        output: serde_json::json!({ "text": format!("out-{pass_id}-{step_seq}") }),
+        model: "model".to_string(),
+        timestamp: "t0".to_string(),
+    }
+}
+
+fn call(input_hash: &str) -> ModelCallEffect {
+    ModelCallEffect {
+        profile_id: "profile".to_string(),
+        input_hash: input_hash.to_string(),
+        model: "model".to_string(),
+    }
+}
+
+// T1-1. Roundtrip: append N → load_pass in order; lookup by (pass_id,
+// step_seq); cross-pass isolation; absent step = Ok(None); invalid pass id
+// rejected by the filename-safety grammar (D1/A2).
+#[test]
+fn journal_roundtrip_and_isolation() {
+    let root = TempRoot::new("roundtrip");
+    let journal = root.journal();
+    for step in 0..3 {
+        journal
+            .append(&record("pass_a", step, &format!("h{step}")))
+            .expect("append");
+    }
+    journal
+        .append(&record("pass_b", 0, "hb0"))
+        .expect("append pass_b");
+
+    // load_pass: file order, own pass only.
+    let loaded = journal.load_pass("pass_a").expect("load_pass");
+    assert_eq!(loaded.len(), 3);
+    assert_eq!(loaded[1].step_seq, 1);
+    assert_eq!(loaded[2].input_hash, "h2");
+
+    // lookup by key; cross-pass isolation.
+    let hit = journal.lookup("pass_a", 2).expect("lookup").expect("hit");
+    assert_eq!(hit.input_hash, "h2");
+    let b = journal.lookup("pass_b", 0).expect("lookup").expect("hit");
+    assert_eq!(b.input_hash, "hb0");
+    assert!(journal.lookup("pass_a", 5).expect("lookup").is_none()); // absent step
+    assert!(journal.load_pass("pass_missing").expect("load").is_empty());
+
+    // Invalid pass ids (filename safety): rejected everywhere.
+    assert!(matches!(
+        journal.lookup("../escape", 0),
+        Err(JournalError::InvalidPassId { pass_id }) if pass_id == "../escape"
+    ));
+    assert!(matches!(
+        journal.append(&record("BAD_ID", 0, "h")),
+        Err(JournalError::InvalidPassId { .. })
+    ));
+    assert!(matches!(
+        journal.remove_pass(""),
+        Err(JournalError::InvalidPassId { .. })
+    ));
+}
+
+// T1-2. Replay fidelity / zero model calls (D3, decision-fn level; transport
+// exec lands T4/T8): hit + matching hash → Reinject (verbatim, no new
+// append); mismatch → ReInvoke(Stale); absent → ReInvoke(Absent). The
+// journaled run over a seeded sidecar re-injects: sidecar byte-identical,
+// no live executor call, call still collected as a value (A4: replay is
+// observable via journal state + decision fn, not a new Outcome field).
+#[test]
+fn replay_decision_and_reinject_zero_reappend() {
+    // pure decision fn
+    let stored = record("pass_a", 0, "hash-1");
+    assert_eq!(
+        replay_decision(Some(&stored), &call("hash-1")),
+        ReplayDecision::Reinject
+    );
+    assert_eq!(
+        replay_decision(Some(&stored), &call("hash-2")),
+        ReplayDecision::ReInvoke(BadReason::Stale)
+    );
+    assert_eq!(
+        replay_decision(None, &call("hash-1")),
+        ReplayDecision::ReInvoke(BadReason::Absent)
+    );
+
+    // journaled run over a seeded sidecar: Reinject ⇒ zero re-append.
+    let root = TempRoot::new("reinject");
+    let journal = root.journal();
+    journal.append(&record("pass_a", 0, "hash")).expect("seed");
+    let before = std::fs::read(root.path().join("pass_a.jsonl")).expect("read");
+
+    let p = pass(vec![Stage {
+        name: "s0",
+        run: emit_model, // emits ModelCall(input_hash "hash") + StoreWrite
+    }]);
+    let mut executor = RecordingExecutor::default();
+    let outcome = run_journal(&p, "pass_a", Ctx { log: vec![] }, &mut executor, &journal)
+        .expect("run_journal");
+    match outcome {
+        Outcome::Success { model_calls, .. } => {
+            assert_eq!(model_calls.len(), 1); // call collected as a value
+        }
+        other => panic!("expected Success, got {other:?}"),
+    }
+    // zero live calls beyond the StoreWrite: the ModelCall never executes.
+    assert_eq!(executor.log.len(), 1);
+    // Reinject is idempotent: the sidecar is untouched (no new append).
+    let after = std::fs::read(root.path().join("pass_a.jsonl")).expect("read");
+    assert_eq!(before, after);
+}
+
+// T1-3a. Corrupt fixtures (D4): unparseable line / missing field are
+// skipped for valid keys; a step with no valid record but corrupt lines
+// nearby surfaces Corrupt; load_pass keeps only valid lines; a trailing
+// partial line (crash mid-write) is ignored.
+#[test]
+fn corrupt_lines_skip_and_surface() {
+    let root = TempRoot::new("corrupt");
+    let journal = root.journal();
+    std::fs::write(
+        root.path().join("pass_a.jsonl"),
+        concat!(
+            "{\"pass_id\":\"pass_a\",\"step_seq\":0,\"profile_id\":\"p\",\"input_hash\":\"h0\",\"output\":{},\"model\":\"m\",\"timestamp\":\"t0\"}\n",
+            "not json at all\n",
+            "{\"pass_id\":\"pass_a\",\"step_seq\":1,\"profile_id\":\"p\"}\n",
+            "{\"pass_id\":\"pass_a\",\"step_seq\":2", // trailing partial: no newline
+        ),
+    )
+    .expect("write fixture");
+
+    // corrupt lines skipped: the valid record for step 0 still resolves.
+    let hit = journal.lookup("pass_a", 0).expect("lookup").expect("hit");
+    assert_eq!(hit.input_hash, "h0");
+    // no valid record for the step, but the sidecar holds corruption →
+    // surfaced as Corrupt (runner maps it to ReInvoke(Corrupt), never Err).
+    assert!(matches!(
+        journal.lookup("pass_a", 5),
+        Err(JournalError::Corrupt { .. })
+    ));
+    // load_pass is lenient: only the valid line survives.
+    assert_eq!(journal.load_pass("pass_a").expect("load").len(), 1);
+}
+
+// T1-3b. Discard under append-only (D4/A6): NO in-place deletion — a
+// re-invoke appends a fresh record for the same (pass_id, step_seq) and
+// lookup returns the LAST valid record (last-write-wins).
+#[test]
+fn reappend_supersedes_last_write_wins() {
+    let root = TempRoot::new("supersede");
+    let journal = root.journal();
+    let stale = record("pass_b", 0, "old-hash");
+    journal.append(&stale).expect("append stale");
+    let mut fresh = record("pass_b", 0, "new-hash");
+    fresh.timestamp = "t1".to_string();
+    fresh.output = serde_json::json!({ "text": "fresh" });
+    journal.append(&fresh).expect("append fresh");
+
+    // last valid wins; history kept (append-only, file granularity prune = D6).
+    let hit = journal.lookup("pass_b", 0).expect("lookup").expect("hit");
+    assert_eq!(hit.input_hash, "new-hash");
+    assert_eq!(journal.load_pass("pass_b").expect("load").len(), 2);
+    let text = std::fs::read_to_string(root.path().join("pass_b.jsonl")).expect("read");
+    assert_eq!(text.lines().count(), 2);
+
+    // hash mismatch vs a new call → ReInvoke(Stale) (replay identity keys
+    // on content).
+    assert_eq!(
+        replay_decision(Some(&hit), &call("other")),
+        ReplayDecision::ReInvoke(BadReason::Stale)
+    );
+}
+
+// T1-3c. Corrupt sidecar never fails the run (D4): the journaled path
+// discards + re-invokes; only I/O errors / invalid pass ids propagate.
+#[test]
+fn journaled_run_discards_corrupt_without_error() {
+    let root = TempRoot::new("corrupt-run");
+    let journal = root.journal();
+    std::fs::write(root.path().join("pass_c.jsonl"), "{ broken\n").expect("write fixture");
+
+    let p = pass(vec![Stage {
+        name: "s0",
+        run: emit_model,
+    }]);
+    let mut executor = RecordingExecutor::default();
+    let outcome = run_journal(&p, "pass_c", Ctx { log: vec![] }, &mut executor, &journal)
+        .expect("corrupt is discarded, not Err");
+    assert!(matches!(outcome, Outcome::Success { .. }));
+}
+
+// T1-4. Prune hooks (D6, API only — no scheduler): remove_pass deletes the
+// sidecar and reports false when absent; prune_superseded is predicate-only
+// (caller policy) and leaves stray/invalid-grammar files alone.
+#[test]
+fn prune_hooks() {
+    let root = TempRoot::new("prune");
+    let journal = root.journal();
+    journal.append(&record("pass_a", 0, "h")).expect("append a");
+    journal.append(&record("pass_b", 0, "h")).expect("append b");
+    // strays in the root: non-sidecar + invalid-grammar stem — untouched.
+    std::fs::write(root.path().join("notes.txt"), "x").expect("write stray");
+    std::fs::write(root.path().join("BAD.jsonl"), "x").expect("write stray");
+
+    assert!(journal.remove_pass("pass_a").expect("remove"));
+    assert!(!root.path().join("pass_a.jsonl").exists());
+    assert!(!journal.remove_pass("pass_a").expect("remove again")); // false when absent
+
+    let removed = journal
+        .prune_superseded(|id| id == "pass_b")
+        .expect("prune");
+    assert_eq!(removed, vec!["pass_b".to_string()]); // deterministic (sorted)
+    assert!(!root.path().join("pass_b.jsonl").exists());
+    assert!(root.path().join("notes.txt").exists());
+    assert!(root.path().join("BAD.jsonl").exists());
+
+    // absent root: empty results, no errors.
+    let ghost = TempRoot::new("prune-ghost");
+    let absent_root = ghost.path().join("does-not-exist");
+    let ghost_journal = Journal::with_clock(&absent_root, || "t0".to_string());
+    assert!(
+        ghost_journal
+            .prune_superseded(|_| true)
+            .expect("prune")
+            .is_empty()
+    );
+    assert!(!ghost_journal.remove_pass("nope").expect("remove"));
+}
+
+// T1-5. Determinism (D5): with_clock(fixed) ⇒ byte-identical sidecars for
+// identical records; the prod default only needs to produce a usable stamp
+// (wall clock never asserted — rules/dal precedent).
+#[test]
+fn fixed_clock_yields_byte_identical_files() {
+    let root_a = TempRoot::new("det-a");
+    let root_b = TempRoot::new("det-b");
+    let ja = Journal::with_clock(root_a.path(), || "fixed-ts".to_string());
+    let jb = Journal::with_clock(root_b.path(), || "fixed-ts".to_string());
+    assert_eq!(ja.timestamp(), "fixed-ts");
+    for journal in [&ja, &jb] {
+        for step in 0..2 {
+            let mut rec = record("pass_a", step, "h");
+            rec.timestamp = journal.timestamp(); // caller-set, never I/O (D5)
+            journal.append(&rec).expect("append");
+        }
+    }
+    let fa = std::fs::read(root_a.path().join("pass_a.jsonl")).expect("read a");
+    let fb = std::fs::read(root_b.path().join("pass_a.jsonl")).expect("read b");
+    assert_eq!(fa, fb);
+
+    // prod default: usable non-empty stamp, appends work (no value asserted).
+    let prod = Journal::new(root_a.path());
+    assert!(!prod.timestamp().is_empty());
+    prod.append(&record("pass_prod", 0, "h")).expect("append");
+}
+
+// T1-6 (vocabulary). load_bearing defaults false ⇒ silent discard;
+// load-bearing discards map to GmCorrective, others to DiscardReinvoke
+// (D4; chronicle emission wired T4/T8).
+#[test]
+fn load_bearing_and_gm_disposition() {
+    assert!(!load_bearing(false, true)); // not bad → not load-bearing
+    assert!(load_bearing(true, true)); // bad + committed downstream → load-bearing
+    assert!(!load_bearing(true, false)); // default: silent discard + re-invoke
+
+    let obs = DiscardedObservation {
+        pass_id: "pass_a".to_string(),
+        step_seq: 0,
+        reason: BadReason::Stale,
+        load_bearing: true,
+    };
+    assert_eq!(gm_disposition(&obs), GmDisposition::GmCorrective);
+    let silent = DiscardedObservation {
+        load_bearing: false,
+        ..obs
+    };
+    assert_eq!(gm_disposition(&silent), GmDisposition::DiscardReinvoke);
+}
+
+// T1-6 (regression, A1): the stub free fn stays None for any input — the
+// non-journaled path is untouched (pinned above at
+// journal_lookup_stub_returns_none; run/resume/recover signatures and
+// behavior are additive-preserved per D2).
+#[test]
+fn nonjournaled_run_ignores_journal_sidecars() {
+    let root = TempRoot::new("regression");
+    let journal = root.journal();
+    journal
+        .append(&record("pass_a", 0, "hash"))
+        .expect("append");
+
+    // The plain Phase-1 surface never reads sidecars: same outcome with or
+    // without a seeded journal (stub consult stays None).
+    let p = pass(vec![Stage {
+        name: "s0",
+        run: emit_model,
+    }]);
+    let mut executor = RecordingExecutor::default();
+    let outcome = run(&p, "pass_a", Ctx { log: vec![] }, &mut executor);
+    assert!(matches!(outcome, Outcome::Success { .. }));
+    assert_eq!(journal_lookup("pass_a", 0), None);
 }
