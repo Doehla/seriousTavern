@@ -10,6 +10,7 @@ pub mod campaign;
 pub mod characters;
 pub mod chronicle;
 pub mod cli;
+pub mod compaction;
 pub mod config;
 pub mod edges;
 pub mod flow;
