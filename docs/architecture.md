@@ -495,6 +495,17 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   summary reuses id `{pass_id}#0` in the SUMMARIES table — distinct
   from the chronicle id space, hash-gated idempotent supersede, no
   PK collision.
+- **2026-12-14 — LLM HTTP timeout policy deferred to live endpoint
+  wiring.** `HttpTransport` runs with reqwest defaults (no request
+  timeout). Phase 5 (task 0009) shipped the turn pipeline as library
+  modules with no live `LlmClient`/`HttpTransport` instantiation in
+  `src` (main.rs wires neither), so the hang risk is latent, not live.
+  Enforcement — timeout value, retry vs fallback-chain-only, error
+  mapping — lands with the ticket that wires real endpoints (Phase 7
+  HTTP surface); the deterministic-testing rule (no network / no
+  wall-clock) excludes behavioral timeout tests until then. Recorded
+  from the 0009 pre-ship audit (finding 1, ship blocker); resolves
+  the former Open question of the same name.
 
 ## Open questions
 
@@ -503,10 +514,9 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   commit hashes (engine-level `/dev/urandom` in doltlite's VFS; verified
   empirically during 0003-T3 QA). Consequence: never use commit hashes for
   cross-store equality or dedupe — only for identity _within_ one store.
-- HTTP timeout/retry policy: `HttpTransport` runs with reqwest defaults
-  (no timeout) — fine for the manual smoke path, but the pipeline phase
-  must add a timeout policy (and decide retry vs fallback-chain-only)
-  before LLM calls ride the turn pipeline.
+- LLM HTTP timeout/retry policy: **resolved 2026-12-14 — deferred**
+  (see Decisions log): enforcement lands with the live endpoint
+  wiring ticket (Phase 7 HTTP surface), not before.
 - Lore tier promotion gate: the lore store permits evolving→static
   promotion via an ordinary update (one-way door, then frozen); §3.1 ties
   the static tier to baseline origin + GM-directed proposals. When the

@@ -110,8 +110,10 @@ pub struct HttpTransport {
 
 impl HttpTransport {
     /// No request timeout by default (reqwest's default): acceptable
-    /// for the manual smoke path; the pipeline phase adds a timeout
-    /// policy once LLM calls run inside the executor.
+    /// for the manual smoke path. Timeout/retry policy is deferred to
+    /// the live endpoint wiring ticket — see `docs/architecture.md`
+    /// Decisions log, 2026-12-14 (no live `HttpTransport`
+    /// instantiation exists in `src` yet).
     pub fn new() -> Self {
         Self {
             client: reqwest::Client::new(),
