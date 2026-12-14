@@ -19,6 +19,7 @@ pub mod characters;
 pub mod edges;
 pub mod items;
 pub mod lore;
+pub mod narrative;
 pub mod orgs;
 pub mod rules;
 
@@ -165,5 +166,10 @@ mod tests {
         assert_eq!(orgs_names, vec!["org_query"]);
         let items_names: Vec<&str> = items::fetch_tools().iter().map(|t| t.name).collect();
         assert_eq!(items_names, vec!["inventory_query"]);
+        let narrative_names: Vec<&str> = narrative::fetch_tools().iter().map(|t| t.name).collect();
+        assert_eq!(
+            narrative_names,
+            vec!["arc_query", "thread_query", "belief_query", "rep_query"]
+        );
     }
 }
