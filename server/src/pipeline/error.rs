@@ -35,6 +35,21 @@ pub enum PipelineError {
     /// Caller-supplied pass id violates the §1.2 word-segment grammar
     /// (`^[a-z][a-z0-9_]*$`), so it can never name a journal sidecar.
     PassIdInvalid(String),
+    /// A stage's role has no profile wiring (0009-T8 D5): the template's
+    /// `profile` binding (if any) plus the `LlmConfig.roles` chain both
+    /// failed to resolve a profile for the role. Surfaces as a named-step
+    /// failure at the §9 seam — never a silent fallback.
+    ProfileUnresolved {
+        /// The role whose chain could not resolve (named per §9.1).
+        role: crate::llm::Role,
+    },
+    /// The generalized journal-aware exec helper's bounded re-invoke path
+    /// (0009-T8 D1/D5) exhausted its single retry (A4): the first re-invoke
+    /// failed AND the one bounded retry failed. Named failure, never looped.
+    /// (The T4 pipeline driver's own bounded path keeps mapping the second
+    /// failure to [`PipelineError::ModelCall`] — pin
+    /// `bounded_retry_second_failure_is_named`.)
+    ReInvokeExhausted,
 }
 
 impl fmt::Display for PipelineError {
@@ -48,6 +63,12 @@ impl fmt::Display for PipelineError {
             Self::ModelCall(e) => write!(f, "model call failed: {e}"),
             Self::StageFailed(e) => write!(f, "{e}"),
             Self::PassIdInvalid(id) => write!(f, "invalid pass id: {id:?}"),
+            Self::ProfileUnresolved { role } => {
+                write!(f, "no profile resolves for role: {}", role.key())
+            }
+            Self::ReInvokeExhausted => {
+                write!(f, "bounded re-invoke exhausted (1 retry) without success")
+            }
         }
     }
 }

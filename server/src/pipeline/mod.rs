@@ -15,10 +15,15 @@ pub mod error;
 pub mod summary;
 pub mod tracker;
 mod validate;
+pub mod wiring;
 
 pub use context::{CallSpec, TurnContext};
 pub use error::PipelineError;
 pub use tracker::{QueuedTracker, SCENE_TRACKER_SCHEMA, SceneTracker, Topics, TrackerCharacter};
+pub use wiring::{
+    JournaledCall, PipelineCommitExecutor, exec_journaled_call, gm_disposition_for_discard,
+    pipeline_bad_obs_predicate,
+};
 
 use crate::flow::{
     EffectExecutor, FlowError, Journal, JournalError, JournalRecord, Outcome, Pass, ReplayDecision,
