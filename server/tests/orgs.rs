@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use doltlite::Value;
 use serde_json::json;
 
+use serious_tavern::beliefs::{BeliefStance, BeliefSubject, create_belief};
 use serious_tavern::calendar::Date;
 use serious_tavern::characters::{
     Provenance as CharProvenance, create_character, retire_character,
@@ -681,7 +682,19 @@ fn edges_report_classifies_org_refs() {
         &alice,
         "ally",
     );
-    // Belief seam ref: grammar-only, EXCLUDED from the report.
+    // Belief seam ref: existence-gated at create (0008-T3 D4) — seed a
+    // LIVE belief for the edge to refer; a live ref never appears in
+    // the report either way.
+    create_belief(
+        &store,
+        &id("belief.conviction.trust"),
+        &BeliefSubject::Char(bob.clone()),
+        &alice,
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed belief");
     create_edge(
         &store,
         &id("rel.edge.alice-bob-belief"),
@@ -732,7 +745,7 @@ fn edges_report_classifies_org_refs() {
         status("org.faction.ghost-witness"),
         Some(RefStatus::Missing)
     );
-    // Live refs never reported; belief seam excluded.
+    // Live refs never reported — including the live belief seam.
     assert_eq!(status("char.npc.alice"), None);
     assert_eq!(status("char.npc.bob"), None);
     assert_eq!(status("belief.conviction.trust"), None);

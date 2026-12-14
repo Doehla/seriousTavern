@@ -4,6 +4,7 @@
 //! static frontend (from `client/dist` when it exists).
 
 pub mod arcs;
+pub mod beliefs;
 pub mod calendar;
 pub mod campaign;
 pub mod characters;

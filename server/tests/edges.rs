@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use doltlite::Value;
 use serde_json::json;
 
+use serious_tavern::beliefs::{BeliefStance, BeliefSubject, create_belief, retire_belief};
 use serious_tavern::characters::{Provenance, create_character};
 use serious_tavern::edges::{
     EdgeError, EdgeFilter, create_edge, dangling_report, ensure_tables, evolution_for_edge,
@@ -127,8 +128,17 @@ fn seed_edge(
 }
 
 /// Seed an edge row directly (bypassing the create gates — characters
-/// `seed_dangling_row` precedent) so its refs dangle.
-fn seed_raw_edge(store: &Store, edge: &str, from: &str, to: &str, scope_ref: Option<&str>) {
+/// `seed_dangling_row` precedent) so its refs dangle. `belief_ref` is
+/// raw too: the create gate (0008-T3 D4) refuses nonexistent beliefs, so
+/// a never-existing belief_ref can ONLY enter via this raw path.
+fn seed_raw_edge(
+    store: &Store,
+    edge: &str,
+    from: &str,
+    to: &str,
+    scope_ref: Option<&str>,
+    belief_ref: Option<&str>,
+) {
     let witnesses = serde_json::Value::Array(Vec::new());
     store
         .query(
@@ -148,7 +158,9 @@ fn seed_raw_edge(store: &Store, edge: &str, from: &str, to: &str, scope_ref: Opt
                 scope_ref
                     .map(|s| Value::Text(s.to_string()))
                     .unwrap_or(Value::Null),
-                Value::Null,
+                belief_ref
+                    .map(|s| Value::Text(s.to_string()))
+                    .unwrap_or(Value::Null),
                 Value::Text(witnesses.to_string()),
             ],
         )
@@ -166,6 +178,20 @@ fn crud_roundtrip_and_filters() {
     scope_fixture(&store);
     let scope = id("scope.region.theland");
     let guild = id("org.faction.guild");
+
+    // The belief_ref is existence-gated at create (0008-T3 D4): seed a
+    // live belief for the edge to reference (the round-trip assertion
+    // below stays — the seam now resolves against belief RECORDS).
+    create_belief(
+        &store,
+        &id("belief.conviction.trust"),
+        &BeliefSubject::Char(bob.clone()),
+        &alice,
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed belief");
 
     // The guild is an ungated WITNESS (never write-gated — T3 ruling),
     // so no org row is needed; org ENDPOINT refs are write-gated (T4).
@@ -749,8 +775,31 @@ fn retirement_and_dangling() {
         None,
         &[],
     );
-    // Belief seam ref: grammar-only, EXCLUDED from the report (no belief
-    // storage until 0008).
+    // Belief seam refs are existence-gated at create and REPORTED
+    // (0008-T3 D4 — the old exclusion is REMOVED): live beliefs back
+    // the gated edges; a raw edge carries a never-existing belief
+    // (missing), and a belief retired after edge creation yields
+    // retired ≠ missing.
+    create_belief(
+        &store,
+        &id("belief.conviction.trust"),
+        &BeliefSubject::Char(bob.clone()),
+        &alice,
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed belief trust");
+    create_belief(
+        &store,
+        &id("belief.conviction.doubt"),
+        &BeliefSubject::Char(bob.clone()),
+        &alice,
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed belief doubt");
     seed_edge(
         &store,
         "rel.edge.believed",
@@ -764,12 +813,27 @@ fn retirement_and_dangling() {
         Some(&id("belief.conviction.trust")),
         &[],
     );
+    seed_edge(
+        &store,
+        "rel.edge.doubting",
+        &alice,
+        &bob,
+        false,
+        "ally",
+        None,
+        "player",
+        None,
+        Some(&id("belief.conviction.doubt")),
+        &[],
+    );
+    retire_belief(&store, &id("belief.conviction.doubt")).expect("retire belief");
     serious_tavern::characters::retire_character(&store, &carol, "dead end").expect("retire char");
     seed_raw_edge(
         &store,
         "rel.edge.ghost-link",
         "char.npc.ghost",
         "char.npc.alice",
+        None,
         None,
     );
     seed_raw_edge(
@@ -778,6 +842,15 @@ fn retirement_and_dangling() {
         "char.npc.alice",
         "char.npc.bob",
         Some("scope.region.nowhere"),
+        None,
+    );
+    seed_raw_edge(
+        &store,
+        "rel.edge.ghost-belief",
+        "char.npc.alice",
+        "char.npc.bob",
+        None,
+        Some("belief.conviction.ghost"),
     );
 
     let report = dangling_report(&store).expect("report");
@@ -794,11 +867,22 @@ fn retirement_and_dangling() {
         rendered.contains("- scope.region.nowhere: missing\n"),
         "{rendered}"
     );
-    // Live endpoints never appear; belief seam never appears.
+    // Belief refs join the report (0008-T3 D4): never-existing →
+    // missing; retired-after-create → retired (retired ≠ missing);
+    // the live belief never appears.
+    assert!(
+        rendered.contains("- belief.conviction.ghost: missing\n"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("- belief.conviction.doubt: retired\n"),
+        "{rendered}"
+    );
+    // Live endpoints never appear; the live belief never appears.
     assert!(!rendered.contains("char.npc.alice"));
     assert!(!rendered.contains("char.npc.dave"));
     assert!(!rendered.contains("char.npc.eve"));
-    assert!(!rendered.contains("belief."));
+    assert!(!rendered.contains("belief.conviction.trust"));
     // Byte-deterministic across runs (§1.2 two-pass report contract).
     let again = dangling_report(&store).expect("report again");
     assert_eq!(again.render(), rendered);
@@ -958,7 +1042,8 @@ fn named_rejections() {
         ),
         Err(EdgeError::UnknownScopeRef { .. })
     ));
-    // Bad belief_ref domain (seam grammar only — no existence gate).
+    // Bad belief_ref domain (grammar first — liveness is
+    // UnknownBeliefRef, 0008-T3 D4).
     assert!(matches!(
         create_edge(
             &store,
@@ -975,6 +1060,26 @@ fn named_rejections() {
             &[]
         ),
         Err(EdgeError::BadBeliefRef { .. })
+    ));
+    // Well-formed but nonexistent belief_ref: grammar fine, no live
+    // belief row (0008-T3 D4 — create-only existence gate; a retired
+    // belief also refuses here — a tombstoned id is not in `beliefs`).
+    assert!(matches!(
+        create_edge(
+            &store,
+            &id("rel.edge.ghost-belief"),
+            "l",
+            &alice,
+            &bob,
+            false,
+            "ally",
+            None,
+            "player",
+            None,
+            Some(&id("belief.conviction.ghost")),
+            &[]
+        ),
+        Err(EdgeError::UnknownBeliefRef { .. })
     ));
     // Bad witness domain (char witness existence is NOT write-gated —
     // dangling-report territory only — but the grammar is).

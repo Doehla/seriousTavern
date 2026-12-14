@@ -8,6 +8,7 @@ use super::format::FORMAT_VERSION;
 use super::lore::LoreError;
 use super::scope::ScopeError;
 use crate::arcs::ArcError;
+use crate::beliefs::BeliefError;
 use crate::calendar::CalendarStateError;
 use crate::characters::CharacterError;
 use crate::edges::EdgeError;
@@ -105,6 +106,14 @@ pub enum StoreError {
     /// threads/bad thread-progress payloads (0008-D1-D5). Boxed for the
     /// same cycle reason as Rules/Events/Calendar/Character/Edge/Org/Item/Arc.
     Thread(Box<ThreadError>),
+    /// Belief-record failure (§5.3, task 0008-T3): named variants for
+    /// bad belief ids/bad or unanchored subjects (chronicle PK pairs;
+    /// `rep`/`pred` grammar-only)/bad or unknown holder refs/bad stance
+    /// or visibility TEXT/duplicate or unknown beliefs/bad evidence
+    /// payloads/unknown evidence chronicle pairs (0008-D1-D6). Boxed for
+    /// the same cycle reason as Rules/Events/Calendar/Character/Edge/Org/
+    /// Item/Arc/Thread.
+    Belief(Box<BeliefError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -141,6 +150,7 @@ impl fmt::Display for StoreError {
             StoreError::Item(e) => write!(f, "item error: {e}"),
             StoreError::Arc(e) => write!(f, "arc error: {e}"),
             StoreError::Thread(e) => write!(f, "thread error: {e}"),
+            StoreError::Belief(e) => write!(f, "belief error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -221,5 +231,11 @@ impl From<ArcError> for StoreError {
 impl From<ThreadError> for StoreError {
     fn from(e: ThreadError) -> Self {
         StoreError::Thread(Box::new(e))
+    }
+}
+
+impl From<BeliefError> for StoreError {
+    fn from(e: BeliefError) -> Self {
+        StoreError::Belief(Box::new(e))
     }
 }

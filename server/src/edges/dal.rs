@@ -9,6 +9,12 @@
 //! Derived views are NEVER stored (§4.2/§6.3): traversal paths are
 //! recursive-CTE queries over the plain-SQL `edges` table, computed per
 //! call.
+//!
+//! The `believed_by` JSON is the §4-side WITNESS POINTER only: belief
+//! RECORDS are AUTHORITATIVE for believed-by resolution (§5.3
+//! L911-913 — the beliefs DAL resolves believed-by views over belief
+//! records, never this JSON; no sync mechanism by design, T3-b — sync
+//! belongs to the §9 W-tool path).
 
 use crate::ids::{self, EntityId, IdIndex};
 use crate::store::Store;
@@ -118,6 +124,12 @@ fn parse_id(raw: &str) -> Result<EntityId, EdgeError> {
 /// Domain re-checking is NOT done here — the write gate ([`create_edge`])
 /// enforces `char.*`/`org.*`; a stored row that violates it is corrupt
 /// data, surfaced via the same named error.
+///
+/// NON-AUTHORITATIVE (§5.3 L911-913; 0008-T3 D4): this JSON is the §4-
+/// side pointer only — belief RECORDS are authoritative for believed-by
+/// resolution (the beliefs DAL's views resolve over belief records,
+/// never this JSON); no sync mechanism by design (T3-b — sync belongs
+/// to the §9 W-tool path).
 fn parse_believed_by(raw: &str) -> Result<Vec<EntityId>, EdgeError> {
     let bad = || EdgeError::InvalidBelievedBy {
         raw: raw.to_string(),
@@ -176,10 +188,11 @@ fn org_live(store: &Store, id: &EntityId) -> Result<bool, EdgeError> {
 /// Pass-1 id set for the two-pass report (§1.2; characters
 /// `live_ref_ids` precedent — duplicated per-module rather than shared,
 /// the event `live_event_ids` pattern): character ids ∪ org ids ∪
-/// scope-instance ids ∪ rule module/entry ids. The live set spans
-/// every domain edge refs point at, so char/org endpoints
-/// (`char.*`/`org.*`) and `scope_ref` (`scope.*`) each resolve against
-/// their own domain's live rows (orgs join the union at T4). Duplicate
+/// scope-instance ids ∪ rule module/entry ids ∪ belief ids. The live set
+/// spans every domain edge refs point at, so char/org endpoints
+/// (`char.*`/`org.*`), `scope_ref` (`scope.*`), and `belief_ref`
+/// (`belief.*`, 0008-T3 D4) each resolve against their own domain's live
+/// rows (orgs join the union at T4). Duplicate
 /// ids are impossible (PKs) — `index_ids` would name one as a data bug.
 fn live_ref_ids(store: &Store) -> Result<IdIndex, EdgeError> {
     let mut ids: Vec<EntityId> = Vec::new();
@@ -200,6 +213,9 @@ fn live_ref_ids(store: &Store) -> Result<IdIndex, EdgeError> {
     }
     for row in store.query("SELECT entry_id FROM rule_entries ORDER BY entry_id", &[])? {
         ids.push(parse_id(&text(&row, 0, "entry_id")?)?);
+    }
+    for row in store.query("SELECT belief_id FROM beliefs ORDER BY belief_id", &[])? {
+        ids.push(parse_id(&text(&row, 0, "belief_id")?)?);
     }
     Ok(ids::index_ids(ids.iter())?)
 }
@@ -230,13 +246,26 @@ fn check_witness_domain(id: &EntityId) -> Result<(), EdgeError> {
 
 // --- create surface --------------------------------------------------------------
 
+/// Whether a `belief.*` id resolves to a LIVE belief row (0008-T3 D4
+/// create_edge gate). Retired beliefs are not in `beliefs`
+/// (retirement deletes + tombstones), so retired-vs-missing at WRITE is
+/// uniform with every other write gate.
+fn belief_exists(store: &Store, id: &EntityId) -> Result<bool, EdgeError> {
+    let rows = store.query(
+        "SELECT belief_id FROM beliefs WHERE belief_id = ?",
+        &[Value::Text(id.as_str().to_string())],
+    )?;
+    Ok(!rows.is_empty())
+}
+
 /// Create one typed relationship edge (§4.2; ids assigned by the caller —
 /// this module validates, never generates). Validation order
 /// (deterministic): id domain/kind-segment (`rel.edge.*`) → duplicate
 /// guard → endpoint grammar + char/org liveness (org gate lands with
 /// T4, D2) → `kind` grammar →
 /// `visibility` parse → `scope_ref` grammar + live-scope-instance gate →
-/// `belief_ref` grammar (seam only, no existence gate until 0008) →
+/// `belief_ref` grammar + live-belief-row gate (0008-T3 D4 — create-only:
+/// `update_edge` never touches `belief_ref`, so the ref is write-once) →
 /// witness grammar → INSERT. Relation `kind`s are registered data,
 /// extensible by registration — grammar-checked, never hard-coded (§4.2).
 #[allow(clippy::too_many_arguments)]
@@ -313,11 +342,23 @@ pub fn create_edge(
         }
     }
     if let Some(belief) = belief_ref {
-        // Belief seam (§5; 0008): grammar only — no belief storage to
-        // resolve against yet, and EXCLUDED from the dangling report.
+        // Belief seam (§5; 0008-T3 D4): grammar + liveness — the ref
+        // must resolve to a LIVE belief row. CREATE-ONLY gate:
+        // [`update_edge`] never touches `belief_ref` (writes only
+        // kind/strength), so the ref is write-once and the update path
+        // needs no gate (risk 2 — if that ever changes, gate here too).
+        // Retired-vs-missing at write is uniform with every other write
+        // gate: a tombstoned belief is not in `beliefs` (retirement
+        // deletes), same mechanism as a retired char endpoint.
         if belief.domain() != "belief" {
             return Err(EdgeError::BadBeliefRef {
                 raw: belief.as_str().to_string(),
+            });
+        }
+        if !belief_exists(store, belief)? {
+            return Err(EdgeError::UnknownBeliefRef {
+                id: id.as_str().to_string(),
+                belief_ref: belief.as_str().to_string(),
             });
         }
     }
@@ -484,6 +525,11 @@ fn next_seq(store: &Store, id: &EntityId) -> Result<i64, EdgeError> {
 /// grammar); `strength` is typed (no range gate — §4.2 has no normative
 /// scale). History completeness by construction: every DAL-level
 /// kind/strength change is dated and queryable.
+///
+/// NOTE (0008-T3 D4 risk 2): `belief_ref` is WRITE-ONCE — gated at
+/// [`create_edge`] (grammar + liveness) and never touched here (this
+/// function writes only kind/strength). If a future change makes
+/// `belief_ref` mutable, the existence gate must move here too.
 pub fn update_edge(
     store: &Store,
     id: &EntityId,
@@ -703,16 +749,19 @@ pub fn traverse_from(
 /// every edge row, refs = `from_id`/`to_id` char/org entries (org
 /// entries join the union at T4, D2 — the orgs table is now resolvable),
 /// plus `believed_by` char/org entries (same union; secondary knowledge
-/// refs — dangling-only, never write-gated), and `scope_ref` (scope
-/// instances). `belief_ref` is EXCLUDED (no belief storage until 0008 —
-/// seam only). Resolved against the union live id set (chars ∪ orgs ∪
-/// scope instances ∪ rule modules/entries) and the tombstone index —
-/// retired ≠ missing ([`crate::ids::find_dangling`]).
+/// refs — dangling-only, never write-gated), `scope_ref` (scope
+/// instances), and `belief_ref` (belief rows — the 0008-T3 D4 exclusion
+/// REMOVED: belief storage now exists; retired ≠ missing via the
+/// tombstone index — retired refs arise only from retirement AFTER edge
+/// creation, the create gate being liveness-only). Resolved against the
+/// union live id set (chars ∪ orgs ∪ scope instances ∪ rule
+/// modules/entries ∪ beliefs) and the tombstone index — retired ≠
+/// missing ([`crate::ids::find_dangling`]).
 pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, EdgeError> {
     let live = live_ref_ids(store)?;
     let mut refs: Vec<EntityId> = Vec::new();
     for row in store.query(
-        "SELECT from_id, to_id, scope_ref, believed_by FROM edges ORDER BY id",
+        "SELECT from_id, to_id, scope_ref, believed_by, belief_ref FROM edges ORDER BY id",
         &[],
     )? {
         for idx in [0usize, 1] {
@@ -738,6 +787,11 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Edge
             if witness.domain() == "char" || witness.domain() == "org" {
                 refs.push(witness);
             }
+        }
+        if let Some(raw) = opt_text(&row, 4, "belief_ref")? {
+            // Belief refs join the report at 0008-T3 (D4 — the old
+            // exclusion is REMOVED; belief storage now exists).
+            refs.push(parse_id(&raw)?);
         }
     }
     let tombstoned = tombstone::index(store).map_err(|e| match e {

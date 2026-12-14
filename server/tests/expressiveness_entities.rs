@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
+use serious_tavern::beliefs;
 use serious_tavern::campaign::{CreationInput, Selections, create_story, manifest_get};
 use serious_tavern::characters::{self, CharacterError, Provenance as CharProvenance};
 use serious_tavern::chronicle::{
@@ -822,12 +823,12 @@ fn history_chronicle_plus_edge_evolution_single_log() {
 /// params); the underlying ROW persists for every audience (raw-table
 /// probe below — filter, not deletion); `believed_by` is data on the
 /// record (two edges with identical truth fields, different witnesses);
-/// `belief_ref` is grammar-checked only — no `beliefs` table exists
-/// (§5 seam, the negative table census proves it).
+/// `belief_ref` is existence-gated against the first-class `beliefs`
+/// table (§5 seam, the positive table census proves it).
 ///
 /// Non-vacuity: make hiding delete the row and the raw-table probe (or
 /// the GM-view round-trip) fails; move visibility off the record into a
-/// side index and the twin-edge assertion fails; invent a beliefs table
+/// side index and the twin-edge assertion fails; drop the beliefs table
 /// and the census fails.
 #[test]
 fn visibility_tags_on_records_not_omission() {
@@ -836,8 +837,18 @@ fn visibility_tags_on_records_not_omission() {
     let pc = eid("char.pc.alpha");
 
     // Pin 1: a GM-tagged edge carrying believed_by + belief_ref is a
-    // PRESENT record — create accepts the §5 belief seam (grammar-only)
-    // with no belief table to resolve against.
+    // PRESENT record — create accepts the §5 belief seam when the
+    // referenced belief is LIVE (existence gate, 0008-T3 D4).
+    beliefs::create_belief(
+        &store,
+        &eid("belief.knowledge.alpha"),
+        &beliefs::BeliefSubject::Char(pc.clone()),
+        &npc,
+        beliefs::BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed live belief for the seam");
     edges::create_edge(
         &store,
         &eid("rel.edge.secret-ally"),
@@ -909,7 +920,7 @@ fn visibility_tags_on_records_not_omission() {
     assert_eq!(
         secret.belief_ref,
         Some(eid("belief.knowledge.alpha")),
-        "belief_ref round-trips (grammar-only seam)"
+        "belief_ref round-trips (existence-gated seam, 0008-T3 D4)"
     );
     let public = edges::get_edge(&store, &eid("rel.edge.public-ally"), None)
         .expect("get")
@@ -941,8 +952,9 @@ fn visibility_tags_on_records_not_omission() {
 
     // Pin 5: the visibility vocabulary is a CLOSED set of tags on the
     // record — an unregistered tag refuses BY NAME (no free-form
-    // omission channel); and the §5 seam is real: no `beliefs` table
-    // exists to resolve belief_ref against (parallel-mechanism census).
+    // omission channel); and the §5 seam is real: the `beliefs` table
+    // exists as a FIRST-CLASS table the edge seam resolves against
+    // (positive table census — 0008-T3).
     match edges::create_edge(
         &store,
         &eid("rel.edge.bad-tag"),
@@ -961,7 +973,7 @@ fn visibility_tags_on_records_not_omission() {
         other => panic!("expected BadVisibility, got {other:?}"),
     }
     let t = tables(&store);
-    assert!(!t.contains("beliefs"), "no parallel belief mechanism (§5)");
+    assert!(t.contains("beliefs"), "belief table is first-class (§5)");
 }
 
 // --- §4.7 bullet 6: Rule interlock ------------------------------------------------------

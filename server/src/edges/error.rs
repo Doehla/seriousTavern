@@ -53,9 +53,18 @@ pub enum EdgeError {
     /// A `scope_ref` does not resolve to a live scope instance
     /// (§3.3; T2 `update_state` location precedent).
     UnknownScopeRef { id: String, scope_ref: String },
-    /// A `belief_ref` is not a `belief.*` id (§5 seam; grammar only —
-    /// no existence gate until belief storage exists in 0008).
+    /// A `belief_ref` is not a `belief.*` id (§5 seam; grammar first —
+    /// liveness is [`EdgeError::UnknownBeliefRef`, 0008-T3 D4]).
     BadBeliefRef { raw: String },
+    /// A `belief_ref` does not resolve to a LIVE belief row
+    /// (§5.3; 0008-T3 D4 — create-only gate: [`update_edge`] never
+    /// touches `belief_ref`, so the ref is write-once and the update
+    /// path needs no gate. Retired-vs-missing at WRITE is uniform with
+    /// every other write gate: a tombstoned belief is not in
+    /// `beliefs` (retirement deletes), same mechanism as a retired
+    /// char endpoint; retired refs in the DANGLING report arise only
+    /// from retirement after edge creation).
+    UnknownBeliefRef { id: String, belief_ref: String },
     /// A stored `believed_by` cell is not a JSON array of strings
     /// (§4.2 witness list).
     InvalidBelievedBy { raw: String },
@@ -108,6 +117,9 @@ impl fmt::Display for EdgeError {
             ),
             Self::BadBeliefRef { raw } => {
                 write!(f, "edge belief_ref `{raw}`: must be a `belief.*` id")
+            }
+            Self::UnknownBeliefRef { id, belief_ref } => {
+                write!(f, "edge `{id}` references unknown belief `{belief_ref}`")
             }
             Self::InvalidBelievedBy { raw } => write!(
                 f,
