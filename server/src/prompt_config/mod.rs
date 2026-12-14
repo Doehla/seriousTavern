@@ -30,8 +30,9 @@ pub const MAX_BLOCK_TOKEN_BUDGET: u32 = 8_192;
 
 /// Chars-per-token divisor for the deterministic estimator — the single
 /// swap point for a future tokenizer (no new deps; no tables/network/
-/// clock). Ceiling division via `div_ceil`.
-pub const CHARS_PER_TOKEN: f64 = 4.0;
+/// clock). Integer-typed (no f64 truncation risk); ceiling division via
+/// `div_ceil`.
+pub const CHARS_PER_TOKEN: usize = 4;
 
 /// Closed slot vocabulary (§6.2 named placeholders: PC state, scene
 /// tracker, rules, calendar date, lore). Every template slot — declared
@@ -178,8 +179,7 @@ impl std::error::Error for PromptConfigError {
 /// budget-fit drops + inspection. Pure fn, golden-string testable.
 pub fn estimate_tokens(s: &str) -> u32 {
     let chars = s.chars().count();
-    let per_token = CHARS_PER_TOKEN as usize; // 4 — single swap point
-    chars.div_ceil(per_token) as u32
+    chars.div_ceil(CHARS_PER_TOKEN) as u32
 }
 
 // --- inspection manifest (D-6: T2 pins the shape; T7 fills `layer`) --------------
@@ -325,8 +325,9 @@ pub fn resolve(
             Err(_) => Ok(fallback),
         },
         Ok(None) => Ok(fallback),
-        // Row-level failures (corrupt JSON, bad role text) are the
-        // floor case → default. SQL-level store failures propagate.
+        // Row-level failures (corrupt JSON, typed-wrong cell, bad role
+        // text) are the floor case → default. SQL-level store failures
+        // propagate.
         Err(e @ PromptConfigError::Store(_)) => Err(e),
         Err(_) => Ok(fallback),
     }

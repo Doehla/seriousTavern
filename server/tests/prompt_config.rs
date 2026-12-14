@@ -230,6 +230,56 @@ fn corrupt_or_invalid_rows_fall_back_to_default() {
     assert!(!absent.blocks.is_empty());
 }
 
+/// Review F1 pin: a typed-wrong cell (BLOB / INTEGER where TEXT belongs)
+/// is ROW-level corruption — named `Invalid`, never a hard read error —
+/// and resolve floors it to the default like any other row-level
+/// failure. Per-role isolation intact (direct-SQL precedent: the
+/// fallback-floor test above).
+#[test]
+fn typed_wrong_row_cell_floors_to_default() {
+    let tmp = TempStore::new("typed-wrong");
+    let store = tmp.create();
+    materialize_defaults(&store, "default").expect("materialize");
+    let narr_pristine = resolve(&store, "default", Role::Narration).expect("resolve");
+    let emb_pristine = resolve(&store, "default", Role::Embedding).expect("resolve");
+    let sim_pristine = resolve(&store, "default", Role::Simulation).expect("resolve");
+    // BLOB cell where TEXT belongs.
+    store
+        .query(
+            "UPDATE prompt_configs SET template = x'00ff' WHERE config_name = ? AND role = ?",
+            &[
+                doltlite::Value::Text("default".to_string()),
+                doltlite::Value::Text(Role::Narration.key()),
+            ],
+        )
+        .expect("plant blob cell");
+    assert_eq!(
+        resolve(&store, "default", Role::Narration).expect("resolve blob row"),
+        narr_pristine,
+        "typed-wrong cell floors to default, no hard error"
+    );
+    // INTEGER cell on another role: same floor.
+    store
+        .query(
+            "UPDATE prompt_configs SET template = 42 WHERE config_name = ? AND role = ?",
+            &[
+                doltlite::Value::Text("default".to_string()),
+                doltlite::Value::Text(Role::Embedding.key()),
+            ],
+        )
+        .expect("plant integer cell");
+    assert_eq!(
+        resolve(&store, "default", Role::Embedding).expect("resolve integer row"),
+        emb_pristine,
+        "typed-wrong cell floors to default, no hard error"
+    );
+    // Isolation: the untouched role still serves its row.
+    assert_eq!(
+        resolve(&store, "default", Role::Simulation).expect("resolve"),
+        sim_pristine
+    );
+}
+
 /// T2 D-5 guardrails, named errors: budget ceiling, slot whitelist
 /// (both directions), profile-exists (only when an LlmConfig is
 /// supplied), and the config_name key agreement.

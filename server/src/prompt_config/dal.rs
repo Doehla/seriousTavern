@@ -10,7 +10,7 @@ use doltlite::{Row, Value};
 
 use crate::llm::config::LlmConfig;
 use crate::prompt_config::{PromptTemplate, validate_template};
-use crate::store::{Store, StoreError};
+use crate::store::Store;
 
 use super::PromptConfigError;
 
@@ -36,16 +36,16 @@ pub fn ensure_tables(store: &Store) -> Result<(), PromptConfigError> {
 
 // --- row helpers (strict; corrupt rows are named failures) ------------------------
 
-/// Text cell at `idx` (missing/typed-wrong cell = corrupt row — refuse
-/// loudly, threads row-helper precedent).
+/// Text cell at `idx` (missing/typed-wrong cell = corrupt row — named
+/// [`PromptConfigError::Invalid`], the row-level floor case [`super::
+/// resolve`] falls back on; [`PromptConfigError::Store`] stays reserved
+/// for genuine query failures).
 fn text(row: &Row, idx: usize, column: &str) -> Result<String, PromptConfigError> {
     row.get(idx)
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .ok_or_else(|| {
-            PromptConfigError::Store(StoreError::Sql(format!(
-                "prompt_configs row missing `{column}` cell"
-            )))
+            PromptConfigError::Invalid(format!("prompt_configs row missing `{column}` cell"))
         })
 }
 
