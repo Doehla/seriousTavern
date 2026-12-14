@@ -13,6 +13,7 @@ use crate::calendar::CalendarStateError;
 use crate::characters::CharacterError;
 use crate::edges::EdgeError;
 use crate::items::ItemError;
+use crate::memory::MemoryError;
 use crate::orgs::OrgError;
 use crate::prompt_config::PromptConfigError;
 use crate::reputation::RepError;
@@ -129,6 +130,13 @@ pub enum StoreError {
     /// for the same cycle reason as Rules/Events/Calendar/Character/
     /// Edge/Org/Item/Arc/Thread/Belief/Rep.
     PromptConfig(Box<PromptConfigError>),
+    /// Runtime-memory failure during store-lifecycle table convergence
+    /// (§6.3, task 0009-T3): DDL execution over the memory tables, plus
+    /// named §6.3 read/write refusals (dim mismatch, corrupt cells) that
+    /// ride the store layer. Boxed for the same cycle reason as Rules/
+    /// Events/Calendar/Character/Edge/Org/Item/Arc/Thread/Belief/Rep/
+    /// PromptConfig (MemoryError wraps StoreError).
+    Memory(Box<MemoryError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -168,6 +176,7 @@ impl fmt::Display for StoreError {
             StoreError::Belief(e) => write!(f, "belief error: {e}"),
             StoreError::Rep(e) => write!(f, "rep error: {e}"),
             StoreError::PromptConfig(e) => write!(f, "prompt config error: {e}"),
+            StoreError::Memory(e) => write!(f, "memory error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -266,5 +275,11 @@ impl From<RepError> for StoreError {
 impl From<PromptConfigError> for StoreError {
     fn from(e: PromptConfigError) -> Self {
         StoreError::PromptConfig(Box::new(e))
+    }
+}
+
+impl From<MemoryError> for StoreError {
+    fn from(e: MemoryError) -> Self {
+        StoreError::Memory(Box::new(e))
     }
 }
