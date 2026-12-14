@@ -45,6 +45,9 @@ pub enum CampaignError {
     Characters(crate::characters::CharacterError),
     /// Org gate refused baseline content at materialization (T8).
     Orgs(crate::orgs::OrgError),
+    /// Prompt-config failure during creation-time materialization (T2,
+    /// §6.2 — the default-template rows are part of the creation pass).
+    PromptConfig(crate::prompt_config::PromptConfigError),
 }
 
 impl fmt::Display for CampaignError {
@@ -64,6 +67,7 @@ impl fmt::Display for CampaignError {
             Self::Items(e) => write!(f, "item catalog error: {e}"),
             Self::Characters(e) => write!(f, "character error: {e}"),
             Self::Orgs(e) => write!(f, "org error: {e}"),
+            Self::PromptConfig(e) => write!(f, "prompt config error: {e}"),
         }
     }
 }

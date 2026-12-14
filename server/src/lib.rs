@@ -21,6 +21,7 @@ pub mod llm;
 pub mod mcp;
 pub mod migrations;
 pub mod orgs;
+pub mod prompt_config;
 pub mod reputation;
 pub mod rules;
 pub mod store;

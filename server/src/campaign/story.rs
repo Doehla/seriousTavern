@@ -248,6 +248,12 @@ fn apply_stage(ctx: &mut CreationContext) -> Result<Vec<Effect>, FlowError> {
     // cleanup_branch hard-resets the branch on any failure, so direct
     // store calls need no executor staging).
     materialize_pack(store, &loaded.pack).map_err(|e| stage_failed(step, e))?;
+    // T2 (§6.2): materialize the built-in default prompt templates for
+    // the selected `prompt_config` word segment — one row per role.
+    // Creation runs once per story (identity = branch), so plain inserts;
+    // cleanup_branch hard-resets the branch on any failure.
+    crate::prompt_config::materialize_defaults(store, &ctx.input.selections.prompt_config)
+        .map_err(|e| stage_failed(step, CampaignError::PromptConfig(e)))?;
     // T7's manifest-selection contract, used as designed: the
     // `selections.calendar_module` row must name a declared calendar.
     calendar::validate_manifest_selection(store)

@@ -12,6 +12,8 @@ use serious_tavern::campaign::{
 };
 use serious_tavern::chronicle::{self, Provenance, RecordFilter, Visibility};
 use serious_tavern::flow::FlowError;
+use serious_tavern::llm::Role;
+use serious_tavern::prompt_config::resolve;
 use serious_tavern::store::Store;
 
 fn empty_filter() -> RecordFilter {
@@ -546,4 +548,34 @@ fn assets_are_content_addressed() {
     assert_eq!(h1, h2, "same bytes → same content hash");
     let files = fs::read_dir(&roots.assets).expect("read assets").count();
     assert_eq!(files, 1, "identical bytes → one file");
+}
+
+/// 0009-T2 (§6.2): creation materializes the built-in prompt-config
+/// defaults — one row per role under the selected `prompt_config` word
+/// segment, and resolve serves them on the story branch.
+#[test]
+fn create_story_materializes_prompt_config_defaults() {
+    let parent = TempParent::new("prompt-config");
+    let games = fixture_games(&parent, "testgame");
+    let created = create_story(
+        parent.path(),
+        &fixture_dir(),
+        &games,
+        &make_input("quest-prompt"),
+    )
+    .expect("create story");
+    let store = &created.store;
+    let rows = store
+        .query(
+            "SELECT role FROM prompt_configs WHERE config_name = 'default'",
+            &[],
+        )
+        .expect("query prompt_configs");
+    assert_eq!(rows.len(), Role::ALL.len(), "one row per role");
+    for role in Role::ALL {
+        let tpl = resolve(store, "default", role).expect("resolve default");
+        assert_eq!(tpl.role, role);
+        assert_eq!(tpl.config_name, "default");
+        assert!(!tpl.blocks.is_empty(), "default blocks exist");
+    }
 }

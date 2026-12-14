@@ -14,6 +14,7 @@ use crate::characters::CharacterError;
 use crate::edges::EdgeError;
 use crate::items::ItemError;
 use crate::orgs::OrgError;
+use crate::prompt_config::PromptConfigError;
 use crate::reputation::RepError;
 use crate::rules::RulesError;
 use crate::store::event::EventError;
@@ -123,6 +124,11 @@ pub enum StoreError {
     /// (0008-D1-D5). Boxed for the same cycle reason as Rules/Events/
     /// Calendar/Character/Edge/Org/Item/Arc/Thread/Belief.
     Rep(Box<RepError>),
+    /// Prompt-config failure during store-lifecycle table convergence
+    /// (§6.2, task 0009-T2): DDL execution over `prompt_configs`. Boxed
+    /// for the same cycle reason as Rules/Events/Calendar/Character/
+    /// Edge/Org/Item/Arc/Thread/Belief/Rep.
+    PromptConfig(Box<PromptConfigError>),
     /// Story-branch name rejected by validation (named reason, §1.8):
     /// not a §1.2 kebab-case slug, reserved (`main`), in the `save.`
     /// registry-ref namespace, or commit-hash shaped.
@@ -161,6 +167,7 @@ impl fmt::Display for StoreError {
             StoreError::Thread(e) => write!(f, "thread error: {e}"),
             StoreError::Belief(e) => write!(f, "belief error: {e}"),
             StoreError::Rep(e) => write!(f, "rep error: {e}"),
+            StoreError::PromptConfig(e) => write!(f, "prompt config error: {e}"),
             StoreError::BadStoryName { raw } => {
                 write!(f, "invalid story-branch name `{raw}`")
             }
@@ -253,5 +260,11 @@ impl From<BeliefError> for StoreError {
 impl From<RepError> for StoreError {
     fn from(e: RepError) -> Self {
         StoreError::Rep(Box::new(e))
+    }
+}
+
+impl From<PromptConfigError> for StoreError {
+    fn from(e: PromptConfigError) -> Self {
+        StoreError::PromptConfig(Box::new(e))
     }
 }
