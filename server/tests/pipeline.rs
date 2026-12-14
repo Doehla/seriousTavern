@@ -14,13 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 
 use serious_tavern::chronicle::{self, RecordFilter, Visibility};
-use serious_tavern::flow::{FlowError, Journal};
+use serious_tavern::flow::{FlowError, Journal, JournalError, JournalRecord};
 use serious_tavern::llm::{
     ChatMsg, EnvFn, FakeTransport, LlmClient, LlmConfig, Profile, Registry, Role, WireFormat,
 };
 use serious_tavern::pipeline::{
     CallSpec, PipelineError, QueuedTracker, SCENE_TRACKER_SCHEMA, SceneTracker, TurnContext,
-    run_turn_pipeline, summary, tracker,
+    run_turn_pipeline, summary, tracker, valid_pass_id,
 };
 use serious_tavern::store::Store;
 use serious_tavern::store::executor::DoltStoreExecutor;
@@ -546,4 +546,157 @@ fn prompts_are_deterministic_and_carry_the_schema_and_handoff() {
     assert!(second.summary_prompt.is_none());
     assert!(second.tracker_prompt.is_none());
     assert_eq!(second.summary_call, c.summary_call, "call specs carry over");
+}
+
+#[tokio::test]
+async fn corrupt_sidecar_recovers_via_bounded_reinvoke() {
+    let tmp = TempStore::new("corrupt-1");
+    let store = tmp.create();
+    let jroot = TempRoot::new("corrupt-1");
+    let journal = Journal::with_clock(jroot.path(), || "t0".to_string());
+    // Queue: run 1 (summary + tracker), then run 2's re-invoke response.
+    let transport = Arc::new(FakeTransport::new(vec![
+        json!({ "choices": [{ "message": { "content": summary_text() } }] }),
+        json!({
+            "choices": [{ "message": { "content": tracker_value().to_string() } }]
+        }),
+        json!({ "choices": [{ "message": { "content": "recovered summary" } }] }),
+    ]));
+    let client = client(transport.clone());
+    let mut executor = DoltStoreExecutor::new(&store);
+    run_turn_pipeline(ctx("pass_a", 3), &client, &journal, &mut executor)
+        .await
+        .expect("first run");
+
+    // Corrupt the summary record (line 0); the tracker record stays valid.
+    let path = sidecar(jroot.path(), "pass_a");
+    let mut lines: Vec<String> = fs::read_to_string(&path)
+        .expect("sidecar")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines[0] = "{not json".to_string();
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite sidecar");
+
+    // Re-run the SAME pass id + transcript: step 0's lookup finds only the
+    // garbage ⇒ Corrupt ⇒ bounded re-invoke (review F1); step 1 still
+    // Reinjects. Fresh store: no chronicle PK collision (replay pattern).
+    let tmp2 = TempStore::new("corrupt-2");
+    let store2 = tmp2.create();
+    let mut executor2 = DoltStoreExecutor::new(&store2);
+    let journal2 = Journal::with_clock(jroot.path(), || "t1".to_string());
+    let second = run_turn_pipeline(ctx("pass_a", 3), &client, &journal2, &mut executor2)
+        .await
+        .expect("corrupt sidecar recovers via re-invoke, not a hard failure");
+    assert_eq!(transport.requests().len(), 3, "2 first-run + 1 re-invoke");
+    assert_eq!(second.summary, "recovered summary", "fresh output wins");
+    assert_eq!(second.tracker.location, "tavern");
+
+    // Durability: the fresh record supersedes the garbage (last-valid-wins),
+    // so a THIRD run Reinjects both steps with zero transport calls and no
+    // new sidecar lines (append-only: the garbage line is kept).
+    let tmp3 = TempStore::new("corrupt-3");
+    let store3 = tmp3.create();
+    let mut executor3 = DoltStoreExecutor::new(&store3);
+    let journal3 = Journal::with_clock(jroot.path(), || "t2".to_string());
+    let third = run_turn_pipeline(ctx("pass_a", 3), &client, &journal3, &mut executor3)
+        .await
+        .expect("recovered pass stays recoverable");
+    assert_eq!(
+        transport.requests().len(),
+        3,
+        "Reinject touches no transport"
+    );
+    assert_eq!(third.summary, "recovered summary");
+    let text = fs::read_to_string(&path).expect("sidecar");
+    assert_eq!(text.lines().count(), 3, "append-only: garbage kept");
+}
+
+#[tokio::test]
+async fn corrupt_sidecar_reinvoke_is_bounded_then_named() {
+    let tmp = TempStore::new("corrupt-bad");
+    let store = tmp.create();
+    let jroot = TempRoot::new("corrupt-bad");
+    let journal = Journal::with_clock(jroot.path(), || "t0".to_string());
+    let transport = Arc::new(FakeTransport::new(responses()));
+    let client1 = client(transport.clone());
+    let mut executor = DoltStoreExecutor::new(&store);
+    run_turn_pipeline(ctx("pass_a", 1), &client1, &journal, &mut executor)
+        .await
+        .expect("first run");
+
+    // Corrupt the summary record, then re-run with a transport that fails
+    // both the live call and its single bounded retry (A4): corruption
+    // outlasting the bounded retry is a NAMED failure — never a loop.
+    let path = sidecar(jroot.path(), "pass_a");
+    let mut lines: Vec<String> = fs::read_to_string(&path)
+        .expect("sidecar")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines[0] = "garbage".to_string();
+    fs::write(&path, lines.join("\n") + "\n").expect("rewrite sidecar");
+
+    let failing = Arc::new(FakeTransport::with_statuses(vec![(500, json!({})); 2]));
+    let client2 = client(failing.clone());
+    let tmp2 = TempStore::new("corrupt-bad2");
+    let store2 = tmp2.create();
+    let mut executor2 = DoltStoreExecutor::new(&store2);
+    let journal2 = Journal::with_clock(jroot.path(), || "t1".to_string());
+    let err = run_turn_pipeline(ctx("pass_a", 1), &client2, &journal2, &mut executor2)
+        .await
+        .expect_err("corruption outlasting the retry is the named failure");
+    assert!(matches!(err, PipelineError::ModelCall(_)), "{err:?}");
+    assert_eq!(
+        failing.requests().len(),
+        2,
+        "exactly the bounded attempts: call + one retry"
+    );
+}
+
+/// Fixed pass-id corpus pinning the §1.2 word-segment grammar
+/// (`^[a-z][a-z0-9_]*$`). Mirror source: flow/journal.rs:89-97
+/// (`valid_pass_id`, private there), exercised behaviorally through the
+/// pub `Journal::append` surface (`Err(InvalidPassId)`). T4 review F2:
+/// the pipeline guard must agree with the journal guard on every shape.
+const GRAMMAR_CORPUS: &[(&str, bool)] = &[
+    ("pass_a", true),
+    ("a", true), // single character
+    ("a1_b", true),
+    ("pass_", true),   // trailing underscore: legal per the grammar
+    ("", false),       // empty
+    ("_lead", false),  // leading underscore
+    ("9abc", false),   // leading digit
+    ("Pass A", false), // uppercase + space
+    ("pass-a", false), // hyphen
+    ("pass b", false), // space
+    ("pass.b", false), // dot
+    ("aé", false),     // non-ASCII
+];
+
+#[test]
+fn pass_id_grammar_mirrors_the_journal_guard() {
+    let jroot = TempRoot::new("grammar");
+    let journal = Journal::with_clock(jroot.path(), || "t0".to_string());
+    for (id, expected) in GRAMMAR_CORPUS {
+        // Pipeline guard == pinned classification.
+        assert_eq!(valid_pass_id(id), *expected, "pipeline guard on {id:?}");
+        // Journal guard (pub surface: append ⇒ Err(InvalidPassId)) agrees.
+        let res = journal.append(&JournalRecord {
+            pass_id: (*id).to_string(),
+            step_seq: 0,
+            profile_id: "p".to_string(),
+            input_hash: "h".to_string(),
+            output: Value::String("x".to_string()),
+            model: "m".to_string(),
+            timestamp: "t0".to_string(),
+        });
+        match (res, *expected) {
+            (Ok(()), true) => {}
+            (Err(JournalError::InvalidPassId { pass_id }), false) => {
+                assert_eq!(pass_id, *id);
+            }
+            (other, _) => panic!("journal guard disagrees on {id:?}: {other:?}"),
+        }
+    }
 }

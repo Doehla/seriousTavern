@@ -62,8 +62,10 @@ pub struct TurnResult {
 
 /// §1.2 word-segment grammar (`^[a-z][a-z0-9_]*$`) for pass ids —
 /// hand-rolled mirror of the journal's guard (no regex dep): the driver
-/// refuses ids that could never name a sidecar.
-fn valid_pass_id(s: &str) -> bool {
+/// refuses ids that could never name a sidecar. Pub so the grammar
+/// cross-pin test (T4 review F2) can assert agreement with the journal's
+/// private mirror (flow/journal.rs:89-97) over a fixed corpus.
+pub fn valid_pass_id(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
         Some(c) if c.is_ascii_lowercase() => {}
@@ -151,7 +153,9 @@ async fn invoke_bounded(
 /// 3. Finalize each call through the journal (D5/D7): Reinject re-uses the
 ///    recorded output verbatim (zero transport calls); ReInvoke re-invokes
 ///    the model (bounded 1 retry → named failure, A4) and appends a fresh
-///    record (last-write-wins supersedes);
+///    record (last-write-wins supersedes). A Corrupt sidecar maps to
+///    ReInvoke per the journal's caller contract (journal.rs:339-341;
+///    T4 review F1) — the bounded machinery below supersedes the bad line;
 /// 4. Re-enter the stages with cached outputs (run 2) — they validate and
 ///    emit the chronicle records through the executor (D3/D4/D6);
 /// 5. Return the summary + validated tracker + next-turn handoff.
@@ -186,9 +190,17 @@ pub async fn run_turn_pipeline(
         if *step_seq != summary::SUMMARY_STEP_SEQ && *step_seq != tracker::TRACKER_STEP_SEQ {
             return Err(unexpected_step(&pass_id, *step_seq));
         }
-        let record = journal
-            .lookup(&pass_id, *step_seq)
-            .map_err(|e| journal_error(&pass_id, e))?;
+        // T4 review F1 (caller contract, journal.rs:339-341): a Corrupt
+        // lookup means the sidecar holds no VALID record for the step
+        // (last-valid-wins — any valid record supersedes corruption), so
+        // treat it as absent and take the bounded ReInvoke path below:
+        // re-invoke + append supersedes the bad line (§9.2 discard +
+        // re-invoke). Io / InvalidPassId stay hard failures.
+        let record = match journal.lookup(&pass_id, *step_seq) {
+            Ok(record) => record,
+            Err(JournalError::Corrupt { .. }) => None,
+            Err(e) => return Err(journal_error(&pass_id, e)),
+        };
         let output = match replay_decision(record.as_ref(), call) {
             ReplayDecision::Reinject => {
                 // Reuse the recorded output verbatim — no live call, no
