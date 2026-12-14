@@ -21,8 +21,9 @@ pub use context::{CallSpec, TurnContext};
 pub use error::PipelineError;
 pub use tracker::{QueuedTracker, SCENE_TRACKER_SCHEMA, SceneTracker, Topics, TrackerCharacter};
 pub use wiring::{
-    JournaledCall, PipelineCommitExecutor, exec_journaled_call, gm_disposition_for_discard,
-    pipeline_bad_obs_predicate,
+    JournaledCall, PipelineCommitExecutor, WiredTurnReport, assemble_phase, exec_journaled_call,
+    finalize_discarded_observation, gm_disposition_for_discard, pipeline_bad_obs_predicate,
+    recall_phase, resolve_role_profile, run_wired_turn,
 };
 
 use crate::flow::{

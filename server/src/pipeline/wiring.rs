@@ -27,17 +27,41 @@
 //! colliding on the PK. Scope guard: the pipeline executor's commit path
 //! ONLY — the general chronicle DAL (`chronicle::append`, OQ-5
 //! duplicate-hard-error) is untouched.
+//!
+//! T8b adds the wired-turn orchestrator ([`run_wired_turn`]) on top:
+//! recall → assembly → pipeline → turn-end compaction promotion, one
+//! turn per call.
+//!
+//! V1 disposition — the assembly `audience` field is INERT in this
+//! harness: no D-item defines a tagged-audience input source yet, and
+//! `AssemblyInputs.audience` defaults to `Visibility::Gm` (the widest
+//! lens — sees everything). The wired turn passes it through untouched
+//! and deliberately does NOT filter assembled sections by audience;
+//! audience-scoped rendering lands when a tagged input source does.
 
+use crate::assembly::{
+    ASSEMBLE_STAGE, AssembledPrompt, AssemblyContext, AssemblyInputs, RecallItem,
+};
+use crate::chronicle::{ChronicleRecord, Provenance, Visibility, append_effect};
+use crate::compaction::{
+    CompactionContext, CompactionReport, compression_check_tiers, promote_turn_summary,
+    summary_id_for,
+};
 use crate::flow::{
     BadReason, DiscardedObservation, Effect, EffectExecutor, FlowError, GmDisposition, Journal,
-    JournalError, JournalRecord, ModelCallEffect, ReplayDecision, gm_disposition, load_bearing,
-    replay_decision,
+    JournalError, JournalRecord, ModelCallEffect, Outcome, ReplayDecision, gm_disposition,
+    load_bearing, replay_decision, run,
 };
 use crate::llm::{ChatMsg, LlmClient, Registry, Role};
-use crate::pipeline::PipelineError;
-use crate::store::executor::DoltStoreExecutor;
+use crate::pipeline::{
+    CallSpec, PipelineError, TurnContext, TurnResult, run_turn_pipeline, summary::SUMMARY_STEP_SEQ,
+    tracker::TRACKER_STEP_SEQ,
+};
+use crate::prompt_config;
+use crate::recall::{RecallContext, recall_pass};
+use crate::store::{Store, executor::DoltStoreExecutor};
 use doltlite::Value as DbValue;
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 
 // --- error mapping (§9.1 named failures; mirrors pipeline/mod.rs) ----------
 
@@ -330,4 +354,271 @@ pub fn gm_disposition_for_discard(
             committed_downstream,
         ),
     })
+}
+
+// --- T8b wired-turn orchestrator (0009-T8 D1: full-turn composition) ---------
+
+/// The template-binding leg of [`resolve_role_profile`]: an override
+/// that names a profile the registry knows. `None` ⇒ not this leg.
+fn template_binding(
+    store: &Store,
+    registry: &Registry,
+    config_name: &str,
+    role: Role,
+) -> Option<(String, String)> {
+    let template = prompt_config::resolve(store, config_name, role).ok()?;
+    let name = template.profile.as_deref()?;
+    let profile = registry.profile(name).ok()?;
+    Some((name.to_string(), profile.model.clone()))
+}
+
+/// The role-wiring leg of [`resolve_role_profile`]: §6.7 role → wired
+/// profile name + chain-head model. `None` ⇒ the role is unwired.
+fn role_wiring(registry: &Registry, role: Role) -> Option<(String, String)> {
+    let chain = registry.chain(role).ok()?;
+    let head = chain.first()?;
+    let name = registry.config().roles.get(&role)?;
+    Some((name.clone(), head.model.clone()))
+}
+
+/// Resolve one role to its `(profile name, model)` pair (T8b, §6.7):
+/// the template binding wins (`prompt_config::resolve` →
+/// `template.profile` → registry lookup), else the role wiring
+/// (`Registry::chain` first hit + the wired profile name). Unresolvable
+/// through BOTH paths ⇒ the named refusal
+/// [`PipelineError::ProfileUnresolved`] — raised BEFORE any transport
+/// call (the wired turn resolves once and builds BOTH pipeline call
+/// specs from the single resolved role).
+pub fn resolve_role_profile(
+    store: &Store,
+    registry: &Registry,
+    config_name: &str,
+    role: Role,
+) -> Result<(String, String), PipelineError> {
+    // 1. template binding (a prompt_config override names the profile)
+    if let Some(bound) = template_binding(store, registry, config_name, role) {
+        return Ok(bound);
+    }
+    // 2. role wiring (§6.7: role → profile name → chain head model)
+    if let Some(wired) = role_wiring(registry, role) {
+        return Ok(wired);
+    }
+    Err(PipelineError::ProfileUnresolved { role })
+}
+
+/// The recall phase (T8b): runs the recall pass with the REAL
+/// compression hook ([`compression_check_tiers`] — `RecallContext::new`
+/// defaults to the noop) and adapts the ranked output into
+/// assembly-shaped [`RecallItem`]s (`unit.kind`/`unit.id` flatten to
+/// `unit_kind`/`id`; the bucket is not part of the assembly contract).
+/// The pass emits no effects (V2-safe).
+pub fn recall_phase(
+    store: &Store,
+    pass_id: &str,
+    day: i64,
+    scope: Option<&str>,
+) -> Result<Vec<RecallItem>, PipelineError> {
+    let mut ctx = RecallContext::new(store, pass_id, day);
+    ctx.current_scope = scope.map(str::to_string);
+    ctx.compression_check = compression_check_tiers;
+    let mut executor = DoltStoreExecutor::new(store);
+    match run(&recall_pass(), pass_id, ctx, &mut executor) {
+        Outcome::Success { context, .. } => Ok(context
+            .ranked
+            .into_iter()
+            .map(|item| RecallItem {
+                unit_kind: item.unit.kind,
+                id: item.unit.id,
+                score: item.score,
+                provenance: item.provenance,
+            })
+            .collect()),
+        Outcome::Failed(f) => Err(PipelineError::StageFailed(f.error.clone())),
+        Outcome::Paused { resume_step, .. } => {
+            Err(PipelineError::StageFailed(FlowError::StageFailed {
+                step: "recall",
+                message: format!("pass paused at step {resume_step}"),
+            }))
+        }
+    }
+}
+
+/// The assembly phase (T8b): runs the assembly pass; a failed pass
+/// names the `assemble` step (§9.1, [`ASSEMBLE_STAGE`]). The pass
+/// writes NOTHING — the prompt/manifest ride the context, no effects
+/// (V2; pinned by the store-invariance test).
+pub fn assemble_phase(
+    store: &Store,
+    pass_id: &str,
+    inputs: AssemblyInputs,
+) -> Result<AssembledPrompt, PipelineError> {
+    let mut executor = DoltStoreExecutor::new(store);
+    let ctx = AssemblyContext {
+        store,
+        inputs,
+        assembled: None,
+    };
+    match run(
+        &crate::assembly::assemble_pass(),
+        pass_id,
+        ctx,
+        &mut executor,
+    ) {
+        Outcome::Success { context, .. } => context
+            .assembled
+            .ok_or_else(|| stage_error(pass_id, 0, "assembly stage filled no prompt")),
+        Outcome::Failed(f) => Err(PipelineError::StageFailed(f.error.clone())),
+        Outcome::Paused { resume_step, .. } => {
+            Err(PipelineError::StageFailed(FlowError::StageFailed {
+                step: ASSEMBLE_STAGE,
+                message: format!("pass paused at step {resume_step}"),
+            }))
+        }
+    }
+}
+
+/// The wired turn's output bundle (T8b): the pipeline result + the
+/// recall items that fed assembly + the assembled prompt + the
+/// turn-end compaction report.
+pub struct WiredTurnReport {
+    /// The pipeline result (summary / tracker / next-turn handoff).
+    pub turn: TurnResult,
+    /// What recall supplied to the assembly phase (adapted ranked
+    /// items; empty when the recall surface is empty).
+    pub recall_items: Vec<RecallItem>,
+    /// The assembled prompt (sections + manifest) for this turn.
+    pub assembled: AssembledPrompt,
+    /// The turn-end `promote_turn_summary` report — exactly ONE
+    /// promotion call per turn; the watermark stays driver-owned
+    /// (untouched here).
+    pub compaction: CompactionReport,
+}
+
+/// The wired-turn entry (T8b, D1): composes recall → assembly →
+/// pipeline → turn-end compaction for ONE turn. Execution order is
+/// forced by data deps: recall is prompt-independent and feeds
+/// assembly's `recall_items`; the pipeline is the ONLY writer
+/// (chronicle via [`PipelineCommitExecutor`], INSERT OR REPLACE
+/// keyed `{pass_id}#{step_seq}`); the turn-end promotion lifts the
+/// turn's VERBATIM summary into tier memory with the turn's chronicle
+/// ids (`{pass_id}#0`, `{pass_id}#1`) through a FRESH
+/// [`CompactionContext`] per pass — the watermark (`watermark_day`)
+/// is driver-owned and never advanced here.
+///
+/// A5: the bad-obs branch of the finalize seam
+/// ([`finalize_discarded_observation`]) consumes dispositions with
+/// `pipeline_emitted = true`. V1: `inputs.audience` is inert (module
+/// doc). V2: the assembly phase writes nothing (store-invariance
+/// pin). Role resolution is a named refusal BEFORE any transport.
+pub async fn run_wired_turn(
+    store: &Store,
+    client: &LlmClient,
+    journal: &Journal,
+    registry: &Registry,
+    pass_id: &str,
+    mut inputs: AssemblyInputs,
+    transcript: Vec<ChatMsg>,
+) -> Result<WiredTurnReport, PipelineError> {
+    // Capture the resolution scalars before `inputs` moves into assembly.
+    let config_name = inputs.config_name.clone();
+    let role = inputs.role;
+    let day = inputs.day;
+    let scope = inputs.scope.clone();
+
+    // 1. recall (prompt-independent; the real compression hook lives
+    // inside `recall_phase` — the context default is the noop).
+    let recall_items = recall_phase(store, pass_id, day, scope.as_deref())?;
+
+    // 2. assembly (V2-safe: no writes; recall items ride the inputs).
+    inputs.recall_items = recall_items.clone();
+    let assembled = assemble_phase(store, pass_id, inputs)?;
+
+    // 3. role → profile (named refusal before any transport call).
+    let (profile_id, model) = resolve_role_profile(store, registry, &config_name, role)?;
+    let summary_call = CallSpec {
+        profile_id: profile_id.clone(),
+        model: model.clone(),
+    };
+    let tracker_call = CallSpec { profile_id, model };
+
+    // 4. pipeline — the only writer (T8a contracts unchanged).
+    let tctx = TurnContext::new(pass_id, day, transcript, summary_call, tracker_call);
+    let mut dolt = DoltStoreExecutor::new(store);
+    let mut executor = PipelineCommitExecutor::new(&mut dolt);
+    let turn = run_turn_pipeline(tctx, client, journal, &mut executor).await?;
+
+    // 5. turn-end compaction: ONE promotion call per turn, VERBATIM
+    // summary + the turn's chronicle ids. The empty-summary refusal is
+    // defensive (the pipeline's summary stage rejects empty output
+    // first); a compaction failure names its step rather than
+    // widening the closed error vocabulary.
+    if turn.summary.trim().is_empty() {
+        return Err(PipelineError::SummaryEmpty);
+    }
+    let mut cctx = CompactionContext::new(store, pass_id, day);
+    let chronicle_ids = vec![
+        summary_id_for(pass_id, SUMMARY_STEP_SEQ),
+        summary_id_for(pass_id, TRACKER_STEP_SEQ),
+    ];
+    let compaction = promote_turn_summary(&mut cctx, &turn.summary, &chronicle_ids)
+        .await
+        .map_err(|e| {
+            PipelineError::StageFailed(FlowError::StageFailed {
+                step: "compact_turn",
+                message: e.to_string(),
+            })
+        })?;
+
+    Ok(WiredTurnReport {
+        turn,
+        recall_items,
+        assembled,
+        compaction,
+    })
+}
+
+/// A5/D4 finalize seam (T8b): consume the disposition of ONE discarded
+/// pipeline observation. The wired turn only ever discards its OWN
+/// pipeline observations, so `pipeline_emitted` is pinned TRUE here
+/// ([`pipeline_bad_obs_predicate`] → [`load_bearing`] →
+/// [`gm_disposition`], via [`gm_disposition_for_discard`]). A
+/// load-bearing discard ([`GmDisposition::GmCorrective`]) raises a GM
+/// corrective chronicle event through the EXISTING executor — no new
+/// Effect variant ([`append_effect`] rides `Effect::StoreWrite`, the
+/// closed set); `DiscardReinvoke` is silent (the journal machinery
+/// owns the bounded re-invoke under the same 1-retry cap).
+pub fn finalize_discarded_observation(
+    store: &Store,
+    pass_id: &str,
+    day: i64,
+    step_seq: usize,
+    reason: BadReason,
+    committed_downstream: bool,
+) -> Result<GmDisposition, PipelineError> {
+    let disposition =
+        gm_disposition_for_discard(pass_id, step_seq, reason, true, committed_downstream);
+    if disposition == GmDisposition::GmCorrective {
+        let reason_token = match reason {
+            BadReason::Stale => "stale",
+            BadReason::Corrupt => "corrupt",
+            BadReason::Absent => "absent",
+        };
+        let record = ChronicleRecord {
+            pass_id: pass_id.to_string(),
+            step_seq,
+            day,
+            scope: "turn".to_string(),
+            rtype: "gm_corrective".to_string(),
+            payload: json!({ "reason": reason_token, "step_seq": step_seq }),
+            visibility: Visibility::Gm,
+            provenance: Provenance::Observed,
+        };
+        let effect = append_effect(&record)
+            .map_err(|e| stage_error(pass_id, step_seq, &format!("gm corrective: {e}")))?;
+        let mut executor = DoltStoreExecutor::new(store);
+        executor
+            .execute(pass_id, step_seq, &effect)
+            .map_err(PipelineError::StageFailed)?;
+    }
+    Ok(disposition)
 }
