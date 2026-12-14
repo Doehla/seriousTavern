@@ -24,6 +24,7 @@ pub mod migrations;
 pub mod orgs;
 pub mod pipeline;
 pub mod prompt_config;
+pub mod recall;
 pub mod reputation;
 pub mod rules;
 pub mod store;
