@@ -27,11 +27,13 @@ use std::fmt;
 
 use crate::store::StoreError;
 
+mod batch;
 mod checkpoint;
 mod pass_id;
 mod protected;
 mod tick;
 
+pub use batch::{BatchContext, BatchReport, run_skip_window};
 pub use checkpoint::{checkpoint_ref_for_pass, day_checkpoint_ref};
 pub use pass_id::{parse_tick_pass_id, tick_pass_id};
 pub use protected::{
