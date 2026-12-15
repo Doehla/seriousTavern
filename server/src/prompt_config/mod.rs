@@ -28,6 +28,33 @@ pub use dal::{ensure_tables, get_override, set_override};
 /// §6.2 "tune within guardrails"; named const pinned in code per T2 D-5).
 pub const MAX_BLOCK_TOKEN_BUDGET: u32 = 8_192;
 
+/// Ceiling on the per-tick simulation total LLM token budget
+/// ([`SimulationBudget::budget_tokens`]; §7.5). 4× the block ceiling: a
+/// tick composes multiple blocks and multiple calls per window, so the
+/// total must exceed the per-block ceiling with headroom; bounds cost
+/// order-of-magnitude (§6.2 "tune within guardrails"; D-5 precedent).
+pub const MAX_TICK_TOKEN_BUDGET: u32 = 32_768;
+
+/// Ceiling on EACH LOD tier allocation in [`SimulationBudget`] (§7.5):
+/// half the tick ceiling — no single tier can monopolize the tick budget;
+/// preserves salience-order distribution headroom (§7.5:1666-1668).
+pub const MAX_TIER_TOKEN_BUDGET: u32 = 16_384;
+
+/// Default per-tick simulation LLM token budget (§7.5): a tick starts at
+/// single-block scale.
+pub const DEFAULT_TICK_TOKEN_BUDGET: u32 = 8_192;
+
+/// Default "player-adjacent" LOD tier token allocation (§7.5): the
+/// highest-salience tier gets the largest share.
+pub const DEFAULT_PLAYER_ADJACENT_TOKEN_BUDGET: u32 = 4_096;
+
+/// Default "active-thread entities" LOD tier token allocation (§7.5).
+pub const DEFAULT_ACTIVE_THREAD_TOKEN_BUDGET: u32 = 2_048;
+
+/// Default "background world" LOD tier token allocation (§7.5):
+/// batched-org calls only.
+pub const DEFAULT_BACKGROUND_TOKEN_BUDGET: u32 = 2_048;
+
 /// Chars-per-token divisor for the deterministic estimator — the single
 /// swap point for a future tokenizer (no new deps; no tables/network/
 /// clock). Integer-typed (no f64 truncation risk); ceiling division via
@@ -79,6 +106,41 @@ pub struct Block {
     pub budget_tokens: u32,
 }
 
+/// Per-tick simulation LLM budget + per-LOD-tier allocation
+/// (§7.5:1662-1668). Tokens, not call counts: §7.5 applies §6.6's
+/// "budgets are config" principle (:1645-1646) and §6.6 budgets are
+/// token budgets (:1300,:1316); codebase precedent `Block.budget_tokens`
+/// and `estimate_tokens`. T5's manifest "budget consumed" (§7.5:1674-1675)
+/// mirrors the assembly manifest token fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulationBudget {
+    /// Per-tick total LLM token budget (ceiling: MAX_TICK_TOKEN_BUDGET).
+    pub budget_tokens: u32,
+    /// LOD tier "player-adjacent — compressed-day pass" (§7.5:1651-1655).
+    pub player_adjacent_tokens: u32,
+    /// LOD tier "active-thread entities" (§7.5:1656-1658).
+    pub active_thread_tokens: u32,
+    /// LOD tier "background world" (§7.5:1659-1661).
+    pub background_tokens: u32,
+}
+
+/// Manual `Default` impl = the single source of the built-in budget
+/// values (used by the [`defaults`] module and test fixtures; NOT wired
+/// to serde — the field is REQUIRED on [`PromptTemplate`], so legacy rows
+/// fall back wholesale via the resolve floor; T4 brief §4). Σ tier
+/// defaults == total: internally consistent.
+impl Default for SimulationBudget {
+    fn default() -> Self {
+        Self {
+            budget_tokens: DEFAULT_TICK_TOKEN_BUDGET,
+            player_adjacent_tokens: DEFAULT_PLAYER_ADJACENT_TOKEN_BUDGET,
+            active_thread_tokens: DEFAULT_ACTIVE_THREAD_TOKEN_BUDGET,
+            background_tokens: DEFAULT_BACKGROUND_TOKEN_BUDGET,
+        }
+    }
+}
+
 /// One role's prompt template under a config name (§6.2: named templates
 /// per role, slots, ordered blocks, injection positions, per-block
 /// budgets, profile bindings). A config SET = all role rows under one
@@ -99,6 +161,9 @@ pub struct PromptTemplate {
     /// Optional profile NAME referencing `LlmConfig.profiles` keys
     /// (never inline; default binding = role-wiring `roles` map).
     pub profile: Option<String>,
+    /// Per-tick simulation budget (§7.5). Meaningful for `Role::Simulation`;
+    /// uniform on all roles (single record shape; T5 reads Simulation only).
+    pub simulation_budget: SimulationBudget,
     /// sha256 hex of the canonical content — inspection identity (D-2).
     pub content_hash: String,
 }
@@ -118,6 +183,17 @@ pub enum PromptConfigError {
         block: String,
         /// The rejected budget.
         budget: u32,
+        /// The ceiling it breached.
+        ceiling: u32,
+    },
+    /// A simulation-budget field exceeds its guardrail ceiling (§7.5).
+    SimulationBudgetOverCeiling {
+        /// The offending field name (`budget_tokens`,
+        /// `player_adjacent_tokens`, `active_thread_tokens`, or
+        /// `background_tokens`).
+        field: String,
+        /// The rejected value.
+        value: u32,
         /// The ceiling it breached.
         ceiling: u32,
     },
@@ -154,6 +230,16 @@ impl fmt::Display for PromptConfigError {
                 ceiling,
             } => {
                 write!(f, "block {block} budget {budget} exceeds ceiling {ceiling}")
+            }
+            Self::SimulationBudgetOverCeiling {
+                field,
+                value,
+                ceiling,
+            } => {
+                write!(
+                    f,
+                    "simulation budget {field} {value} exceeds ceiling {ceiling}"
+                )
             }
             Self::UnknownRole { role } => write!(f, "unknown prompt-config role `{role}`"),
             Self::UnknownSlot { slot } => write!(f, "unknown prompt-config slot `{slot}`"),
@@ -277,6 +363,36 @@ fn validate_template(
                 block: block.id.clone(),
                 budget: block.budget_tokens,
                 ceiling: MAX_BLOCK_TOKEN_BUDGET,
+            });
+        }
+    }
+    // 1b. Simulation budget ceilings (T4, §7.5): tick total first, then
+    //     each LOD tier allocation. No sum guard (Σ tiers vs total): the
+    //     total is T5's hard cap — Σ > total is legal and the total binds
+    //     first (§7.5:1669-1673 overflow/demotion is T5's job).
+    if tpl.simulation_budget.budget_tokens > MAX_TICK_TOKEN_BUDGET {
+        return Err(PromptConfigError::SimulationBudgetOverCeiling {
+            field: "budget_tokens".to_string(),
+            value: tpl.simulation_budget.budget_tokens,
+            ceiling: MAX_TICK_TOKEN_BUDGET,
+        });
+    }
+    for (field, value) in [
+        (
+            "player_adjacent_tokens",
+            tpl.simulation_budget.player_adjacent_tokens,
+        ),
+        (
+            "active_thread_tokens",
+            tpl.simulation_budget.active_thread_tokens,
+        ),
+        ("background_tokens", tpl.simulation_budget.background_tokens),
+    ] {
+        if value > MAX_TIER_TOKEN_BUDGET {
+            return Err(PromptConfigError::SimulationBudgetOverCeiling {
+                field: field.to_string(),
+                value,
+                ceiling: MAX_TIER_TOKEN_BUDGET,
             });
         }
     }

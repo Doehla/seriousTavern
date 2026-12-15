@@ -4,6 +4,10 @@
 //! (budget ceiling / slot whitelist / profile-exists), and the
 //! inspection-manifest shape. T7 fills `layer` values; T8 owns runtime
 //! profile resolution — this suite pins T2's storage + guardrails only.
+//!
+//! 0010-T4 extension: simulation budget config (§7.5) — default-budget
+//! resolution, legacy-row wholesale fallback, named ceiling guards, and
+//! strict budget-field round-trip.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,8 +16,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serious_tavern::llm::{LlmConfig, Profile, Role, WireFormat};
 use serious_tavern::prompt_config::{
-    Block, InjectionPosition, MAX_BLOCK_TOKEN_BUDGET, PromptConfigError, PromptTemplate,
-    SLOT_VOCABULARY, estimate_tokens, itemize, materialize_defaults, resolve, set_override,
+    Block, DEFAULT_ACTIVE_THREAD_TOKEN_BUDGET, DEFAULT_BACKGROUND_TOKEN_BUDGET,
+    DEFAULT_PLAYER_ADJACENT_TOKEN_BUDGET, DEFAULT_TICK_TOKEN_BUDGET, InjectionPosition,
+    MAX_BLOCK_TOKEN_BUDGET, MAX_TICK_TOKEN_BUDGET, MAX_TIER_TOKEN_BUDGET, PromptConfigError,
+    PromptTemplate, SLOT_VOCABULARY, SimulationBudget, estimate_tokens, itemize,
+    materialize_defaults, resolve, set_override,
 };
 use serious_tavern::store::Store;
 
@@ -69,6 +76,7 @@ fn tpl(config: &str, role: Role) -> PromptTemplate {
             budget_tokens: 100,
         }],
         profile: None,
+        simulation_budget: SimulationBudget::default(),
         content_hash: "test-hash".to_string(),
     }
 }
@@ -416,4 +424,254 @@ fn estimator_golden_and_monotonic() {
         );
         previous = estimate;
     }
+}
+
+// --- 0010-T4: simulation budget config (§7.5) --------------------------------
+
+/// T4 §7: the materialized default config resolves the budget fields —
+/// uniform [`SimulationBudget::default()`] on EVERY role (single record
+/// shape; Simulation is the meaningful consumer), pinned to the named
+/// DEFAULT_* consts; re-resolve is stable.
+#[test]
+fn default_config_resolves_budget_fields() {
+    let tmp = TempStore::new("budget-default");
+    let store = tmp.create();
+    materialize_defaults(&store, "default").expect("materialize defaults");
+    let expected = SimulationBudget::default();
+    for role in Role::ALL {
+        let tpl = resolve(&store, "default", role).expect("resolve default");
+        assert_eq!(
+            tpl.simulation_budget, expected,
+            "uniform default budget on {role:?}"
+        );
+    }
+    // The manual Default impl IS the named consts (single source).
+    assert_eq!(expected.budget_tokens, DEFAULT_TICK_TOKEN_BUDGET);
+    assert_eq!(
+        expected.player_adjacent_tokens,
+        DEFAULT_PLAYER_ADJACENT_TOKEN_BUDGET
+    );
+    assert_eq!(
+        expected.active_thread_tokens,
+        DEFAULT_ACTIVE_THREAD_TOKEN_BUDGET
+    );
+    assert_eq!(expected.background_tokens, DEFAULT_BACKGROUND_TOKEN_BUDGET);
+    // Re-resolve stable (Simulation is the meaningful role).
+    let first = resolve(&store, "default", Role::Simulation).expect("resolve");
+    let again = resolve(&store, "default", Role::Simulation).expect("re-resolve");
+    assert_eq!(first, again, "re-resolve stable");
+}
+
+/// T4 §4: a legacy row (0009-era JSON without the `simulation_budget`
+/// key) fails strict deserialization → the row-level floor → WHOLESALE
+/// fallback to the default — same behavior as corrupt rows, no migration.
+#[test]
+fn legacy_row_without_budget_field_falls_back_to_default() {
+    let tmp = TempStore::new("budget-legacy");
+    let store = tmp.create();
+    materialize_defaults(&store, "default").expect("materialize defaults");
+    let pristine = resolve(&store, "default", Role::Simulation).expect("resolve");
+    let narr_pristine = resolve(&store, "default", Role::Narration).expect("resolve");
+    // Strip the budget key from the stored JSON: emulate the pre-T4 row.
+    let mut value = serde_json::to_value(&pristine).expect("template to json");
+    // Mechanism pinning (review nit #1): plant CUSTOM block content
+    // alongside the stripped key — whole-row fallback must discard the
+    // override content wholesale. A field-granular #[serde(default)]
+    // implementation would instead keep the custom content and default
+    // only the budget, which the assertion below would catch.
+    let Some(serde_json::Value::String(text)) = value.pointer_mut("/blocks/0/text") else {
+        panic!("first block text not a string");
+    };
+    text.push_str(" [legacy-custom]");
+    value
+        .as_object_mut()
+        .expect("template object")
+        .remove("simulation_budget");
+    store
+        .query(
+            "UPDATE prompt_configs SET template = ? WHERE config_name = ? AND role = ?",
+            &[
+                doltlite::Value::Text(serde_json::to_string(&value).expect("legacy json")),
+                doltlite::Value::Text("default".to_string()),
+                doltlite::Value::Text(Role::Simulation.key()),
+            ],
+        )
+        .expect("plant legacy row");
+    assert_eq!(
+        resolve(&store, "default", Role::Simulation).expect("resolve legacy"),
+        pristine,
+        "legacy row falls back wholesale to the default"
+    );
+    // Isolation: other roles untouched by the planted row.
+    assert_eq!(
+        resolve(&store, "default", Role::Narration).expect("resolve"),
+        narr_pristine
+    );
+}
+
+/// Assert `set_override` refuses `template` with the named budget-ceiling
+/// error (T4 guardrails: the error names the offending field).
+fn expect_budget_ceiling_error(
+    store: &Store,
+    template: &PromptTemplate,
+    field: &str,
+    value: u32,
+    ceiling: u32,
+) {
+    match set_override(store, "default", template, None) {
+        Err(PromptConfigError::SimulationBudgetOverCeiling {
+            field: got_field,
+            value: got_value,
+            ceiling: got_ceiling,
+        }) => {
+            assert_eq!(got_field, field);
+            assert_eq!(got_value, value);
+            assert_eq!(got_ceiling, ceiling);
+        }
+        other => panic!("expected SimulationBudgetOverCeiling, got {other:?}"),
+    }
+}
+
+/// T4 §3/§7: the ceiling guards name the offending field — tick total
+/// over [`MAX_TICK_TOKEN_BUDGET`], each tier over [`MAX_TIER_TOKEN_BUDGET`]
+/// — and the resolve floor catches planted over-budget rows.
+#[test]
+fn budget_ceiling_guard_named_errors() {
+    let tmp = TempStore::new("budget-guard");
+    let store = tmp.create();
+    materialize_defaults(&store, "default").expect("materialize defaults");
+    let pristine = resolve(&store, "default", Role::Narration).expect("resolve");
+    // 1. Tick total over the ceiling: named error, ceiling named.
+    let mut over = tpl("default", Role::Narration);
+    over.simulation_budget.budget_tokens = MAX_TICK_TOKEN_BUDGET + 1;
+    expect_budget_ceiling_error(
+        &store,
+        &over,
+        "budget_tokens",
+        MAX_TICK_TOKEN_BUDGET + 1,
+        MAX_TICK_TOKEN_BUDGET,
+    );
+    // Boundary: exactly at the ceiling is allowed.
+    let mut at = tpl("default", Role::Narration);
+    at.simulation_budget.budget_tokens = MAX_TICK_TOKEN_BUDGET;
+    set_override(&store, "default", &at, None).expect("tick ceiling boundary allowed");
+    // 2. Each tier over MAX_TIER_TOKEN_BUDGET: named per field.
+    let mut over_tier = tpl("default", Role::Narration);
+    over_tier.simulation_budget.player_adjacent_tokens = MAX_TIER_TOKEN_BUDGET + 1;
+    expect_budget_ceiling_error(
+        &store,
+        &over_tier,
+        "player_adjacent_tokens",
+        MAX_TIER_TOKEN_BUDGET + 1,
+        MAX_TIER_TOKEN_BUDGET,
+    );
+    let mut over_tier = tpl("default", Role::Narration);
+    over_tier.simulation_budget.active_thread_tokens = MAX_TIER_TOKEN_BUDGET + 1;
+    expect_budget_ceiling_error(
+        &store,
+        &over_tier,
+        "active_thread_tokens",
+        MAX_TIER_TOKEN_BUDGET + 1,
+        MAX_TIER_TOKEN_BUDGET,
+    );
+    let mut over_tier = tpl("default", Role::Narration);
+    over_tier.simulation_budget.background_tokens = MAX_TIER_TOKEN_BUDGET + 1;
+    expect_budget_ceiling_error(
+        &store,
+        &over_tier,
+        "background_tokens",
+        MAX_TIER_TOKEN_BUDGET + 1,
+        MAX_TIER_TOKEN_BUDGET,
+    );
+    // Guard precedence (review nit #2): with BOTH the tick total and a
+    // tier field over the ceiling, the tick-total guard fires first —
+    // pin the named-error precedence so a future guard reorder is caught.
+    let mut both = tpl("default", Role::Narration);
+    both.simulation_budget.budget_tokens = MAX_TICK_TOKEN_BUDGET + 1;
+    both.simulation_budget.background_tokens = MAX_TIER_TOKEN_BUDGET + 1;
+    expect_budget_ceiling_error(
+        &store,
+        &both,
+        "budget_tokens",
+        MAX_TICK_TOKEN_BUDGET + 1,
+        MAX_TICK_TOKEN_BUDGET,
+    );
+    // Display text pin (§3).
+    let err = PromptConfigError::SimulationBudgetOverCeiling {
+        field: "budget_tokens".to_string(),
+        value: 1,
+        ceiling: 2,
+    };
+    assert_eq!(
+        err.to_string(),
+        "simulation budget budget_tokens 1 exceeds ceiling 2"
+    );
+    // 3. Floor: a planted over-budget row (direct SQL, bypassing the
+    //    write guard) falls back to the default on resolve.
+    let mut planted = tpl("default", Role::Narration);
+    planted.simulation_budget.budget_tokens = MAX_TICK_TOKEN_BUDGET + 1;
+    planted.content_hash = "over-budget".to_string();
+    store
+        .query(
+            "UPDATE prompt_configs SET template = ? WHERE config_name = ? AND role = ?",
+            &[
+                doltlite::Value::Text(serde_json::to_string(&planted).expect("json")),
+                doltlite::Value::Text("default".to_string()),
+                doltlite::Value::Text(Role::Narration.key()),
+            ],
+        )
+        .expect("plant over-budget row");
+    assert_eq!(
+        resolve(&store, "default", Role::Narration).expect("resolve over-budget"),
+        pristine,
+        "over-budget row falls back to the default"
+    );
+}
+
+/// T4 §2/§7: the budget field round-trips strictly (serde; nested
+/// `deny_unknown_fields`), and an unknown key INSIDE `simulation_budget`
+/// rejects the row → the resolve floor falls back to the default.
+#[test]
+fn budget_field_strict_round_trip() {
+    // 1. Round-trip: a template carrying a budget survives
+    //    serialize → deserialize unchanged.
+    let mut original = tpl("default", Role::Simulation);
+    original.simulation_budget.budget_tokens = 1_234;
+    original.simulation_budget.player_adjacent_tokens = 500;
+    original.simulation_budget.active_thread_tokens = 400;
+    original.simulation_budget.background_tokens = 334;
+    let json = serde_json::to_string(&original).expect("serialize");
+    let back: PromptTemplate = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(back, original, "budget field round-trips");
+    assert_eq!(back.simulation_budget.budget_tokens, 1_234);
+    // 2. Unknown key inside simulation_budget → nested deny_unknown_fields
+    //    rejects the row → resolve floors to the default.
+    let tmp = TempStore::new("budget-strict");
+    let store = tmp.create();
+    materialize_defaults(&store, "default").expect("materialize defaults");
+    let pristine = resolve(&store, "default", Role::Simulation).expect("resolve");
+    let mut value = serde_json::to_value(&original).expect("template to json");
+    value
+        .as_object_mut()
+        .expect("template object")
+        .get_mut("simulation_budget")
+        .expect("budget object")
+        .as_object_mut()
+        .expect("budget object")
+        .insert("extra_key".to_string(), serde_json::Value::Bool(true));
+    store
+        .query(
+            "UPDATE prompt_configs SET template = ? WHERE config_name = ? AND role = ?",
+            &[
+                doltlite::Value::Text(serde_json::to_string(&value).expect("json")),
+                doltlite::Value::Text("default".to_string()),
+                doltlite::Value::Text(Role::Simulation.key()),
+            ],
+        )
+        .expect("plant unknown-key row");
+    assert_eq!(
+        resolve(&store, "default", Role::Simulation).expect("resolve unknown-key row"),
+        pristine,
+        "nested deny_unknown_fields floors to the default"
+    );
 }

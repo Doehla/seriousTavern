@@ -33,7 +33,7 @@ use serious_tavern::llm::config::Role;
 use serious_tavern::memory::{self, SummaryRecord, UnitKind};
 use serious_tavern::pipeline::{QueuedTracker, SceneTracker, Topics, TrackerCharacter};
 use serious_tavern::prompt_config::{
-    self, Block, InjectionPosition, PromptTemplate, estimate_tokens,
+    self, Block, InjectionPosition, PromptTemplate, SimulationBudget, estimate_tokens,
 };
 use serious_tavern::recall::{CompressionCheck, RecallContext, compression_check_noop};
 use serious_tavern::store::Store;
@@ -166,6 +166,7 @@ fn tpl(name: &str, slots: &[&str], blocks: Vec<Block>) -> PromptTemplate {
         slots: slots.iter().map(|s| (*s).to_string()).collect(),
         blocks,
         profile: None,
+        simulation_budget: SimulationBudget::default(),
         content_hash: sha256_hex(name.as_bytes()),
     }
 }

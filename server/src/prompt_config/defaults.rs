@@ -6,7 +6,7 @@
 //! for inspection identity only (baseline.rs hash precedent).
 
 use crate::llm::config::Role;
-use crate::prompt_config::{Block, InjectionPosition, PromptTemplate};
+use crate::prompt_config::{Block, InjectionPosition, PromptTemplate, SimulationBudget};
 
 /// Build one default block (terse constructor — defaults are constants).
 fn blk(id: &str, position: InjectionPosition, slot: &str, text: &str, budget: u32) -> Block {
@@ -142,6 +142,10 @@ pub(super) fn default_for(config_name: &str, role: Role) -> PromptTemplate {
         slots,
         blocks,
         profile,
+        // Uniform on EVERY role (single record shape; T5 reads Simulation
+        // only). content_hash inputs unchanged — the budget is a tuning
+        // knob, not prompt content (T4 §5).
+        simulation_budget: SimulationBudget::default(),
         content_hash,
     }
 }
