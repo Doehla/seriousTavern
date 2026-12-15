@@ -30,6 +30,7 @@ use crate::store::StoreError;
 mod checkpoint;
 mod pass_id;
 mod protected;
+mod tick;
 
 pub use checkpoint::{checkpoint_ref_for_pass, day_checkpoint_ref};
 pub use pass_id::{parse_tick_pass_id, tick_pass_id};
@@ -37,6 +38,7 @@ pub use protected::{
     CanonAnchors, PcOwnedProtected, ProtectedCategory, protected_canon_anchors,
     protected_event_ids, protected_pc_owned,
 };
+pub use tick::{TickContext, TickReport, run_day_tick};
 
 // --- errors (hand-rolled; minimal-deps house rule) ---------------------------
 
@@ -55,6 +57,11 @@ pub enum SimulationError {
     /// PC id outside the `char`/`org` domains a PC may occupy (the
     /// beliefs holder gate precedent, beliefs/dal.rs).
     BadPcDomain { raw: String },
+    /// The calendar is more than one day away from the tick's target day
+    /// (T2 day-rollover): a single tick advances exactly one day, so a
+    /// gap larger than one (or a backwards target) is a named refusal —
+    /// catch-up windows are T3's.
+    DayGap { current: i64, target: i64 },
     /// Store layer failed (including corrupt id cells in protected
     /// queries — store-level data bugs, reputation `parse_id_cell`
     /// precedent).
@@ -71,6 +78,10 @@ impl fmt::Display for SimulationError {
             Self::BadPcDomain { raw } => {
                 write!(f, "pc id `{raw}`: domain must be `char` or `org`")
             }
+            Self::DayGap { current, target } => write!(
+                f,
+                "calendar is at day {current}, tick targets day {target}: gap larger than one day"
+            ),
             Self::Store(e) => write!(f, "store error: {e}"),
         }
     }

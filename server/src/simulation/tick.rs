@@ -1,0 +1,587 @@
+//! Day-rollover tick driver (0010-T2): the seven-stage single-day pass
+//! (§7.1: detect → pause → collect → simulate → reconcile → summarize →
+//! emit) and its [`run_day_tick`] driver on the §9 spine, mirroring the
+//! `run_wired_turn` driver shape (pipeline/wiring.rs:513-578).
+//!
+//! # Single-run design
+//!
+//! The driver owns everything impure — day ownership, profile
+//! resolution, assembly, pre-reads, and the ONE journaled Simulation
+//! call — so the pass itself is pure: [`StageFn`] stages transform the
+//! [`TickContext`] and emit effects only (§2: every store/LLM read
+//! rides the context). The journaled call executes driver-side at
+//! step_seq 3 BEFORE the pass; the pass consumes the fixed output.
+//!
+//! # One chronicle row per step (HARD CONSTRAINT)
+//!
+//! A record's id derives `{pass_id}#{step_seq}` and the pipeline
+//! executor upserts `INSERT OR REPLACE` on it, so a second row from
+//! one stage would REPLACE the first. Every writing stage emits AT
+//! MOST ONE row (steps 2/4/5/6); multi-row output needs multi-step
+//! passes (T3).
+//!
+//! # Checkpoint barrier
+//!
+//! ONE barrier per simulated day ([`Store::checkpoint`]) at driver
+//! step 8: after the pass returns Success, after `promote_turn_summary`,
+//! and after the conditional `advance_day` — the pass's chronicle rows,
+//! the tier-1 summary row, and the calendar advance commit as one
+//! atomic day unit (§5). A failed stage never reaches the barrier.
+//!
+//! # Idempotency (re-run of the same pass id)
+//!
+//! (a) the calendar advance is skipped (replay); (b) the journaled
+//! call Reinjects with zero transport calls; (c) chronicle rows are
+//! replaced on `{pass_id}#{step_seq}`; (d) `promote_turn_summary`
+//! skips on the content-hash gate; (e) `ensure_checkpoint` resolves
+//! first ⇒ the same deterministic ref.
+
+use std::collections::BTreeMap;
+
+use crate::assembly::{AssembledPrompt, AssemblyInputs};
+use crate::calendar::{Date, advance_day, get_current_day};
+use crate::campaign::sha256_hex;
+use crate::chronicle::{ChronicleRecord, Provenance, Visibility, append_effect};
+use crate::compaction::{CompactionContext, promote_turn_summary, summary_id_for};
+use crate::flow::{Effect, FlowError, Journal, ModelCallEffect, Outcome, Pass, Stage, run};
+use crate::ids::EntityId;
+use crate::llm::{LlmClient, Registry, Role};
+use crate::pipeline::{
+    JournaledCall, PipelineCommitExecutor, PipelineError, assemble_phase, exec_journaled_call,
+    resolve_role_profile, valid_pass_id,
+};
+use crate::store::{
+    CheckpointInfo, EventRecord, Store, executor::DoltStoreExecutor, list_events_scheduled_between,
+};
+
+use super::{SimulationError, parse_tick_pass_id, protected_event_ids};
+
+/// The future-window horizon (§2): the reconcile stage inspects events
+/// scheduled in `[day_after+1, day_after+FLAG_HORIZON]`. T4-style
+/// config may later own it.
+const FLAG_HORIZON: i64 = 7;
+
+/// Pass name (informational; event ids come from pass_id + step_seq).
+const PASS_NAME: &str = "tick";
+
+/// Scope segment every tick chronicle row carries (§1.2 grammar).
+const TICK_SCOPE: &str = "simulation";
+
+// Stage names (§7.1 fixed order; step_seq = index in the stages vector).
+const DETECT_STAGE: &str = "detect";
+const PAUSE_STAGE: &str = "pause";
+const COLLECT_STAGE: &str = "collect";
+const SIMULATE_STAGE: &str = "simulate";
+const RECONCILE_STAGE: &str = "reconcile";
+const SUMMARIZE_STAGE: &str = "summarize";
+const EMIT_STAGE: &str = "emit";
+
+// Step_seqs (journal keys + chronicle ids `{pass_id}#{step_seq}`).
+const COLLECT_STEP: usize = 2;
+const SIMULATE_STEP: usize = 3;
+const RECONCILE_STEP: usize = 4;
+const SUMMARIZE_STEP: usize = 5;
+const EMIT_STEP: usize = 6;
+
+// --- context & report (§2/§4) ----------------------------------------------------
+
+/// Caller-constructible context for ONE day-tick pass (§7.1). StageFn is
+/// PURE (flow/stage.rs:9) — every store/LLM read happens in the driver and
+/// rides the context; stages only transform and emit effects.
+#[derive(Clone)]
+pub struct TickContext<'a> {
+    /// Validated `sim_tick_d<day>` (T1 pass_id.rs).
+    pub pass_id: String,
+    /// Calendar day pre-rollover (calendar/state.rs:148).
+    pub day_before: i64,
+    /// `day_before + 1` — injected into every downstream pass-injected
+    /// param (ticket:123-125).
+    pub day_after: i64,
+    /// Stage reads for the T6-T8 bookkeeping; T2 stages consume only the
+    /// pre-reads below.
+    pub store: &'a Store,
+    /// PC identity, pass-injected (T1 OQ-1 defers persistence).
+    pub pc: EntityId,
+    /// Pre-read `[day_before, day_after]` (store/event.rs:750).
+    pub day_events: Vec<EventRecord>,
+    /// Pre-read `[day_after+1, day_after+FLAG_HORIZON]`, protected
+    /// category 1 (player-agreed) events already excluded driver-side
+    /// (§3 reconcile: mutation needs approval, never a silent flag).
+    pub future_events: Vec<EventRecord>,
+    /// The journaled Simulation call's output (driver pre-fetched).
+    pub simulated_output: String,
+}
+
+/// The phase-7 report as a RETURN value alongside the `sim.report` row
+/// (§3); T5 extends it with manifest items.
+#[derive(Clone, PartialEq, Debug)]
+pub struct TickReport {
+    /// The tick's pass id (`sim_tick_d<day>`).
+    pub pass_id: String,
+    /// Calendar day pre-rollover.
+    pub day_before: i64,
+    /// The simulated day (`day_before + 1`).
+    pub day_after: i64,
+    /// The checkpoint barrier output (§5): commit pointer, content
+    /// hashes, deterministic ref.
+    pub checkpoint: CheckpointInfo,
+    /// This tick's chronicle row ids (`{pass_id}#{step}` at steps
+    /// 2/4/5/6) — also the tier-1 promotion's sources.
+    pub chronicle_ids: Vec<String>,
+    /// The journaled Simulation call's output verbatim.
+    pub simulated_output: String,
+    /// True when `promote_turn_summary` wrote a tier-1 row (a re-run
+    /// skips on the content-hash gate ⇒ false).
+    pub promoted: bool,
+}
+
+// --- error helpers (§9.1 named failures) -----------------------------------------
+
+/// Driver-level named failure at the `day_tick` step. `PipelineError` is
+/// closed (0009-T4 D4), so calendar/store/compaction failures ride the
+/// flow-spine shape with their Display text.
+fn driver_error(message: String) -> PipelineError {
+    PipelineError::StageFailed(FlowError::StageFailed {
+        step: "day_tick",
+        message,
+    })
+}
+
+/// A stage-level named failure at the given step.
+fn stage_error(step: &'static str, message: String) -> FlowError {
+    FlowError::StageFailed { step, message }
+}
+
+/// The in-game date for `day`, named on failure (negative day, etc.).
+fn date_of(day: i64) -> Result<Date, PipelineError> {
+    Date::try_from_day_number(day)
+        .map_err(|e| driver_error(format!("day {day} is not a valid date: {e}")))
+}
+
+/// Render the assembled prompt for the journaled call: the non-empty
+/// layer-section texts joined by blank lines (strict `is_empty` filter —
+/// empty layers contribute nothing).
+fn render_prompt(assembled: &AssembledPrompt) -> String {
+    assembled
+        .sections
+        .iter()
+        .map(|section| section.text.as_str())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+// --- stages (§3; step_seq = index in the pass vector) ---------------------------
+
+/// 0 — detect: rollover detection is the pause trigger, not a record
+/// (game_system.md:1398-1403). No effects; the driver pre-read the days,
+/// the stage pins the invariant (defensive: the driver validates too).
+fn detect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
+    if ctx.day_after <= ctx.day_before {
+        return Err(stage_error(
+            DETECT_STAGE,
+            format!(
+                "day_after {} is not after day_before {}",
+                ctx.day_after, ctx.day_before
+            ),
+        ));
+    }
+    Ok((ctx.clone(), Vec::new()))
+}
+
+/// 1 — pause: a PURE MARKER in T2 (§4.1: the pause is driver-level
+/// orchestration semantics that temporally precedes the tick pass). No
+/// effects; carries the seam where T9's first RequestApproval lands (as
+/// the stage's LAST effect, flow/effect.rs:29-36).
+fn pause_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
+    Ok((ctx.clone(), Vec::new()))
+}
+
+/// Build one chronicle row effect for a tick stage (the one-row-per-step
+/// constraint, §3). Validation runs inside [`append_effect`]; a rejected
+/// record is a named stage failure.
+fn tick_row_effect(
+    ctx: &TickContext<'_>,
+    step_seq: usize,
+    rtype: &str,
+    payload: serde_json::Value,
+    provenance: Provenance,
+    step: &'static str,
+) -> Result<Effect, FlowError> {
+    let record = ChronicleRecord {
+        pass_id: ctx.pass_id.clone(),
+        step_seq,
+        day: ctx.day_after,
+        scope: TICK_SCOPE.to_string(),
+        rtype: rtype.to_string(),
+        payload,
+        visibility: Visibility::Gm,
+        provenance,
+    };
+    append_effect(&record).map_err(|e| stage_error(step, format!("chronicle row: {e}")))
+}
+
+/// 2 — collect: the day boundary + its event window. ONE row — rtype
+/// `sim.day_start`, payload `{day_before, day_after, event_ids}`,
+/// provenance Authored (§6: derived deterministically from stored data,
+/// no model), day = `day_after`. The T6-T8 deterministic-delta passes
+/// consume this boundary record (seam, §3).
+fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
+    let event_ids = ctx
+        .day_events
+        .iter()
+        .map(|event| event.event_id.as_str().to_string())
+        .collect::<Vec<_>>();
+    let payload = serde_json::json!({
+        "day_before": ctx.day_before,
+        "day_after": ctx.day_after,
+        "event_ids": event_ids,
+    });
+    let effect = tick_row_effect(
+        ctx,
+        COLLECT_STEP,
+        "sim.day_start",
+        payload,
+        Provenance::Authored,
+        COLLECT_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
+}
+
+/// 3 — simulate: consumes the driver pre-fetched `simulated_output`
+/// (the ONE journaled call, §4). No effects — the journal record
+/// `{pass_id, step_seq, profile_id, input_hash, output, model}` keyed at
+/// step 3 IS the audit trail (flow/journal.rs:28-43). Defensive: empty
+/// output is a named stage failure (pipeline summary-stage precedent,
+/// wiring.rs:555-557).
+fn simulate_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
+    if ctx.simulated_output.trim().is_empty() {
+        return Err(stage_error(
+            SIMULATE_STAGE,
+            "simulation output is empty".to_string(),
+        ));
+    }
+    Ok((ctx.clone(), Vec::new()))
+}
+
+/// 4 — reconcile: the future-window inspection. ONE row — rtype
+/// `sim.flag`, payload `{horizon_days, inspected, disposition}`,
+/// provenance Authored, day = `day_after`. T2 does the inspection + one
+/// bundled flag record; dependency computation and propose→validate→apply
+/// are T9 (§3). Protected cat-1 events are already excluded driver-side.
+fn reconcile_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
+    let inspected = ctx
+        .future_events
+        .iter()
+        .map(|event| event.event_id.as_str().to_string())
+        .collect::<Vec<_>>();
+    let payload = serde_json::json!({
+        "horizon_days": FLAG_HORIZON,
+        "inspected": inspected,
+        "disposition": "deferred_to_t9",
+    });
+    let effect = tick_row_effect(
+        ctx,
+        RECONCILE_STEP,
+        "sim.flag",
+        payload,
+        Provenance::Authored,
+        RECONCILE_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
+}
+
+/// 5 — summarize: the daily summary. ONE row — rtype `sim.summary`,
+/// payload `{daily_summary}` = the model output VERBATIM, provenance
+/// Simulated (§6). The tier-1 PROMOTION itself is driver-owned after the
+/// pass via `promote_turn_summary` (content-hash idempotent; sources are
+/// this tick's `{pass_id}#{step}` row ids).
+fn summarize_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
+    let payload = serde_json::json!({
+        "daily_summary": ctx.simulated_output,
+    });
+    let effect = tick_row_effect(
+        ctx,
+        SUMMARIZE_STEP,
+        "sim.summary",
+        payload,
+        Provenance::Simulated,
+        SUMMARIZE_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
+}
+
+/// 6 — emit: the GM-side report. ONE row — rtype `sim.report`, payload
+/// `{steps, digest_items, awareness}`, visibility Gm (§3), provenance
+/// Simulated. `steps` is the T5 manifest-items slot (the manifest
+/// replaces the static stage-name list); `digest_items` is empty in T2
+/// (player-facing awareness + visibility-filtered digest are later
+/// tickets — zero invention).
+fn emit_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
+    let payload = serde_json::json!({
+        "steps": [
+            DETECT_STAGE,
+            PAUSE_STAGE,
+            COLLECT_STAGE,
+            SIMULATE_STAGE,
+            RECONCILE_STAGE,
+            SUMMARIZE_STAGE,
+            EMIT_STAGE,
+        ],
+        "digest_items": [],
+        "awareness": "deferred",
+    });
+    let effect = tick_row_effect(
+        ctx,
+        EMIT_STEP,
+        "sim.report",
+        payload,
+        Provenance::Simulated,
+        EMIT_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
+}
+
+/// Assemble the tick pass (§3): stage order pins the §7.1 user-confirmed
+/// ordering (detection first, game_system.md:1397-1399); `step_seq` =
+/// index in the stages vector. Later tickets split/insert stage bodies
+/// without reworking this builder (T5 LOD, T6-T8 bookkeeping, T9
+/// reconcile, T12 anchoring).
+pub fn tick_pass<'a>() -> Pass<TickContext<'a>> {
+    Pass {
+        name: PASS_NAME,
+        stages: vec![
+            Stage {
+                name: DETECT_STAGE,
+                run: detect_stage,
+            },
+            Stage {
+                name: PAUSE_STAGE,
+                run: pause_stage,
+            },
+            Stage {
+                name: COLLECT_STAGE,
+                run: collect_stage,
+            },
+            Stage {
+                name: SIMULATE_STAGE,
+                run: simulate_stage,
+            },
+            Stage {
+                name: RECONCILE_STAGE,
+                run: reconcile_stage,
+            },
+            Stage {
+                name: SUMMARIZE_STAGE,
+                run: summarize_stage,
+            },
+            Stage {
+                name: EMIT_STAGE,
+                run: emit_stage,
+            },
+        ],
+    }
+}
+
+// --- driver (§4; the §9 spine mirrors run_wired_turn) ----------------------------
+
+/// One simulated in-game day (§7.1). Day-OWNING: reads calendar_state,
+/// advances it, injects the new day into every pass-injected param.
+///
+/// Driver sequence (§4, order forced by data deps): validate + day
+/// ownership → profile resolution BEFORE any transport → assembly →
+/// pre-reads → the ONE journaled Simulation call (step_seq 3) → run the
+/// pass ONCE → promote the tier-1 summary → the checkpoint barrier
+/// (§5 — reached ONLY on `Outcome::Success`, so a failed stage never
+/// commits). Re-run of the same pass id is idempotent: the advance is
+/// skipped, the journaled call Reinjects (zero transport), chronicle rows
+/// replace on `{pass_id}#{step_seq}`, promotion skips on the content-hash
+/// gate, and `ensure_checkpoint` resolves the same deterministic ref.
+///
+/// # Errors
+///
+/// Named failures only (closed [`PipelineError`]):
+/// [`PipelineError::PassIdInvalid`] for a malformed pass id;
+/// [`PipelineError::StageFailed`] for a day gap (carrying the
+/// [`SimulationError::DayGap`] text), uninitialized play state, profile
+/// resolution, assembly/pre-read failures, pass failure or pause,
+/// promotion, the calendar advance, or the barrier.
+// 9 params per the §4 driver surface (brief-pinned signature); the
+// threads/arcs dal `too_many_arguments` precedent.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_day_tick(
+    store: &Store,
+    client: &LlmClient,
+    journal: &Journal,
+    registry: &Registry,
+    pass_id: &str,
+    config_name: &str,
+    pc: &EntityId,
+    rules: &str,
+    pc_state: &str,
+) -> Result<TickReport, PipelineError> {
+    // 1. Validate + day ownership (§4 step 1).
+    if !valid_pass_id(pass_id) {
+        return Err(PipelineError::PassIdInvalid(pass_id.to_string()));
+    }
+    let day_after = parse_tick_pass_id(pass_id)
+        .map_err(|_| PipelineError::PassIdInvalid(pass_id.to_string()))?;
+    let current = get_current_day(store)
+        .map_err(|e| driver_error(format!("calendar state: {e}")))?
+        .ok_or_else(|| {
+            driver_error("play state is uninitialized; call init_play_state first".to_string())
+        })?;
+    // First run (`current + 1 == day`) advances; a replay (calendar
+    // already at the tick's day) does NOT advance twice. Catch-up
+    // windows are T3's (game_system.md:1435-1441).
+    let (day_before, advance) = if current.checked_add(1) == Some(day_after) {
+        (current, true)
+    } else if current == day_after {
+        (day_after - 1, false)
+    } else {
+        return Err(driver_error(
+            SimulationError::DayGap {
+                current,
+                target: day_after,
+            }
+            .to_string(),
+        ));
+    };
+
+    // 2. Profile resolution BEFORE any transport (named ProfileUnresolved
+    //    refusal, never a silent fallback — wiring.rs:536-537 pattern).
+    let (profile_id, model) = resolve_role_profile(store, registry, config_name, Role::Simulation)?;
+
+    // 3. Assembly (writes NOTHING — wiring.rs:448-449). The Simulation
+    //    template fills `[rules, calendar_date, pc_state]`;
+    //    `calendar_date` fills automatically from `inputs.day`.
+    let mut slot_values = BTreeMap::new();
+    slot_values.insert("rules".to_string(), rules.to_string());
+    slot_values.insert("pc_state".to_string(), pc_state.to_string());
+    let assembled = assemble_phase(
+        store,
+        pass_id,
+        AssemblyInputs {
+            config_name: config_name.to_string(),
+            role: Role::Simulation,
+            audience: Visibility::Gm,
+            day: day_after,
+            scope: None,
+            slot_values,
+            queued_tracker: None,
+            authoritative: Vec::new(),
+            recall_items: Vec::new(),
+        },
+    )?;
+
+    // 4. Pre-reads (deterministic DAL windows, store/event.rs:750). The
+    //    protected cat-1 exclusion is DRIVER-side (§2: T2 stages consume
+    //    only the pre-reads — stage purity): player-agreed events never
+    //    land in the reconcile flag list (mutation needs approval).
+    let day_before_date = date_of(day_before)?;
+    let day_after_date = date_of(day_after)?;
+    let next_day = day_after
+        .checked_add(1)
+        .ok_or_else(|| driver_error(format!("day {day_after} has no successor")))?;
+    let horizon_day = day_after.checked_add(FLAG_HORIZON).ok_or_else(|| {
+        driver_error(format!(
+            "future-window horizon overflows past day {day_after}"
+        ))
+    })?;
+    let next_day_date = date_of(next_day)?;
+    let horizon_date = date_of(horizon_day)?;
+    let day_events = list_events_scheduled_between(store, day_before_date, day_after_date)
+        .map_err(|e| driver_error(format!("day-event pre-read: {e}")))?;
+    let mut future_events = list_events_scheduled_between(store, next_day_date, horizon_date)
+        .map_err(|e| driver_error(format!("future-event pre-read: {e}")))?;
+    let protected = protected_event_ids(store)
+        .map_err(|e| driver_error(format!("protected-event pre-read: {e}")))?;
+    future_events.retain(|event| !protected.contains(&event.event_id));
+
+    // 5. ONE journaled call (driver-side, step_seq 3 — the single-run
+    //    design, §4). Replay identity keys on content hashes, never commit
+    //    hashes (game_system.md:1428-1429): Reinject returns the recorded
+    //    output verbatim with ZERO transport calls.
+    let prompt = render_prompt(&assembled);
+    let call = ModelCallEffect {
+        profile_id,
+        input_hash: sha256_hex(prompt.as_bytes()),
+        model,
+    };
+    let simulated_output = exec_journaled_call(
+        journal,
+        client,
+        registry,
+        &JournaledCall {
+            pass_id,
+            step_seq: SIMULATE_STEP,
+            role: Role::Simulation,
+            prompt: &prompt,
+            call: &call,
+        },
+    )
+    .await?;
+
+    // 6. Run the pass ONCE with `simulated_output` fixed (single-run, not
+    //    the turn pipeline's two-run shape — §4). The executor never rides
+    //    the context: a fresh DoltStoreExecutor + PipelineCommitExecutor
+    //    wraps the store per pass run (wiring.rs:546-547 pattern).
+    let ctx = TickContext {
+        pass_id: pass_id.to_string(),
+        day_before,
+        day_after,
+        store,
+        pc: pc.clone(),
+        day_events,
+        future_events,
+        simulated_output: simulated_output.clone(),
+    };
+    let mut dolt = DoltStoreExecutor::new(store);
+    let mut executor = PipelineCommitExecutor::new(&mut dolt);
+    match run(&tick_pass(), pass_id, ctx, &mut executor) {
+        Outcome::Success { .. } => {}
+        Outcome::Failed(f) => return Err(PipelineError::StageFailed(f.error)),
+        // Unreachable in T2 (no RequestApproval emitted — §4.1); named
+        // rather than unwritten.
+        Outcome::Paused { resume_step, .. } => {
+            return Err(driver_error(format!("pass paused at step {resume_step}")));
+        }
+    }
+
+    // 7. Tier-1 promotion (driver-owned, AFTER the pass). The summary text
+    //    is the simulation output verbatim; the sources are this tick's
+    //    chronicle row ids. Content-hash idempotent: a re-run skips (⇒
+    //    `promoted: false`).
+    let chronicle_ids = vec![
+        summary_id_for(pass_id, COLLECT_STEP),
+        summary_id_for(pass_id, RECONCILE_STEP),
+        summary_id_for(pass_id, SUMMARIZE_STEP),
+        summary_id_for(pass_id, EMIT_STEP),
+    ];
+    let mut cctx = CompactionContext::new(store, pass_id, day_after);
+    let compaction = promote_turn_summary(&mut cctx, &simulated_output, &chronicle_ids)
+        .await
+        .map_err(|e| driver_error(format!("summary promotion: {e}")))?;
+
+    // 8. Calendar advance + the checkpoint barrier (§5). The advance is
+    //    conditional (a replay must not advance twice); the barrier runs on
+    //    EVERY Success so the pass's chronicle rows, the tier-1 summary row,
+    //    and the (conditional) advance commit as ONE atomic day unit. A
+    //    failed stage returned above and never reaches this barrier.
+    if advance {
+        advance_day(store, 1).map_err(|e| driver_error(format!("calendar advance: {e}")))?;
+    }
+    let checkpoint = store
+        .checkpoint(pass_id, &format!("day tick {pass_id}"))
+        .map_err(|e| driver_error(format!("checkpoint barrier: {e}")))?;
+
+    Ok(TickReport {
+        pass_id: pass_id.to_string(),
+        day_before,
+        day_after,
+        checkpoint,
+        chronicle_ids,
+        simulated_output,
+        promoted: compaction.promoted > 0,
+    })
+}
