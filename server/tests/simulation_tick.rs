@@ -897,9 +897,12 @@ async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
 
     // The collect row: UNCHANGED identity (step 2, rtype `sim.day_start`,
     // Authored, Gm, scope simulation, day = day_after) + the §3.5
-    // payload — the `bookkeeping` key folds BOTH reports (concrete
+    // payload — the `bookkeeping` key folds ALL reports (concrete
     // expected items; the wire names are pinned by the report structs'
-    // serde impls).
+    // serde impls). The T7 pair (0010-T7 §4.2) folds ADDITIVELY: this
+    // fixture's window `[1, 1]` contains the three day-1 `thread.progress`
+    // seeds (source_count 3) but NO edges ⇒ propagation/drift are the
+    // pinned empty reports.
     let rows = all_rows(&store);
     let day_start = rows
         .iter()
@@ -992,6 +995,19 @@ async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
                         "evidence": ["chronicle:seedpass#1"],
                     },
                 ] },
+                "propagation": {
+                    "appends": [],
+                    "evidence": [],
+                    "hearer_count": 0,
+                    "source_count": 3,
+                },
+                "drift": {
+                    "appends": [],
+                    "drifted": 0,
+                    "proposals": [],
+                    "proposed": 0,
+                    "skipped": 0,
+                },
             },
         }),
         "the §3.5 bookkeeping payload is deterministic",

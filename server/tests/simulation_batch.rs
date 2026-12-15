@@ -393,12 +393,12 @@ async fn skip_five_days_yields_five_deterministic_checkpoints() {
         assert_eq!(records[0].step_seq, 3);
         assert_eq!(records[0].output.as_str(), Some(narrative(day).as_str()));
     }
-    // Row content pins: 12 rows (2 × 5 day rows + the 2 window-sweep
-    // rows), each day row on its own day. The sweep rows carry the
-    // window-scoped pass id (pinned literal — the same discipline as
-    // the ref-name pins above).
+    // Row content pins: 14 rows (2 × 5 day rows + the 4 window-sweep
+    // rows: bookkeeping steps 1/2 + T7 steps 3/4), each day row on its
+    // own day. The sweep rows carry the window-scoped pass id (pinned
+    // literal — the same discipline as the ref-name pins above).
     let rows = all_rows(&store);
-    assert_eq!(rows.len(), 12);
+    assert_eq!(rows.len(), 14);
     for row in &rows {
         assert!(
             row.pass_id == "sim_sweep_d1_d5"
@@ -419,7 +419,7 @@ async fn skip_five_days_yields_five_deterministic_checkpoints() {
     }
     // Day-fact payload pins: the boundary carries the day window + its
     // (empty) event pre-read; the summary carries the model output
-    // VERBATIM. The barriers committed: a raw reader sees all 12 rows
+    // VERBATIM. The barriers committed: a raw reader sees all 14 rows
     // (the day rows + the committed window-sweep rows).
     for day in 1..=5i64 {
         let start_row = rows
@@ -435,7 +435,7 @@ async fn skip_five_days_yields_five_deterministic_checkpoints() {
             .expect("summary row");
         assert_eq!(summary_row.payload["daily_summary"], json!(narrative(day)));
     }
-    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 12);
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 14);
 
     // Tier-1 summaries: exactly one row per day ({pass}#0), no
     // duplicates, content the simulation output verbatim.
@@ -681,19 +681,19 @@ async fn batch_day_reports_carry_the_lod_manifest() {
     // The pinned rows stay byte-identical: exactly the two pinned
     // day-fact ids per day, in order — the manifest rides the return
     // value ONLY (no extra DAY rows; the barriers committed all of
-    // them: a raw reader sees exactly 6 — the 4 day rows + the 2
+    // them: a raw reader sees exactly 8 — the 4 day rows + the 4
     // window-sweep rows under sim_sweep_d1_d2).
     let rows = all_rows(&store);
     assert_eq!(
         rows.len(),
-        6,
-        "2 days × 2 pinned day-fact rows + 2 sweep rows"
+        8,
+        "2 days × 2 pinned day-fact rows + 4 sweep rows"
     );
     for day in 1..=2i64 {
         let pass_id = tick_pass_id(day).expect("tick pass id");
         assert_eq!(pass_row_ids(tmp.path(), &pass_id), expected_ids(&pass_id));
     }
-    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 6);
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 8);
 }
 
 // --- test 5: 0010-T6 part B2 — the batched day-start row is byte-identical
@@ -981,13 +981,15 @@ async fn sweep_rows_present_under_window_scoped_pass_id() {
         "one call per day, sweep is pure"
     );
 
-    // The window-scoped pass id: exactly two rows, in step order,
+    // The window-scoped pass id: exactly four rows, in step order,
     // under the literal pass id (never recomputed from production).
     assert_eq!(
         pass_row_ids(tmp.path(), "sim_sweep_d1_d2"),
         vec![
             "sim_sweep_d1_d2#1".to_string(),
-            "sim_sweep_d1_d2#2".to_string()
+            "sim_sweep_d1_d2#2".to_string(),
+            "sim_sweep_d1_d2#3".to_string(),
+            "sim_sweep_d1_d2#4".to_string()
         ]
     );
 
@@ -996,7 +998,7 @@ async fn sweep_rows_present_under_window_scoped_pass_id() {
         .iter()
         .filter(|r| r.pass_id == "sim_sweep_d1_d2")
         .collect();
-    assert_eq!(sweep_rows.len(), 2, "exactly the two sweep rows");
+    assert_eq!(sweep_rows.len(), 4, "exactly the four sweep rows");
 
     // Row 1 — deadlines/clocks: step 1, day = window end, Gm /
     // Authored / simulation, payload = window bounds + the report.
@@ -1040,9 +1042,69 @@ async fn sweep_rows_present_under_window_scoped_pass_id() {
         "the seeded world produces obligation items"
     );
 
+    // Row 3 — propagation (T7 step 3): the same identity contract
+    // EXCEPT provenance (T7 rows are Simulated — the model-free
+    // planner's output is simulation-derived, design :333-336). The
+    // payload carries the window bounds + the pinned report: this
+    // fixture's window [1, 2] holds the 3 progpass day-1 records +
+    // the 4 committed tick rows (7 sources) and NO edges ⇒ empty
+    // appends/evidence, zero hearers.
+    let pg = rows
+        .iter()
+        .find(|r| r.pass_id == "sim_sweep_d1_d2" && r.rtype == "sim.bookkeeping_propagation")
+        .expect("sweep propagation row");
+    assert_eq!(pg.step_seq, 3);
+    assert_eq!(pg.day, 2);
+    assert_eq!(pg.scope, "simulation");
+    assert_eq!(pg.visibility, Visibility::Gm);
+    assert_eq!(pg.provenance, Provenance::Simulated);
+    assert_eq!(
+        pg.payload,
+        json!({
+            "day_before": 1,
+            "day_after": 2,
+            "window": [1, 2],
+            "propagation": {
+                "appends": [],
+                "evidence": [],
+                "hearer_count": 0,
+                "source_count": 7,
+            },
+        }),
+        "the T7 propagation row is the pinned deterministic report"
+    );
+
+    // Row 4 — drift (T7 step 4): the same identity contract; no
+    // edges ⇒ the pinned empty report.
+    let dr = rows
+        .iter()
+        .find(|r| r.pass_id == "sim_sweep_d1_d2" && r.rtype == "sim.bookkeeping_drift")
+        .expect("sweep drift row");
+    assert_eq!(dr.step_seq, 4);
+    assert_eq!(dr.day, 2);
+    assert_eq!(dr.scope, "simulation");
+    assert_eq!(dr.visibility, Visibility::Gm);
+    assert_eq!(dr.provenance, Provenance::Simulated);
+    assert_eq!(
+        dr.payload,
+        json!({
+            "day_before": 1,
+            "day_after": 2,
+            "window": [1, 2],
+            "drift": {
+                "proposals": [],
+                "appends": [],
+                "drifted": 0,
+                "proposed": 0,
+                "skipped": 0,
+            },
+        }),
+        "the T7 drift row is the pinned deterministic report"
+    );
+
     // No sweep-id leakage: the per-day rows keep their OWN pass ids
     // (literal pins), and the ONLY rows carrying a `sim_sweep`
-    // prefix are the two above.
+    // prefix are the four above.
     for day in 1..=2i64 {
         assert_eq!(
             pass_row_ids(tmp.path(), &format!("sim_tick_d{day}")),
@@ -1053,14 +1115,14 @@ async fn sweep_rows_present_under_window_scoped_pass_id() {
         rows.iter()
             .filter(|r| r.pass_id.starts_with("sim_sweep"))
             .count(),
-        2,
+        4,
         "no sweep-id leakage into per-day rows"
     );
 
-    // Row inventory: 2 days × 2 day-fact rows + the 2 sweep rows +
+    // Row inventory: 2 days × 2 day-fact rows + the 4 sweep rows +
     // the 4 seeded rows (1 seed chronicle record + 3 progress
     // increments) — nothing else.
-    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 10);
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 12);
 
     // Refs: exactly the per-day checkpoint refs for days 1-2 — the
     // sweep writes NO ref (the per-day refs remain the only anchors).
@@ -1096,38 +1158,43 @@ async fn sweep_pass_ids_do_not_collide_across_windows() {
         "one call per day across both windows"
     );
 
-    // BOTH windows' sweep rows are present — literal pass ids, two
-    // rows each, in step order.
+    // BOTH windows' sweep rows are present — literal pass ids, four
+    // rows each (bookkeeping steps 1/2 + T7 steps 3/4), in step order.
     assert_eq!(
         pass_row_ids(tmp.path(), "sim_sweep_d1_d2"),
         vec![
             "sim_sweep_d1_d2#1".to_string(),
-            "sim_sweep_d1_d2#2".to_string()
+            "sim_sweep_d1_d2#2".to_string(),
+            "sim_sweep_d1_d2#3".to_string(),
+            "sim_sweep_d1_d2#4".to_string()
         ]
     );
     assert_eq!(
         pass_row_ids(tmp.path(), "sim_sweep_d3_d5"),
         vec![
             "sim_sweep_d3_d5#1".to_string(),
-            "sim_sweep_d3_d5#2".to_string()
+            "sim_sweep_d3_d5#2".to_string(),
+            "sim_sweep_d3_d5#3".to_string(),
+            "sim_sweep_d3_d5#4".to_string()
         ]
     );
 
     let rows = all_rows(&store);
-    // Exactly FOUR sweep rows in total — the second window did not
+    // Exactly EIGHT sweep rows in total — the second window did not
     // overwrite the first.
     let sweep_rows: Vec<&ChronicleRecord> = rows
         .iter()
         .filter(|r| r.pass_id.starts_with("sim_sweep"))
         .collect();
-    assert_eq!(sweep_rows.len(), 4, "two windows × two sweep rows");
+    assert_eq!(sweep_rows.len(), 8, "two windows × four sweep rows");
 
-    // Per-window identity: the two rtypes at steps 1/2, Gm / Authored
-    // / simulation, and the window's OWN bounds (day = day_after;
-    // the payload carries both bounds).
+    // Per-window identity: the four rtypes at steps 1/2/3/4, steps
+    // 1/2 Gm / Authored / simulation and steps 3/4 Gm / Simulated /
+    // simulation, and the window's OWN bounds (day = day_after; the
+    // payload carries both bounds).
     for (pass_id, start, end) in [("sim_sweep_d1_d2", 1i64, 2i64), ("sim_sweep_d3_d5", 3, 5)] {
         let window: Vec<&ChronicleRecord> = rows.iter().filter(|r| r.pass_id == pass_id).collect();
-        assert_eq!(window.len(), 2, "window {pass_id}");
+        assert_eq!(window.len(), 4, "window {pass_id}");
         let dl = window
             .iter()
             .find(|r| r.rtype == "sim.bookkeeping_deadlines_clocks")
@@ -1136,8 +1203,18 @@ async fn sweep_pass_ids_do_not_collide_across_windows() {
             .iter()
             .find(|r| r.rtype == "sim.bookkeeping_obligations")
             .expect("sweep obligations row");
+        let pg = window
+            .iter()
+            .find(|r| r.rtype == "sim.bookkeeping_propagation")
+            .expect("sweep propagation row");
+        let dr = window
+            .iter()
+            .find(|r| r.rtype == "sim.bookkeeping_drift")
+            .expect("sweep drift row");
         assert_eq!(dl.step_seq, 1);
         assert_eq!(ob.step_seq, 2);
+        assert_eq!(pg.step_seq, 3);
+        assert_eq!(dr.step_seq, 4);
         for row in [dl, ob] {
             assert_eq!(row.day, end, "window {pass_id} row day");
             assert_eq!(row.scope, "simulation");
@@ -1145,6 +1222,21 @@ async fn sweep_pass_ids_do_not_collide_across_windows() {
             assert_eq!(row.provenance, Provenance::Authored);
             assert_eq!(row.payload["day_before"], json!(start));
             assert_eq!(row.payload["day_after"], json!(end));
+        }
+        for row in [pg, dr] {
+            assert_eq!(row.day, end, "window {pass_id} T7 row day");
+            assert_eq!(row.scope, "simulation");
+            assert_eq!(row.visibility, Visibility::Gm);
+            // T7 divergence from the T6 pair (design :333-336): the
+            // model-free planner rows are SIMULATED, not Authored.
+            assert_eq!(row.provenance, Provenance::Simulated);
+            assert_eq!(row.payload["day_before"], json!(start));
+            assert_eq!(row.payload["day_after"], json!(end));
+            assert_eq!(
+                row.payload["window"],
+                json!([start, end]),
+                "window {pass_id} T7 row carries its OWN window"
+            );
         }
     }
 
@@ -1234,10 +1326,11 @@ async fn failed_window_commits_no_sweep_rows() {
 
 /// Rerunning the SAME window is idempotent at the sweep: the resume
 /// anchor sees days 1-2 committed and the sweep's re-run guard sees
-/// both rows committed ⇒ the run is a no-op success — the raw committed
-/// row count is UNCHANGED, the two sweep rows are BYTE-IDENTICAL
-/// (ids + payloads compared via serde_json::Value equality), and
-/// exactly the two per-day refs remain (no sweep ref, no duplicates).
+/// all FOUR sweep rows committed ⇒ the run is a no-op success — the raw
+/// committed row count is UNCHANGED, the four sweep rows are
+/// BYTE-IDENTICAL (ids + payloads compared via serde_json::Value
+/// equality), and exactly the two per-day refs remain (no sweep ref,
+/// no duplicates).
 #[tokio::test]
 async fn sweep_rerun_is_idempotent() {
     let tmp = TempStore::new("sweep-idem");
@@ -1257,7 +1350,7 @@ async fn sweep_rerun_is_idempotent() {
     assert_eq!(get_current_day(&store).expect("current day"), Some(2));
 
     // Capture the committed state: row count, all rows, refs, and the
-    // two sweep rows' full payloads (id + payload, step order).
+    // four sweep rows' full payloads (id + payload, step order).
     let committed_before = raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle");
     let rows_before = all_rows(&store);
     let refs_before = ref_names(&store);
@@ -1269,12 +1362,14 @@ async fn sweep_rerun_is_idempotent() {
         .map(|r| (format!("{}#{}", r.pass_id, r.step_seq), r.payload.clone()))
         .collect();
     sweep_before.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(sweep_before.len(), 2);
+    assert_eq!(sweep_before.len(), 4);
     assert_eq!(
         pass_row_ids(tmp.path(), "sim_sweep_d1_d2"),
         vec![
             "sim_sweep_d1_d2#1".to_string(),
-            "sim_sweep_d1_d2#2".to_string()
+            "sim_sweep_d1_d2#2".to_string(),
+            "sim_sweep_d1_d2#3".to_string(),
+            "sim_sweep_d1_d2#4".to_string()
         ]
     );
     let calls_before = transport.requests().len();
@@ -1293,7 +1388,7 @@ async fn sweep_rerun_is_idempotent() {
     );
 
     // Nothing moved: same raw committed count, same rows, same refs,
-    // the two sweep rows BYTE-IDENTICAL (ids + payloads), and zero
+    // the four sweep rows BYTE-IDENTICAL (ids + payloads), and zero
     // extra transport calls.
     assert_eq!(
         raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"),
@@ -1314,7 +1409,9 @@ async fn sweep_rerun_is_idempotent() {
         pass_row_ids(tmp.path(), "sim_sweep_d1_d2"),
         vec![
             "sim_sweep_d1_d2#1".to_string(),
-            "sim_sweep_d1_d2#2".to_string()
+            "sim_sweep_d1_d2#2".to_string(),
+            "sim_sweep_d1_d2#3".to_string(),
+            "sim_sweep_d1_d2#4".to_string()
         ]
     );
     // Still exactly the two per-day refs — the guard committed no

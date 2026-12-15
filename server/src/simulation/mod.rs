@@ -44,10 +44,14 @@ mod tick;
 
 pub use batch::{BatchContext, BatchReport, run_skip_window};
 pub use bookkeeping::{
-    BOOKKEEPING_DEADLINES_STAGE, BOOKKEEPING_OBLIGATIONS_STAGE, BookkeepingInput,
-    DeadlineClockItem, DeadlineClockItemKind, DeadlineClockReport, DeadlineStatusToken,
-    OBLIGATION_KIND, ObligationItem, ObligationItemKind, ObligationReport, ThreadState,
-    WindowIncrement, is_obligation_thread, plan_deadlines_clocks, plan_obligations,
+    BOOKKEEPING_DEADLINES_STAGE, BOOKKEEPING_DRIFT_STAGE, BOOKKEEPING_OBLIGATIONS_STAGE,
+    BOOKKEEPING_PROPAGATION_STAGE, BookkeepingInput, BookkeepingWindowPreloads, DeadlineClockItem,
+    DeadlineClockItemKind, DeadlineClockReport, DeadlineStatusToken, DriftInput, DriftReport,
+    OBLIGATION_KIND, ObligationItem, ObligationItemKind, ObligationReport, PlannedBeliefAppend,
+    PlannedDriftProposal, PlannedEvidenceAppend, PlannedEvolutionAppend, PropagationExisting,
+    PropagationInput, PropagationReport, ThreadState, WindowChronicleRecord, WindowIncrement,
+    bookkeeping_window_preloads, drift_insert_effects, is_obligation_thread, plan_deadlines_clocks,
+    plan_drift, plan_obligations, plan_propagation, propagation_insert_effects,
 };
 pub use checkpoint::{checkpoint_ref_for_pass, day_checkpoint_ref};
 pub use lod::{

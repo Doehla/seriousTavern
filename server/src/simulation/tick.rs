@@ -65,11 +65,15 @@ use crate::threads::{
 };
 use doltlite::Value;
 
-use super::bookkeeping::bookkeeping_effective_day;
+use super::bookkeeping::{
+    BookkeepingWindowPreloads, bookkeeping_effective_day, bookkeeping_window_preloads,
+    drift_insert_effects, propagation_insert_effects,
+};
 use super::{
-    ArcSummary, BookkeepingInput, LodInputs, LodManifest, LodPlan, SimulationError, ThreadState,
-    ThreadSummary, WindowIncrement, fidelity_directives, parse_tick_pass_id, plan_deadlines_clocks,
-    plan_lod, plan_obligations, protected_event_ids,
+    ArcSummary, BookkeepingInput, DriftInput, LodInputs, LodManifest, LodPlan, PropagationInput,
+    SimulationError, ThreadState, ThreadSummary, WindowIncrement, fidelity_directives,
+    parse_tick_pass_id, plan_deadlines_clocks, plan_drift, plan_lod, plan_obligations,
+    plan_propagation, protected_event_ids,
 };
 
 /// The future-window horizon (§2): the reconcile stage inspects events
@@ -157,6 +161,13 @@ pub struct TickContext<'a> {
     /// protected-deadline marker source (§3.3). Reuses the driver's
     /// existing protected pre-read (no second query, §4.1).
     pub player_agreed_events: BTreeSet<EntityId>,
+    /// T7 seam preloads (0010-T7 §4.1/§4.2): the bookkeeping window's
+    /// chronicle records (ALL rtypes), the GM-view edge list, and the
+    /// convergence skip sets — read driver-side by the SHARED
+    /// [`bookkeeping_window_preloads`] helper (day-unit driver, sweep,
+    /// and this driver share it verbatim — B2 byte-identity). The
+    /// window is the single simulated day `[day_after, day_after]`.
+    pub t7: BookkeepingWindowPreloads,
 }
 
 /// The phase-7 report as a RETURN value alongside the `sim.report` row
@@ -278,8 +289,10 @@ fn tick_row_effect(
 /// from stored data, no model), day = `day_after`. The T6-T8
 /// deterministic-delta passes consume this boundary record (seam, §3).
 /// The `bookkeeping` key (0010-T6 §3.5, T5 manifest precedent — no new
-/// stage, no step renumbering) folds BOTH itemized reports under the
-/// shared pure planners on the driver-preloaded inputs.
+/// stage, no step renumbering) folds the itemized reports under the
+/// shared pure planners on the driver-preloaded inputs: the T6 pair
+/// (`deadlines_clocks`/`obligations`) plus the T7 pair
+/// (`propagation`/`drift`, 0010-T7 §4.2 — additive keys).
 fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
     let event_ids = ctx
         .day_events
@@ -308,6 +321,38 @@ fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effe
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     let obligations = serde_json::to_value(plan_obligations(&input))
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    // T7 seam (0010-T7 §4.2): the SAME `bookkeeping` key grows
+    // `propagation`/`drift` (additive — no new stage, no step
+    // renumbering). Window = the single simulated day `[day_after,
+    // day_after]` (§4.2's `[day_before+1, day_after]` collapses since
+    // `day_after = day_before + 1`) — pinned IDENTICAL in the day-unit
+    // driver so the B2 byte-identity holds. The planned appends
+    // materialize as effect-channel inserts from the SAME stage (§3.6:
+    // they stage in the pass txn and commit at the checkpoint barrier).
+    let window_scopes: BTreeSet<String> = ctx
+        .t7
+        .window_records
+        .iter()
+        .map(|record| record.scope.clone())
+        .collect();
+    let propagation = plan_propagation(&PropagationInput {
+        window_records: &ctx.t7.window_records,
+        edges: &ctx.t7.edges,
+        existing: &ctx.t7.existing,
+        pc: &ctx.pc,
+    });
+    let drift = plan_drift(&DriftInput {
+        edges: &ctx.t7.edges,
+        window_scopes: &window_scopes,
+        existing_evolution: &ctx.t7.existing_evolution,
+        existing_drift: &ctx.t7.existing_drift,
+        pc: &ctx.pc,
+        day_after: ctx.day_after,
+    });
+    let propagation_json = serde_json::to_value(&propagation)
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let drift_json = serde_json::to_value(&drift)
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     let payload = serde_json::json!({
         "day_before": ctx.day_before,
         "day_after": ctx.day_after,
@@ -315,6 +360,8 @@ fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effe
         "bookkeeping": {
             "deadlines_clocks": deadlines_clocks,
             "obligations": obligations,
+            "propagation": propagation_json,
+            "drift": drift_json,
         },
     });
     let effect = tick_row_effect(
@@ -325,7 +372,10 @@ fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effe
         Provenance::Authored,
         COLLECT_STAGE,
     )?;
-    Ok((ctx.clone(), vec![effect]))
+    let mut effects = vec![effect];
+    effects.extend(propagation_insert_effects(&propagation));
+    effects.extend(drift_insert_effects(&drift));
+    Ok((ctx.clone(), effects))
 }
 
 /// 3 — simulate: consumes the driver pre-fetched `simulated_output`
@@ -766,6 +816,13 @@ pub async fn run_day_tick(
     // context (the emit stage needs it) and the pass run consumes the
     // context.
     let manifest = lod_plan.manifest.clone();
+    // T7 seam preloads (0010-T7 §4.1/§4.2): the SHARED window pre-read
+    // helper over the single simulated day `[day_after, day_after]` —
+    // the same helper the day-unit driver and the sweep use (B2
+    // byte-identity). Driver-side, pre-pass: the window reflects the
+    // committed log; this tick's rows land at the checkpoint barrier.
+    let t7 = bookkeeping_window_preloads(store, "day_tick", (day_after, day_after), pass_id)
+        .map_err(|e| driver_error(format!("bookkeeping pre-read: {e}")))?;
     let ctx = TickContext {
         pass_id: pass_id.to_string(),
         day_before,
@@ -780,6 +837,7 @@ pub async fn run_day_tick(
         window_increments,
         chronicle_keys,
         player_agreed_events: protected,
+        t7,
     };
     let mut dolt = DoltStoreExecutor::new(store);
     let mut executor = PipelineCommitExecutor::new(&mut dolt);

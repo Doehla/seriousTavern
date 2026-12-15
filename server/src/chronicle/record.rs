@@ -3,6 +3,7 @@
 
 use super::error::ChronicleError;
 use super::provenance::{Provenance, provenance_to_text};
+use crate::ids::EntityId;
 use crate::store::StoreError;
 use crate::visibility::Visibility;
 
@@ -80,15 +81,19 @@ fn valid_rtype(name: &str) -> bool {
 }
 
 /// Validate a record before it becomes an effect or a row (§2.2): scope
-/// must satisfy the strict §1.2 word-segment grammar ([`valid_segment`])
-/// and rtype the relaxed rtype grammar ([`valid_rtype`], 0008-T2-R1 —
-/// a bare word segment or exactly one dot separating two word
-/// segments, admitting §5.2 L857-858's registered `thread.progress`);
-/// the payload must serialize to TEXT. visibility/provenance are typed
-/// enums — unrepresentable when invalid (OQ-6); their TEXT forms parse
-/// via [`Visibility::parse`]/[`Provenance::parse`].
+/// must be a §1.2 word segment ([`valid_segment`]) OR a valid §1.2
+/// entity id (0010-T7-A12 — additive: §1.5 L216-217 / §3.3 L400-405
+/// make the field carry `scope.*` scope-instance ids, which the old
+/// single-segment grammar made unrepresentable; previously-valid values
+/// stay valid), and rtype the relaxed rtype grammar ([`valid_rtype`],
+/// 0008-T2-R1 — a bare word segment or exactly one dot separating two
+/// word segments, admitting §5.2 L857-858's registered
+/// `thread.progress`); the payload must serialize to TEXT.
+/// visibility/provenance are typed enums — unrepresentable when invalid
+/// (OQ-6); their TEXT forms parse via
+/// [`Visibility::parse`]/[`Provenance::parse`].
 pub(super) fn validate(record: &ChronicleRecord) -> Result<(), ChronicleError> {
-    if !valid_segment(&record.scope) {
+    if !valid_segment(&record.scope) && EntityId::parse(&record.scope).is_err() {
         return Err(ChronicleError::InvalidScope {
             value: record.scope.clone(),
         });

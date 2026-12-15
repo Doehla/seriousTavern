@@ -277,7 +277,9 @@ fn rtype_grammar_admits_one_dot_and_refuses_garbage() {
     // (§1.5 L219-220: "event kind, extensible by registration"; §5.2
     // L857-858 mandates the registered dotted type `thread.progress`).
     // The relaxed grammar admits a bare word segment OR exactly one dot
-    // separating two word segments; the scope field is UNTOUCHED.
+    // separating two word segments. The scope field gained a SEPARATE,
+    // later relaxation (0010-T7-A12: word segment OR §1.2 entity id —
+    // `scope.*` scope-instance ids must be representable per §1.5/§3.3).
     let tmp = TempStore::new("rtype-grammar");
     let store = tmp.create();
     // Accepted: bare word segments (previously-valid — additive, zero
@@ -309,23 +311,30 @@ fn rtype_grammar_admits_one_dot_and_refuses_garbage() {
             "rtype {bad:?} must refuse as InvalidType"
         );
     }
-    // The scope field is UNTOUCHED (word segment only): a dotted scope
-    // still refuses even though rtypes may now be dotted.
+    // 0010-T7-A12: the scope field now accepts §1.2 entity ids too —
+    // `scope.*` scope-instance ids (§1.5/§3.3) are representable again.
+    // Additive: bare word segments keep working; garbage still refuses.
     let dotted_scope = ChronicleRecord {
         scope: "scope.region.theland".to_string(),
         ..rec("pass-r", 10, 1, "town", "greet")
     };
+    chronicle::append(&store, &dotted_scope)
+        .expect("dotted scope-instance ids are valid (0010-T7-A12)");
+    let bad_scope = ChronicleRecord {
+        scope: "Bad Scope".to_string(),
+        ..rec("pass-r", 11, 1, "town", "greet")
+    };
     assert!(matches!(
-        chronicle::append(&store, &dotted_scope),
+        chronicle::append(&store, &bad_scope),
         Err(ChronicleError::InvalidScope { .. })
     ));
-    // Only the three valid appends landed (working view).
+    // The four valid appends landed (working view).
     let rows = store
         .query("SELECT COUNT(*) FROM chronicle", &[])
         .expect("count");
     assert_eq!(
         rows.first().and_then(|r| r.get(0)).and_then(|v| v.as_i64()),
-        Some(3),
+        Some(4),
         "only valid appends land"
     );
 }

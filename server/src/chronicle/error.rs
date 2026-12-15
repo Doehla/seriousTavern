@@ -9,7 +9,9 @@ use crate::store::StoreError;
 /// Chronicle-layer failures, hand-rolled (store convention; no thiserror).
 #[derive(Debug)]
 pub enum ChronicleError {
-    /// `scope` violates the §1.2 word-segment grammar.
+    /// `scope` is neither a §1.2 word segment nor a valid §1.2 entity
+    /// id (0010-T7-A12: `scope.*` scope-instance ids must be
+    /// representable per §1.5/§3.3).
     InvalidScope { value: String },
     /// `type` violates the §1.2 word-segment grammar.
     InvalidType { value: String },
@@ -30,7 +32,10 @@ impl fmt::Display for ChronicleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ChronicleError::InvalidScope { value } => {
-                write!(f, "invalid scope `{value}` (grammar: [a-z][a-z0-9_]*)")
+                write!(
+                    f,
+                    "invalid scope `{value}` (grammar: §1.2 word segment or entity id)"
+                )
             }
             ChronicleError::InvalidType { value } => {
                 write!(f, "invalid type `{value}` (grammar: [a-z][a-z0-9_]*)")
