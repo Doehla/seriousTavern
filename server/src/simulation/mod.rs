@@ -21,6 +21,10 @@
 //! * [`lod`] — the 0010-T5 fidelity-tier planner: PURE tier assignment,
 //!   budget accounting, and the itemized simulation manifest over
 //!   driver-injected plain data (holds no `Store`; stage purity).
+//! * [`bookkeeping`] — the 0010-T6 bookkeeping passes (§7.7 units 1-2):
+//!   PURE deadlines/clocks + obligations planners over driver-injected
+//!   plain data (stage purity; event-only status changes, OQ-2). T7/T8
+//!   append their own named stages to the same module.
 //!
 //! No new ID domains (§7.8: all reused — `save`, `event`, ...); no
 //! wall-clock dependence anywhere (day is pass-injected from the
@@ -31,6 +35,7 @@ use std::fmt;
 use crate::store::StoreError;
 
 mod batch;
+mod bookkeeping;
 mod checkpoint;
 mod lod;
 mod pass_id;
@@ -38,6 +43,12 @@ mod protected;
 mod tick;
 
 pub use batch::{BatchContext, BatchReport, run_skip_window};
+pub use bookkeeping::{
+    BOOKKEEPING_DEADLINES_STAGE, BOOKKEEPING_OBLIGATIONS_STAGE, BookkeepingInput,
+    DeadlineClockItem, DeadlineClockItemKind, DeadlineClockReport, DeadlineStatusToken,
+    OBLIGATION_KIND, ObligationItem, ObligationItemKind, ObligationReport, ThreadState,
+    WindowIncrement, is_obligation_thread, plan_deadlines_clocks, plan_obligations,
+};
 pub use checkpoint::{checkpoint_ref_for_pass, day_checkpoint_ref};
 pub use lod::{
     ArcSummary, Disposition, LodInputs, LodManifest, LodManifestItem, LodPlan, LodTier,

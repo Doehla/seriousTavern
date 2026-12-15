@@ -14,9 +14,11 @@
 //!    keep the tick's PINNED step constants (2/5) even though the pass
 //!    indexes its stages 0/1 — the ids are hardcoded in the row builder,
 //!    never derived from the stage index.
-//! 2. **Window sweep** — once, after the last day's barrier: a PURE
-//!    marker stage (the T2 `pause_stage` precedent, tick.rs:192-198);
-//!    T6-T8 plug pure bookkeeping stages in HERE, once per window.
+//! 2. **Window sweep** — once, after the last day's barrier: TWO named
+//!    PURE bookkeeping stages (0010-T6 §3.5/§4.3) under a WINDOW-scoped
+//!    pass id `sim_sweep_d<start>_d<end>`, each emitting ONE chronicle
+//!    row (steps 1/2), committed as ONE plain commit (no save ref — the
+//!    per-day refs remain the recovery anchors).
 //!
 //! # Model-call count
 //!
@@ -36,14 +38,16 @@
 //! success. Per-day atomicity: the staged txn aborts on error and the
 //! barrier commits rows + promotion + advance as one unit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::arcs::list_arcs;
 use crate::assembly::{AssembledPrompt, AssemblyInputs};
 use crate::calendar::{Date, advance_day, get_current_day};
 use crate::campaign::sha256_hex;
 use crate::characters::list_characters;
-use crate::chronicle::{ChronicleRecord, Provenance, Visibility, append_effect};
+use crate::chronicle::{
+    ChronicleRecord, Provenance, RecordFilter, Visibility, append_effect, query,
+};
 use crate::compaction::{CompactionContext, promote_turn_summary, summary_id_for};
 use crate::flow::{Effect, FlowError, Journal, ModelCallEffect, Outcome, Pass, Stage, run};
 use crate::ids::EntityId;
@@ -58,19 +62,27 @@ use crate::store::refs::RefKind;
 use crate::store::{
     CheckpointInfo, EventRecord, Store, executor::DoltStoreExecutor, list_events_scheduled_between,
 };
-use crate::threads::{ThreadStatus, deadline_status, list_threads, thread_clock};
+use crate::threads::progress::parse_progress_payload;
+use crate::threads::{
+    ObjectiveCondition, ThreadStatus, deadline_status, list_threads, thread_clock,
+};
+use doltlite::Value;
 
+use super::bookkeeping::bookkeeping_effective_day;
 use super::{
-    ArcSummary, LodInputs, LodManifest, SimulationError, ThreadSummary, day_checkpoint_ref,
-    fidelity_directives, plan_lod, protected_event_ids, tick_pass_id,
+    ArcSummary, BOOKKEEPING_DEADLINES_STAGE, BOOKKEEPING_OBLIGATIONS_STAGE, BookkeepingInput,
+    LodInputs, LodManifest, SimulationError, ThreadState, ThreadSummary, WindowIncrement,
+    day_checkpoint_ref, fidelity_directives, plan_deadlines_clocks, plan_lod, plan_obligations,
+    protected_event_ids, tick_pass_id,
 };
 
 /// Pass name for the two-stage per-day pass (informational; journaled
 /// identity keys on the day's `sim_tick_d<day>` pass id + step seq).
 const DAY_PASS_NAME: &str = "batch_day";
 
-/// Pass name for the window-sweep marker pass (informational; §5 step
-/// name `window_sweep`).
+/// Pass name for the window-sweep pass (informational; §5 step
+/// name `window_sweep`). The sweep's chronicle rows key on the
+/// window-scoped pass id [`sweep_pass_id`], never this name.
 const SWEEP_PASS_NAME: &str = "window_sweep";
 
 /// Scope segment every batch chronicle row carries (§1.2 grammar) — the
@@ -78,14 +90,23 @@ const SWEEP_PASS_NAME: &str = "window_sweep";
 /// ticked by [`super::run_day_tick`].
 const BATCH_SCOPE: &str = "simulation";
 
+/// The chronicle rtype carrying thread-progress increments — mirrors
+/// the private `PROGRESS_RTYPE` in threads/progress.rs verbatim (rtype
+/// strings are plain constants, §3.5; the bookkeeping window pre-read
+/// filters on it exactly).
+const PROGRESS_RTYPE: &str = "thread.progress";
+
 // Stage names (two-stage per-day pass, §2.1; step_seq = index in the
 // stages vector — the ROW step constants below are separate).
 const COLLECT_STAGE: &str = "collect";
 const SUMMARIZE_STAGE: &str = "summarize";
 
-/// The window-sweep marker stage (§2.2): a PURE marker in T3; T6-T8 plug
-/// pure bookkeeping stages in here, once per window.
-const SWEEP_STAGE: &str = "window_sweep";
+/// The sweep's two pinned row step constants (0010-T6 §3.5 — one
+/// row per step, pinned like the day unit's 2/5): the deadlines/clocks
+/// report at step 1, the obligations report at step 2, both under the
+/// window-scoped pass id [`sweep_pass_id`].
+const SWEEP_DEADLINES_STEP: usize = 1;
+const SWEEP_OBLIGATIONS_STEP: usize = 2;
 
 // Step_seqs (journal keys + chronicle ids `{pass_id}#{step_seq}`) — the
 // tick's PINNED constants (tick.rs:80-84 re-expressed): a batched day's
@@ -117,6 +138,23 @@ pub struct BatchContext<'a> {
     pub pc: EntityId,
     /// Pre-read `[day_before, day_after]` (store/event.rs:750).
     pub day_events: Vec<EventRecord>,
+    /// Pre-read open-thread bookkeeping state (§3.5 window): per open
+    /// thread the clock view, the deadline status AT `day_after`, and
+    /// the deadline's effective day — the `plan_*` inputs (tick.rs
+    /// block 4b mirror; the reports are pure over this state).
+    pub bookkeeping_threads: Vec<ThreadState>,
+    /// Pre-read `thread.progress` increments inside the window
+    /// `[day_before, day_after]` INCLUSIVE both ends (day_range),
+    /// grouped per thread (tick.rs block 4b mirror).
+    pub window_increments: Vec<WindowIncrement>,
+    /// The chronicle keys (`pass_id`, `step_seq`) referenced by open
+    /// threads' `ObjectiveCondition::Chronicle` objectives that EXIST
+    /// in the store (targeted-existence pre-filter; the planner checks
+    /// satisfaction against this set — tick.rs block 4b mirror).
+    pub chronicle_keys: BTreeSet<(String, i64)>,
+    /// Player-agreed event ids (protected category 1) — the planner
+    /// exempts them from auto-completion (mutation needs approval).
+    pub player_agreed_events: BTreeSet<EntityId>,
     /// The journaled Simulation call's output (driver pre-fetched).
     pub simulated_output: String,
 }
@@ -148,7 +186,7 @@ pub struct BatchDayReport {
 }
 
 /// The batch report (§6): the window the caller requested, one entry per
-/// day THIS invocation simulated, and the sweep marker. Mirrors
+/// day THIS invocation simulated, and the sweep. Mirrors
 /// [`super::TickReport`] at window granularity.
 #[derive(Clone, PartialEq, Debug)]
 pub struct BatchReport {
@@ -160,9 +198,10 @@ pub struct BatchReport {
     /// that skipped committed days lists only the days it ran; a fully
     /// committed window lists none (no-op success).
     pub days: Vec<BatchDayReport>,
-    /// The window-sweep marker ran (§2.2) — a PURE stage in T3 (no
-    /// effects, zero model calls); T6-T8 bookkeeping lands here, once per
-    /// window.
+    /// The window sweep ran (§2.2) — the two named pure bookkeeping
+    /// stages (0010-T6) under the window-scoped pass id, zero model
+    /// calls. A re-run whose sweep rows were already committed (the
+    /// re-run guard) still reports `true`: the sweep ran as a no-op.
     pub sweep_ran: bool,
 }
 
@@ -233,19 +272,51 @@ fn batch_row_effect(
 
 /// Stage 0 — collect: the day boundary + its event window (the tick's
 /// collect row shape: rtype `sim.day_start`, payload
-/// `{day_before, day_after, event_ids}`, provenance Authored, day =
-/// `day_after`, chronicle step constant [`COLLECT_STEP`]). The
-/// T6-T8 deterministic-delta passes consume this boundary record (seam).
+/// `{day_before, day_after, event_ids, bookkeeping}`, provenance
+/// Authored, day = `day_after`, chronicle step constant
+/// [`COLLECT_STEP`]). The T6-T8 deterministic-delta passes consume this
+/// boundary record (seam). The `bookkeeping` key (0010-T6 §3.5, T5
+/// manifest precedent — no new stage, no step renumbering) folds BOTH
+/// itemized reports under the shared pure planners on the
+/// driver-preloaded inputs — the tick's collect fold verbatim (B2: a
+/// batched day's `sim.day_start` row is byte-identical to the same day
+/// ticked by [`super::run_day_tick`], pinned by the identity test).
 fn collect_stage<'a>(ctx: &BatchContext<'a>) -> Result<(BatchContext<'a>, Vec<Effect>), FlowError> {
     let event_ids = ctx
         .day_events
         .iter()
         .map(|event| event.event_id.as_str().to_string())
         .collect::<Vec<_>>();
+    // §3.2 shared input contract: the window events ride the shape
+    // (built from the `day_events` pre-read); the T6 checks consume the
+    // derived full-log projections + `chronicle_keys`, so the slice is
+    // an invariant carrier, not a stage read.
+    let window_event_ids = ctx
+        .day_events
+        .iter()
+        .map(|event| event.event_id.clone())
+        .collect::<Vec<_>>();
+    let input = BookkeepingInput {
+        day_before: ctx.day_before,
+        day_after: ctx.day_after,
+        event_ids: &window_event_ids,
+        threads: &ctx.bookkeeping_threads,
+        window_increments: &ctx.window_increments,
+        chronicle_keys: &ctx.chronicle_keys,
+        player_agreed_events: &ctx.player_agreed_events,
+    };
+    let deadlines_clocks = serde_json::to_value(plan_deadlines_clocks(&input))
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let obligations = serde_json::to_value(plan_obligations(&input))
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     let payload = serde_json::json!({
         "day_before": ctx.day_before,
         "day_after": ctx.day_after,
         "event_ids": event_ids,
+        "bookkeeping": {
+            "deadlines_clocks": deadlines_clocks,
+            "obligations": obligations,
+        },
     });
     let effect = batch_row_effect(
         ctx,
@@ -303,24 +374,113 @@ pub fn batch_day_pass<'a>() -> Pass<BatchContext<'a>> {
     }
 }
 
-/// The window-sweep marker stage (§2.2): a PURE MARKER in T3 (the T2
-/// `pause_stage` precedent, tick.rs:192-198) — no effects, zero model
-/// calls. T6-T8 plug pure bookkeeping stages in HERE, once per window;
-/// T9 approvals + T13 chapter-close confirmation land as the sweep's
-/// LAST effect (`RequestApproval`, flow/effect.rs:29-36) — a paused
-/// window returns the named Paused error exactly as tick.rs:546-548.
-fn sweep_stage<'a>(ctx: &BatchContext<'a>) -> Result<(BatchContext<'a>, Vec<Effect>), FlowError> {
-    Ok((ctx.clone(), Vec::new()))
+/// Sweep stage 1 — deadlines/clocks (0010-T6 §3.5): the PURE
+/// `plan_deadlines_clocks` report over the window-scoped preloads, ONE
+/// chronicle row (rtype `sim.bookkeeping_deadlines_clocks`, step
+/// [`SWEEP_DEADLINES_STEP`]), provenance Authored, day = `day_after`
+/// (= the window end — the status computation's reference day). The
+/// payload pins the window bounds + the report (the shape B3b asserts).
+/// The rtype is the design's `sim.bookkeeping.deadlines_clocks` with
+/// the second dot folded to an underscore: the chronicle rtype grammar
+/// (chronicle/record.rs `valid_rtype`, 0008-T2-R1) admits EXACTLY ONE
+/// dot, so the two-dot form fails record validation.
+fn sweep_deadlines_stage<'a>(
+    ctx: &BatchContext<'a>,
+) -> Result<(BatchContext<'a>, Vec<Effect>), FlowError> {
+    let input = BookkeepingInput {
+        day_before: ctx.day_before,
+        day_after: ctx.day_after,
+        // Shape invariant carrier only (§3.2): no sweep stage reads it
+        // (the planners consume the derived full-log projections +
+        // `chronicle_keys`), and the sweep pre-reads no day events —
+        // the window is not a day (§4.3).
+        event_ids: &[],
+        threads: &ctx.bookkeeping_threads,
+        window_increments: &ctx.window_increments,
+        chronicle_keys: &ctx.chronicle_keys,
+        player_agreed_events: &ctx.player_agreed_events,
+    };
+    let report = serde_json::to_value(plan_deadlines_clocks(&input)).map_err(|e| {
+        stage_error(
+            BOOKKEEPING_DEADLINES_STAGE,
+            format!("bookkeeping report: {e}"),
+        )
+    })?;
+    let payload = serde_json::json!({
+        "day_before": ctx.day_before,
+        "day_after": ctx.day_after,
+        "deadlines_clocks": report,
+    });
+    let effect = batch_row_effect(
+        ctx,
+        SWEEP_DEADLINES_STEP,
+        "sim.bookkeeping_deadlines_clocks",
+        payload,
+        Provenance::Authored,
+        BOOKKEEPING_DEADLINES_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
 }
 
-/// Assemble the window-sweep pass (§2.2): a single pure marker stage.
+/// Sweep stage 2 — obligations (0010-T6 §3.5/§3.6): the PURE
+/// `plan_obligations` report over the same window-scoped preloads, ONE
+/// chronicle row (rtype `sim.bookkeeping_obligations` — the design's
+/// two-dot form folded per [`sweep_deadlines_stage`], step
+/// [`SWEEP_OBLIGATIONS_STEP`]), provenance Authored.
+fn sweep_obligations_stage<'a>(
+    ctx: &BatchContext<'a>,
+) -> Result<(BatchContext<'a>, Vec<Effect>), FlowError> {
+    let input = BookkeepingInput {
+        day_before: ctx.day_before,
+        day_after: ctx.day_after,
+        // Shape invariant carrier only — see [`sweep_deadlines_stage`].
+        event_ids: &[],
+        threads: &ctx.bookkeeping_threads,
+        window_increments: &ctx.window_increments,
+        chronicle_keys: &ctx.chronicle_keys,
+        player_agreed_events: &ctx.player_agreed_events,
+    };
+    let report = serde_json::to_value(plan_obligations(&input)).map_err(|e| {
+        stage_error(
+            BOOKKEEPING_OBLIGATIONS_STAGE,
+            format!("bookkeeping report: {e}"),
+        )
+    })?;
+    let payload = serde_json::json!({
+        "day_before": ctx.day_before,
+        "day_after": ctx.day_after,
+        "obligations": report,
+    });
+    let effect = batch_row_effect(
+        ctx,
+        SWEEP_OBLIGATIONS_STEP,
+        "sim.bookkeeping_obligations",
+        payload,
+        Provenance::Authored,
+        BOOKKEEPING_OBLIGATIONS_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
+}
+
+/// Assemble the window-sweep pass (§2.2/§3.5): the TWO named pure
+/// bookkeeping stages — deadlines/clocks (step 1) then obligations
+/// (step 2) — keyed on the window-scoped pass id. T9/T13 approvals
+/// would land as the sweep's LAST effect (`RequestApproval`,
+/// flow/effect.rs:29-36); a paused window returns the named Paused
+/// error exactly as tick.rs:546-548.
 pub fn window_sweep_pass<'a>() -> Pass<BatchContext<'a>> {
     Pass {
         name: SWEEP_PASS_NAME,
-        stages: vec![Stage {
-            name: SWEEP_STAGE,
-            run: sweep_stage,
-        }],
+        stages: vec![
+            Stage {
+                name: BOOKKEEPING_DEADLINES_STAGE,
+                run: sweep_deadlines_stage,
+            },
+            Stage {
+                name: BOOKKEEPING_OBLIGATIONS_STAGE,
+                run: sweep_obligations_stage,
+            },
+        ],
     }
 }
 
@@ -521,6 +681,14 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
             status: arc.status,
         })
         .collect();
+    // Hoisted for B2: ONE protected pre-read shared by the LOD inputs
+    // and the bookkeeping context — the tick.rs block-4b "no second
+    // query" discipline (the tick re-expresses its T5-era inline LOD
+    // call; here the single read binds once and rides both consumers.
+    // Pure deterministic read with no write between the consumers, so
+    // the read point is immaterial).
+    let protected = protected_event_ids(run.store)
+        .map_err(|e| driver_error("day_unit", format!("protected-event pre-read: {e}")))?;
     let lod_inputs = LodInputs {
         pc: run.pc.clone(),
         day,
@@ -532,10 +700,7 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
         // The anchoring resolver does not exist yet (T12 owns it); the
         // seam stays empty in T5 (lod.rs LodInputs.anchored).
         anchored: Vec::new(),
-        player_agreed: protected_event_ids(run.store)
-            .map_err(|e| driver_error("day_unit", format!("protected-event pre-read: {e}")))?
-            .into_iter()
-            .collect(),
+        player_agreed: protected.iter().cloned().collect(),
     };
     let lod_plan = plan_lod(&lod_inputs, &template.simulation_budget);
     let directives = fidelity_directives(&lod_plan);
@@ -581,6 +746,94 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
     let day_events = list_events_scheduled_between(run.store, day_before_date, day_after_date)
         .map_err(|e| driver_error("day_unit", format!("day-event pre-read: {e}")))?;
 
+    // 3b. Bookkeeping pre-reads (0010-T6 §4.2 B2, T5 block-2b
+    //    precedent): driver-owned and impure — the pass body stays pure
+    //    (§2: store reads ride the context). ONE state per OPEN thread
+    //    (`list_threads` order: by id — deterministic): full-log clock
+    //    projection + deadline status (vs the simulated day) + the
+    //    effective deadline day; the `[day_before, day_after]` INCLUSIVE
+    //    `thread.progress` window (the boundary convention MIRRORS the
+    //    day_events preload exactly, store/event.rs:746-768 — pinned by
+    //    the tick's seam boundary test); the existing-chronicle key set
+    //    for referenced objective conditions (targeted ordered queries);
+    //    and the cat-1 protected set — the hoisted pre-read above (no
+    //    second query). The tick.rs block-4b mirror: B2 folds the
+    //    IDENTICAL `bookkeeping` payload into the `sim.day_start` row
+    //    (byte-identity vs `run_day_tick`, pinned by the identity test).
+    let mut bookkeeping_threads = Vec::new();
+    for thread in list_threads(run.store, None)
+        .map_err(|e| driver_error("day_unit", format!("thread pre-read: {e}")))?
+    {
+        if thread.status != ThreadStatus::Open {
+            continue;
+        }
+        let clock = thread_clock(run.store, &thread.id)
+            .map_err(|e| driver_error("day_unit", format!("thread clock: {e}")))?;
+        let deadline = deadline_status(run.store, &thread.id, day)
+            .map_err(|e| driver_error("day_unit", format!("deadline status: {e}")))?;
+        let deadline_effective_day = bookkeeping_effective_day(run.store, "day_unit", &thread)?;
+        bookkeeping_threads.push(ThreadState {
+            thread,
+            clock,
+            deadline,
+            deadline_effective_day,
+        });
+    }
+    // The window's progress increments, grouped per thread in log order
+    // (query() ORDER BY day, pass_id, step_seq — deterministic; the
+    // shared strict parser refuses corrupt payloads, never skips).
+    let progress_rows = query(
+        run.store,
+        &RecordFilter {
+            day_range: Some((day_before, day)),
+            rtype: Some(PROGRESS_RTYPE.to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .map_err(|e| driver_error("day_unit", format!("progress-window pre-read: {e}")))?;
+    let mut window_map: BTreeMap<EntityId, WindowIncrement> = BTreeMap::new();
+    for row in progress_rows {
+        let increment = parse_progress_payload(&row.payload)
+            .map_err(|e| driver_error("day_unit", format!("progress-window payload: {e}")))?;
+        let entry = window_map
+            .entry(increment.thread.clone())
+            .or_insert_with(|| WindowIncrement {
+                thread: increment.thread.clone(),
+                net_segments: 0,
+                record_ids: Vec::new(),
+            });
+        entry.net_segments += increment.segments;
+        entry
+            .record_ids
+            .push(format!("{}#{}", row.pass_id, row.step_seq));
+    }
+    let window_increments = window_map.into_values().collect();
+    // Chronicle keys referenced by open threads' objective conditions —
+    // existence-checked with targeted ordered queries (the log is
+    // authoritative, §5.2:863-866; §3.3 completion liveness source).
+    let mut referenced: BTreeSet<(String, i64)> = BTreeSet::new();
+    for state in &bookkeeping_threads {
+        for condition in &state.thread.objective {
+            if let ObjectiveCondition::Chronicle { pass_id, step_seq } = condition {
+                referenced.insert((pass_id.clone(), *step_seq));
+            }
+        }
+    }
+    let mut chronicle_keys: BTreeSet<(String, i64)> = BTreeSet::new();
+    for (pass_id, step_seq) in &referenced {
+        let rows = run
+            .store
+            .query(
+                "SELECT id FROM chronicle WHERE pass_id = ? AND step_seq = ?",
+                &[Value::Text(pass_id.clone()), Value::Integer(*step_seq)],
+            )
+            .map_err(|e| driver_error("day_unit", format!("chronicle-key pre-read: {e}")))?;
+        if !rows.is_empty() {
+            chronicle_keys.insert((pass_id.clone(), *step_seq));
+        }
+    }
+
     // 4. ONE journaled call (driver-side, step_seq 3 — the single-run
     //    design). Replay identity keys on content hashes, never commit
     //    hashes (game_system.md:1428-1429): a rerun Reinjects the
@@ -617,6 +870,10 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
         store: run.store,
         pc: run.pc.clone(),
         day_events,
+        bookkeeping_threads,
+        window_increments,
+        chronicle_keys,
+        player_agreed_events: protected,
         simulated_output: simulated_output.clone(),
     };
     let mut dolt = DoltStoreExecutor::new(run.store);
@@ -676,40 +933,217 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
     })
 }
 
-/// Run the window-sweep marker stage once (§2.2): a pure stage in T3 —
-/// zero model calls, zero effects (the T2 `pause_stage` precedent). The
-/// sweep context is WINDOW-scoped: `day_before`/`day_after` carry the
-/// window bounds for the T6-T8 bookkeeping seams; the sweep's own commit
-/// point is deferred until those stages add rows (T3's sweep is
-/// effect-free, so no barrier is needed here).
+/// The sweep's window-scoped pass id (0010-T6 §3.5/§4.3):
+/// `sim_sweep_d<start>_d<end>` — grammar-safe (`^[a-z][a-z0-9_]*$`,
+/// the pass_id.rs discipline), INJECTIVE (decimal day numbers, no
+/// padding; `validate_window` guarantees `start >= 0`), window-scoped
+/// so distinct windows never collide, and IDENTICAL across re-runs of
+/// the same window so the upsert keys never move (idempotent rows).
+fn sweep_pass_id(start: i64, end: i64) -> String {
+    format!("sim_sweep_d{start}_d{end}")
+}
+
+/// Re-run guard (§4.3): true when BOTH sweep rows of the window-scoped
+/// pass already exist — the sweep already ran for this window. A re-run
+/// would replay IDENTICAL upserts, which leave the dolt working tree
+/// clean and make the plain commit below fail ("nothing to commit,
+/// working tree clean" — proven empirically against doltlite); the
+/// guard turns a committed-window re-run into a no-op success,
+/// mirroring the day-unit resume-anchor philosophy. A PARTIAL failure
+/// (a row leaked into the working set before a failed barrier) is NOT
+/// guarded: the incomplete set re-runs, the upserts rewrite both rows,
+/// the commit sees the change and converges.
+fn sweep_rows_committed(store: &Store, pass_id: &str) -> Result<bool, PipelineError> {
+    let rows = store
+        .query(
+            "SELECT step_seq FROM chronicle WHERE pass_id = ?",
+            &[Value::Text(pass_id.to_string())],
+        )
+        .map_err(|e| driver_error("window_sweep", format!("sweep re-run probe: {e}")))?;
+    let steps: BTreeSet<i64> = rows
+        .iter()
+        .filter_map(|row| row.get(0).and_then(|v| v.as_i64()))
+        .collect();
+    Ok(steps.contains(&(SWEEP_DEADLINES_STEP as i64))
+        && steps.contains(&(SWEEP_OBLIGATIONS_STEP as i64)))
+}
+
+/// The window-scoped bookkeeping preloads (§4.3; the
+/// [`window_bookkeeping_preloads`] bundle — a named shape, not a bare
+/// tuple).
+struct SweepPreloads {
+    threads: Vec<ThreadState>,
+    increments: Vec<WindowIncrement>,
+    chronicle_keys: BTreeSet<(String, i64)>,
+    player_agreed_events: BTreeSet<EntityId>,
+}
+
+/// Window-scoped bookkeeping preloads (§4.3 — the day-unit 3b block
+/// re-expressed at window granularity): ONE state per OPEN thread
+/// (`list_threads` order: by id — deterministic): full-log clock
+/// projection + deadline status computed against the WINDOW END + the
+/// effective deadline day; the `[start, end]` INCLUSIVE `thread.progress`
+/// window; the existing-chronicle key set for referenced objective
+/// conditions (targeted ordered queries); and the cat-1 protected set.
+/// Driver-owned and impure — the sweep stages stay PURE over the
+/// context (§2: store reads ride the context).
+fn window_bookkeeping_preloads(
+    store: &Store,
+    start: i64,
+    end: i64,
+) -> Result<SweepPreloads, PipelineError> {
+    let mut bookkeeping_threads = Vec::new();
+    for thread in list_threads(store, None)
+        .map_err(|e| driver_error("window_sweep", format!("thread pre-read: {e}")))?
+    {
+        if thread.status != ThreadStatus::Open {
+            continue;
+        }
+        let clock = thread_clock(store, &thread.id)
+            .map_err(|e| driver_error("window_sweep", format!("thread clock: {e}")))?;
+        let deadline = deadline_status(store, &thread.id, end)
+            .map_err(|e| driver_error("window_sweep", format!("deadline status: {e}")))?;
+        let deadline_effective_day = bookkeeping_effective_day(store, "window_sweep", &thread)?;
+        bookkeeping_threads.push(ThreadState {
+            thread,
+            clock,
+            deadline,
+            deadline_effective_day,
+        });
+    }
+    // The window's progress increments, grouped per thread in log order
+    // (query() ORDER BY day, pass_id, step_seq — deterministic; the
+    // shared strict parser refuses corrupt payloads, never skips).
+    let progress_rows = query(
+        store,
+        &RecordFilter {
+            day_range: Some((start, end)),
+            rtype: Some(PROGRESS_RTYPE.to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .map_err(|e| driver_error("window_sweep", format!("progress-window pre-read: {e}")))?;
+    let mut window_map: BTreeMap<EntityId, WindowIncrement> = BTreeMap::new();
+    for row in progress_rows {
+        let increment = parse_progress_payload(&row.payload)
+            .map_err(|e| driver_error("window_sweep", format!("progress-window payload: {e}")))?;
+        let entry = window_map
+            .entry(increment.thread.clone())
+            .or_insert_with(|| WindowIncrement {
+                thread: increment.thread.clone(),
+                net_segments: 0,
+                record_ids: Vec::new(),
+            });
+        entry.net_segments += increment.segments;
+        entry
+            .record_ids
+            .push(format!("{}#{}", row.pass_id, row.step_seq));
+    }
+    let window_increments = window_map.into_values().collect();
+    // Chronicle keys referenced by open threads' objective conditions —
+    // existence-checked with targeted ordered queries (the log is
+    // authoritative; §3.3 completion liveness source).
+    let mut referenced: BTreeSet<(String, i64)> = BTreeSet::new();
+    for state in &bookkeeping_threads {
+        for condition in &state.thread.objective {
+            if let ObjectiveCondition::Chronicle { pass_id, step_seq } = condition {
+                referenced.insert((pass_id.clone(), *step_seq));
+            }
+        }
+    }
+    let mut chronicle_keys: BTreeSet<(String, i64)> = BTreeSet::new();
+    for (pass_id, step_seq) in &referenced {
+        let rows = store
+            .query(
+                "SELECT id FROM chronicle WHERE pass_id = ? AND step_seq = ?",
+                &[Value::Text(pass_id.clone()), Value::Integer(*step_seq)],
+            )
+            .map_err(|e| driver_error("window_sweep", format!("chronicle-key pre-read: {e}")))?;
+        if !rows.is_empty() {
+            chronicle_keys.insert((pass_id.clone(), *step_seq));
+        }
+    }
+    let player_agreed_events = protected_event_ids(store)
+        .map_err(|e| driver_error("window_sweep", format!("protected-event pre-read: {e}")))?;
+    Ok(SweepPreloads {
+        threads: bookkeeping_threads,
+        increments: window_increments,
+        chronicle_keys,
+        player_agreed_events,
+    })
+}
+
+/// Run the window sweep once (§2.2/§3.5, 0010-T6 §4.3): the TWO named
+/// pure bookkeeping stages under the window-scoped pass id
+/// `sim_sweep_d<start>_d<end>`, each emitting ONE chronicle row
+/// (steps 1/2), then ONE plain commit. The sweep context is
+/// WINDOW-scoped: `day_before`/`day_after` carry the window bounds and
+/// the deadline statuses are computed against the WINDOW END. Zero
+/// model calls — the stages are pure (AC4).
 fn run_window_sweep(
     store: &Store,
     pc: &EntityId,
     start: i64,
     end: i64,
 ) -> Result<(), PipelineError> {
+    let pass_id = sweep_pass_id(start, end);
+
+    // Re-run guard: both rows already committed ⇒ no-op success (the
+    // guard's doc pins why the commit must stay off this path).
+    if sweep_rows_committed(store, &pass_id)? {
+        return Ok(());
+    }
+
+    // Window-scoped bookkeeping preloads (§4.3). The sweep pre-reads
+    // no day events — `day_events` stays empty (the window is not a
+    // day; the stages' `event_ids` input is the empty shape carrier).
+    let preloads = window_bookkeeping_preloads(store, start, end)?;
     let ctx = BatchContext {
-        pass_id: SWEEP_PASS_NAME.to_string(),
+        pass_id: pass_id.clone(),
         day_before: start,
         day_after: end,
         store,
         pc: pc.clone(),
         day_events: Vec::new(),
+        bookkeeping_threads: preloads.threads,
+        window_increments: preloads.increments,
+        chronicle_keys: preloads.chronicle_keys,
+        player_agreed_events: preloads.player_agreed_events,
         simulated_output: String::new(),
     };
+    // A fresh executor pair per pass run (the day-unit precedent): the
+    // chronicle upserts ride the connection; the barrier below versions
+    // them into dolt history.
     let mut dolt = DoltStoreExecutor::new(store);
     let mut executor = PipelineCommitExecutor::new(&mut dolt);
-    match run(&window_sweep_pass(), SWEEP_PASS_NAME, ctx, &mut executor) {
-        Outcome::Success { .. } => Ok(()),
-        Outcome::Failed(f) => Err(PipelineError::StageFailed(f.error)),
-        // Unreachable in T3 (the marker stage emits no RequestApproval);
-        // named rather than unwritten (the tick.rs:546-548 precedent —
-        // T9/T13 approvals land as the sweep's LAST effect).
-        Outcome::Paused { resume_step, .. } => Err(driver_error(
-            "window_sweep",
-            format!("sweep paused at step {resume_step}"),
-        )),
+    match run(&window_sweep_pass(), &pass_id, ctx, &mut executor) {
+        Outcome::Success { .. } => {}
+        Outcome::Failed(f) => return Err(PipelineError::StageFailed(f.error)),
+        // Unreachable today (no stage emits RequestApproval); named
+        // rather than unwritten (the tick.rs:546-548 precedent — T9/T13
+        // approvals would land as the sweep's LAST effect).
+        Outcome::Paused { resume_step, .. } => {
+            return Err(driver_error(
+                "window_sweep",
+                format!("sweep paused at step {resume_step}"),
+            ));
+        }
     }
+
+    // Commit point (§4.3): a PLAIN commit — dolt_add -A + dolt_commit,
+    // NO save ref (the per-day refs remain the recovery anchors, AC2;
+    // the sweep exposes no CheckpointInfo surface). Reached ONLY on
+    // Success: a failed stage returned above and never reaches this
+    // barrier — a failed sweep commits nothing. (Edge class shared with
+    // the day unit: if both upserts landed in the working set but this
+    // barrier failed, the rows ride the working set until the next
+    // barrier — the guard then sees the complete set and skips, which
+    // converges either way.)
+    store
+        .commit(&format!("window sweep {pass_id}"))
+        .map_err(|e| driver_error("window_sweep", format!("sweep commit barrier: {e}")))?;
+    Ok(())
 }
 
 /// Skip/catch-up window driver (0010-T3, §2-§6): ONE invocation IS "one
@@ -725,8 +1159,9 @@ fn run_window_sweep(
 /// any transport) → registry-probe rerun anchor (§4 — committed days are
 /// NOT re-run; a fully committed window is a no-op success) → per-day
 /// commit units ascending (§2.1, each ONE atomic unit) → the window
-/// sweep marker (§2.2, once per invocation) → the calendar post-condition
-/// (§3: after the window, the calendar sits at `end_day`).
+/// sweep (§2.2, once per invocation; its own re-run guard) → the
+/// calendar post-condition (§3: after the window, the calendar sits at
+/// `end_day`).
 ///
 /// # Errors
 ///
@@ -735,7 +1170,7 @@ fn run_window_sweep(
 /// validation, registry probe, resume anchor, post-condition), `day_unit`
 /// (per-day commit unit — including the named
 /// [`SimulationError::DayGap`] ownership refusals), or `window_sweep`
-/// (the sweep marker stage); [`PipelineError::ProfileUnresolved`] before
+/// (the sweep stages + their commit barrier); [`PipelineError::ProfileUnresolved`] before
 /// any transport; [`PipelineError::ReInvokeExhausted`] from the journaled
 /// call's bounded re-invoke path.
 // 10 params per the §4 driver surface (the run_day_tick precedent: the
@@ -789,8 +1224,10 @@ pub async fn run_skip_window(
     }
 
     // 5. Window sweep (§2.2): once per invocation, after the last day's
-    //    barrier (or immediately for a no-op rerun) — a pure marker in
-    //    T3; T6-T8 bookkeeping lands here, T9/T13 as its LAST effect.
+    //    barrier (or immediately for a no-op rerun) — the two named pure
+    //    bookkeeping stages (0010-T6) under the window-scoped pass id,
+    //    with their own re-run guard (a committed window re-runs as a
+    //    no-op); T9/T13 approvals would land as its LAST effect.
     run_window_sweep(store, pc, start_day, end_day)?;
 
     // 6. Post-condition (§3): the calendar sits at `end_day` — every day

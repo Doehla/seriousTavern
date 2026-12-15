@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
-use serious_tavern::calendar::{get_current_day, init_play_state};
+use serious_tavern::calendar::{Date, get_current_day, init_play_state};
 use serious_tavern::characters::{Provenance as CharacterProvenance, create_character};
 use serious_tavern::chronicle::{self, ChronicleRecord, Provenance, RecordFilter, Visibility};
 use serious_tavern::flow::{Journal, JournalRecord};
@@ -37,6 +37,9 @@ use serious_tavern::simulation::{
 };
 use serious_tavern::store::Store;
 use serious_tavern::store::refs::RefKind;
+use serious_tavern::threads::{
+    ObjectiveCondition, ThreadDeadline, ThreadStatus, append_thread_progress, create_thread,
+};
 
 /// Test-scoped temp store file: unique per test (pid + counter + label),
 /// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule);
@@ -712,4 +715,426 @@ async fn lod_manifest_rides_emit_steps_slot_and_reinjects() {
         emit2.payload["steps"],
         serde_json::to_value(&report2.manifest).expect("manifest serializes")
     );
+}
+
+// --- test 6/7 fixtures: 0010-T6 bookkeeping seam -------------------------------
+
+/// A grammar-valid `thread.progress` record fixture (threads.rs
+/// `prog_rec` precedent): word-segment scope (the strict §1.2 grammar —
+/// only the RTYPE grammar was relaxed, 0008-T2-R1), literal day, typed
+/// visibility/provenance. The payload parses strictly at BOTH
+/// boundaries (the append gate + the driver's window pre-read,
+/// 0008-D4: a corrupt row fails, never skips).
+fn prog_rec(
+    pass_id: &str,
+    step_seq: usize,
+    day: i64,
+    thread: &str,
+    segments: i64,
+) -> ChronicleRecord {
+    ChronicleRecord {
+        pass_id: pass_id.to_string(),
+        step_seq,
+        day,
+        scope: "town".to_string(),
+        rtype: "thread.progress".to_string(),
+        payload: json!({ "thread": thread, "segments": segments, "evidence": "a deed witnessed" }),
+        visibility: Visibility::Player,
+        provenance: Provenance::Simulated,
+    }
+}
+
+/// Seed one live character (giver/participant liveness fixture —
+/// threads.rs seed_char precedent) and return its id.
+fn seed_baker(store: &Store) -> EntityId {
+    let baker = EntityId::parse("char.npc.baker").expect("valid fixture id");
+    create_character(
+        store,
+        &baker,
+        "npc",
+        CharacterProvenance::Campaign,
+        None,
+        "Baker",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed character");
+    baker
+}
+
+// --- test 6: the T6 bookkeeping seam — reports ride sim.day_start ------------
+
+/// 0010-T6 §5 item 2 (TICK seam, part B1): the `sim.day_start` row
+/// carries the `bookkeeping` key (§3.5 — T5 manifest precedent: no new
+/// stage, no step renumbering, the collect row's identity UNCHANGED)
+/// with BOTH itemized reports over the driver-preloaded state: a
+/// completion record (every condition satisfied ∧ clock full — the
+/// full-log projection is the read source, §5.2:863-866), the
+/// overdue + failure-proposal + blocked-note triple (Overdue strictly
+/// past the effective day — the deadline day itself is OnTrack; Overdue
+/// ∧ filled==0 PROPOSES failure, never auto-fails; a `Pred` condition
+/// blocks auto-completion — unverifiable until T8/T9), and the
+/// obligation subset view (Due within the window + FulfillmentProposal).
+/// The other three rows keep their T2/T5 shapes; a re-run Reinjects the
+/// journaled call at zero transport with byte-identical rows (the
+/// reports are PURE functions of the preloaded state — the world did
+/// not change).
+#[tokio::test]
+async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
+    let tmp = TempStore::new("bookkeeping-seam");
+    let store = tmp.create();
+    let jroot = TempRoot::new("bookkeeping-seam");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new(vec![response(1)]));
+    let client_a = client(transport.clone());
+    let registry = registry();
+    init_play_state(&store, 0).expect("init play state");
+
+    let baker = seed_baker(&store);
+
+    // The seed chronicle record: a `chronicle` objective condition's
+    // `(pass_id, step_seq)` PK must EXIST at thread-creation time
+    // (gate_objective — the log is the liveness source).
+    chronicle::append(
+        &store,
+        &ChronicleRecord {
+            pass_id: "seedpass".to_string(),
+            step_seq: 1,
+            day: 0,
+            scope: "town".to_string(),
+            rtype: "scene.note".to_string(),
+            payload: json!({ "text": "the guild posts the favor" }),
+            visibility: Visibility::Player,
+            provenance: Provenance::Authored,
+        },
+    )
+    .expect("seed chronicle record");
+
+    // Three OPEN threads (report order is by thread id — the planner
+    // sorts defensively; "obligation" < "quest"):
+    // * `favor-due` — obligation, deadline day 1 (the day_after itself:
+    //   OnTrack, DUE in the window), clock 1/1 filled ⇒ completion +
+    //   fulfillment proposal.
+    // * `complete-me` — quest, deadline day 5 (OnTrack, not due),
+    //   clock 2/2 filled ⇒ completion.
+    // * `overdue-failed` — quest, deadline day 0 (strictly past ⇒
+    //   Overdue), clock 0/1 ⇒ failure proposal; a `Pred` condition
+    //   blocks auto-completion with a named note.
+    let chron_cond = || ObjectiveCondition::Chronicle {
+        pass_id: "seedpass".to_string(),
+        step_seq: 1,
+    };
+    let pred_cond =
+        ObjectiveCondition::Pred(EntityId::parse("pred.state.anything").expect("valid id"));
+    let scheduled = |n: i64| ThreadDeadline::Scheduled {
+        day: Date::try_from_day_number(n).expect("valid day number"),
+        window_start: None,
+        window_end: None,
+    };
+    create_thread(
+        &store,
+        &EntityId::parse("thread.obligation.favor-due").expect("valid fixture id"),
+        &ThreadStatus::Open,
+        &[chron_cond()],
+        &baker,
+        &[],
+        1,
+        Some(scheduled(1)),
+        Visibility::Player,
+    )
+    .expect("create favor-due thread");
+    create_thread(
+        &store,
+        &EntityId::parse("thread.quest.complete-me").expect("valid fixture id"),
+        &ThreadStatus::Open,
+        &[chron_cond()],
+        &baker,
+        &[],
+        2,
+        Some(scheduled(5)),
+        Visibility::Player,
+    )
+    .expect("create complete-me thread");
+    create_thread(
+        &store,
+        &EntityId::parse("thread.quest.overdue-failed").expect("valid fixture id"),
+        &ThreadStatus::Open,
+        &[pred_cond],
+        &baker,
+        &[],
+        1,
+        Some(scheduled(0)),
+        Visibility::Player,
+    )
+    .expect("create overdue-failed thread");
+
+    // Progress increments on day 1 (inside the tick's window — the
+    // FULL-LOG projection is the T6 read source either way): favor-due
+    // fills 1/1, complete-me fills 2/2, overdue-failed stays 0.
+    append_thread_progress(
+        &store,
+        &prog_rec("progpass", 1, 1, "thread.obligation.favor-due", 1),
+    )
+    .expect("seed progress");
+    append_thread_progress(
+        &store,
+        &prog_rec("progpass", 2, 1, "thread.quest.complete-me", 1),
+    )
+    .expect("seed progress");
+    append_thread_progress(
+        &store,
+        &prog_rec("progpass", 3, 1, "thread.quest.complete-me", 1),
+    )
+    .expect("seed progress");
+
+    let pass_id = tick_pass_id(1).expect("tick pass id");
+    let report = tick(&store, &client_a, &journal, &registry, &pass_id).await;
+    assert_eq!(report.day_before, 0);
+    assert_eq!(report.day_after, 1);
+
+    // The collect row: UNCHANGED identity (step 2, rtype `sim.day_start`,
+    // Authored, Gm, scope simulation, day = day_after) + the §3.5
+    // payload — the `bookkeeping` key folds BOTH reports (concrete
+    // expected items; the wire names are pinned by the report structs'
+    // serde impls).
+    let rows = all_rows(&store);
+    let day_start = rows
+        .iter()
+        .find(|r| r.rtype == "sim.day_start")
+        .expect("collect row");
+    assert_eq!(day_start.pass_id, pass_id);
+    assert_eq!(day_start.step_seq, 2, "the collect row is step 2");
+    assert_eq!(day_start.day, 1);
+    assert_eq!(day_start.scope, "simulation");
+    assert_eq!(day_start.provenance, Provenance::Authored);
+    assert_eq!(day_start.visibility, Visibility::Gm);
+    assert_eq!(
+        day_start.payload,
+        json!({
+            "day_before": 0,
+            "day_after": 1,
+            "event_ids": [],
+            "bookkeeping": {
+                "deadlines_clocks": { "items": [
+                    {
+                        "thread": "thread.obligation.favor-due",
+                        "kind": "completion",
+                        "filled": 1,
+                        "size": 1,
+                        "deadline_status": "on_track",
+                        "deadline_day": 1,
+                        "protected_deadline": false,
+                        "evidence": ["chronicle:seedpass#1"],
+                    },
+                    {
+                        "thread": "thread.quest.complete-me",
+                        "kind": "completion",
+                        "filled": 2,
+                        "size": 2,
+                        "deadline_status": "on_track",
+                        "deadline_day": 5,
+                        "protected_deadline": false,
+                        "evidence": ["chronicle:seedpass#1"],
+                    },
+                    {
+                        "thread": "thread.quest.overdue-failed",
+                        "kind": "overdue",
+                        "filled": 0,
+                        "size": 1,
+                        "deadline_status": "overdue",
+                        "deadline_day": 0,
+                        "protected_deadline": false,
+                        "evidence": [],
+                    },
+                    {
+                        "thread": "thread.quest.overdue-failed",
+                        "kind": "failure_proposal",
+                        "filled": 0,
+                        "size": 1,
+                        "deadline_status": "overdue",
+                        "deadline_day": 0,
+                        "protected_deadline": false,
+                        "evidence": [],
+                    },
+                    {
+                        "thread": "thread.quest.overdue-failed",
+                        "kind": "completion_blocked_unverifiable",
+                        "filled": 0,
+                        "size": 1,
+                        "deadline_status": "overdue",
+                        "deadline_day": 0,
+                        "protected_deadline": false,
+                        "evidence": ["pred:pred.state.anything"],
+                    },
+                ] },
+                "obligations": { "items": [
+                    {
+                        "thread": "thread.obligation.favor-due",
+                        "kind": "due",
+                        "filled": 1,
+                        "size": 1,
+                        "deadline_status": "on_track",
+                        "deadline_day": 1,
+                        "protected_deadline": false,
+                        "evidence": [],
+                    },
+                    {
+                        "thread": "thread.obligation.favor-due",
+                        "kind": "fulfillment_proposal",
+                        "filled": 1,
+                        "size": 1,
+                        "deadline_status": "on_track",
+                        "deadline_day": 1,
+                        "protected_deadline": false,
+                        "evidence": ["chronicle:seedpass#1"],
+                    },
+                ] },
+            },
+        }),
+        "the §3.5 bookkeeping payload is deterministic",
+    );
+
+    // The other three rows keep their T2/T5 shapes (row ids pinned;
+    // flag/summary payloads exact for this no-events world; the report's
+    // steps slot stays the T5 manifest shape).
+    assert_eq!(pass_row_ids(tmp.path(), &pass_id), expected_ids(&pass_id));
+    let flag = rows
+        .iter()
+        .find(|r| r.rtype == "sim.flag")
+        .expect("flag row");
+    assert_eq!(flag.step_seq, 4);
+    assert_eq!(flag.provenance, Provenance::Authored);
+    assert_eq!(
+        flag.payload,
+        json!({ "horizon_days": 7, "inspected": [], "disposition": "deferred_to_t9" }),
+        "the reconcile shape is untouched"
+    );
+    let summary = rows
+        .iter()
+        .find(|r| r.rtype == "sim.summary")
+        .expect("summary row");
+    assert_eq!(summary.step_seq, 5);
+    assert_eq!(summary.provenance, Provenance::Simulated);
+    assert_eq!(summary.payload, json!({ "daily_summary": narrative(1) }));
+    let emit = rows
+        .iter()
+        .find(|r| r.rtype == "sim.report")
+        .expect("emit row");
+    assert_eq!(emit.step_seq, 6);
+    assert_eq!(emit.provenance, Provenance::Simulated);
+    assert_eq!(emit.payload["digest_items"], json!([]));
+    assert_eq!(emit.payload["awareness"], "deferred");
+    assert!(
+        emit.payload["steps"]["items"].is_array(),
+        "the steps slot stays the T5 manifest shape"
+    );
+
+    // Replay: the journaled call Reinjects — zero extra transport,
+    // byte-identical rows (pure reports over an unchanged world), the
+    // content-hash gate skips re-promotion (the test-2 pattern).
+    let exhausted = Arc::new(FakeTransport::new(vec![]));
+    let replay = tick(
+        &store,
+        &client(exhausted.clone()),
+        &journal,
+        &registry,
+        &pass_id,
+    )
+    .await;
+    assert_eq!(exhausted.requests().len(), 0, "Reinject at zero transport");
+    assert_eq!(transport.requests().len(), 1, "no extra live calls");
+    assert_eq!(replay.pass_id, pass_id);
+    assert_eq!(replay.day_before, 0);
+    assert_eq!(replay.day_after, 1);
+    assert_eq!(replay.simulated_output, narrative(1));
+    assert!(!replay.promoted, "content-hash gate skips re-promotion");
+    assert_eq!(all_rows(&store), rows, "rows replace byte-identically");
+}
+
+// --- test 7: the progress window pins the day_range boundary (first pin) -------
+
+/// 0010-T6 §4.1 B1 (TICK seam): the driver's progress-window pre-read
+/// builds `RecordFilter { day_range: Some((day_before, day_after)),
+/// rtype: Some("thread.progress"), .. }` — and NO prior test pinned
+/// `day_range` inclusivity anywhere (filter.rs builds
+/// `day >= ? AND day <= ?`). This is the FIRST boundary pin: the window
+/// is INCLUSIVE BOTH ENDS — the `day_before` and `day_after` rows are
+/// PRESENT, the `day_before−1` and `day_after+1` rows are ABSENT —
+/// mirroring `list_events_scheduled_between` (store/event.rs:746-768)
+/// exactly, the convention the driver's day-events preload rides
+/// (pinned in tests/events.rs). The window rows ride the shared §3.2
+/// input contract as an invariant carrier (the T6 stages read the
+/// full-log projection — the log is authoritative, so the window never
+/// changes a report), which is why the pin is at the filter level: the
+/// SAME query shape the driver issues.
+#[test]
+fn thread_progress_window_pins_day_range_inclusivity() {
+    let tmp = TempStore::new("progress-window");
+    let store = tmp.create();
+    let baker = seed_baker(&store);
+    create_thread(
+        &store,
+        &EntityId::parse("thread.quest.window-pin").expect("valid fixture id"),
+        &ThreadStatus::Open,
+        &[ObjectiveCondition::Pred(
+            EntityId::parse("pred.state.anything").expect("valid fixture id"),
+        )],
+        &baker,
+        &[],
+        1,
+        None,
+        Visibility::Player,
+    )
+    .expect("create window-pin thread");
+
+    // One progress row per day 0..=3 (the append gate checks thread
+    // liveness only — the day is caller-supplied data; chronicle's
+    // validate never checks it against the calendar).
+    for (step, day) in [(1usize, 0i64), (2, 1), (3, 2), (4, 3)] {
+        append_thread_progress(
+            &store,
+            &prog_rec("winpass", step, day, "thread.quest.window-pin", 1),
+        )
+        .expect("seed progress row");
+    }
+
+    // The driver's exact filter for window (day_before, day_after) =
+    // (1, 2): BOTH bound days present (the first-ever inclusivity pin),
+    // day_before−1 = 0 and day_after+1 = 3 absent. query() orders by
+    // day, pass_id, step_seq — deterministic.
+    let window = |from: i64, to: i64| -> Vec<ChronicleRecord> {
+        chronicle::query(
+            &store,
+            &RecordFilter {
+                day_range: Some((from, to)),
+                rtype: Some("thread.progress".to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("query")
+    };
+    let rows = window(1, 2);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.pass_id.clone(), r.step_seq, r.day))
+            .collect::<Vec<_>>(),
+        vec![
+            ("winpass".to_string(), 2usize, 1i64),
+            ("winpass".to_string(), 3usize, 2i64),
+        ],
+        "day_range is inclusive both ends; day_before−1/day_after+1 excluded"
+    );
+
+    // The lower-bound pin from the other side: window (0, 1) carries
+    // day 0 (the day_before itself) and day 1 (the day_after itself).
+    let rows01 = window(0, 1);
+    assert_eq!(rows01.iter().map(|r| r.day).collect::<Vec<_>>(), vec![0, 1]);
+
+    // The rtype filter admits ONLY thread.progress rows (the day_range
+    // itself is the pin — this store holds no other rtype).
+    assert!(rows.iter().all(|r| r.rtype == "thread.progress"));
 }

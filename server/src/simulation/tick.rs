@@ -36,14 +36,16 @@
 //! skips on the content-hash gate; (e) `ensure_checkpoint` resolves
 //! first ⇒ the same deterministic ref.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::arcs::list_arcs;
 use crate::assembly::{AssembledPrompt, AssemblyInputs};
 use crate::calendar::{Date, advance_day, get_current_day};
 use crate::campaign::sha256_hex;
 use crate::characters::list_characters;
-use crate::chronicle::{ChronicleRecord, Provenance, Visibility, append_effect};
+use crate::chronicle::{
+    ChronicleRecord, Provenance, RecordFilter, Visibility, append_effect, query,
+};
 use crate::compaction::{CompactionContext, promote_turn_summary, summary_id_for};
 use crate::flow::{Effect, FlowError, Journal, ModelCallEffect, Outcome, Pass, Stage, run};
 use crate::ids::EntityId;
@@ -57,11 +59,17 @@ use crate::prompt_config::resolve;
 use crate::store::{
     CheckpointInfo, EventRecord, Store, executor::DoltStoreExecutor, list_events_scheduled_between,
 };
-use crate::threads::{ThreadStatus, deadline_status, list_threads, thread_clock};
+use crate::threads::progress::parse_progress_payload;
+use crate::threads::{
+    ObjectiveCondition, ThreadStatus, deadline_status, list_threads, thread_clock,
+};
+use doltlite::Value;
 
+use super::bookkeeping::bookkeeping_effective_day;
 use super::{
-    ArcSummary, LodInputs, LodManifest, LodPlan, SimulationError, ThreadSummary,
-    fidelity_directives, parse_tick_pass_id, plan_lod, protected_event_ids,
+    ArcSummary, BookkeepingInput, LodInputs, LodManifest, LodPlan, SimulationError, ThreadState,
+    ThreadSummary, WindowIncrement, fidelity_directives, parse_tick_pass_id, plan_deadlines_clocks,
+    plan_lod, plan_obligations, protected_event_ids,
 };
 
 /// The future-window horizon (§2): the reconcile stage inspects events
@@ -74,6 +82,12 @@ const PASS_NAME: &str = "tick";
 
 /// Scope segment every tick chronicle row carries (§1.2 grammar).
 const TICK_SCOPE: &str = "simulation";
+
+/// The chronicle rtype carrying thread-progress increments — mirrors
+/// the private `PROGRESS_RTYPE` in threads/progress.rs verbatim (rtype
+/// strings are plain constants, §3.5; the bookkeeping window pre-read
+/// filters on it exactly).
+const PROGRESS_RTYPE: &str = "thread.progress";
 
 // Stage names (§7.1 fixed order; step_seq = index in the stages vector).
 const DETECT_STAGE: &str = "detect";
@@ -122,6 +136,27 @@ pub struct TickContext<'a> {
     /// manifest, computed driver-side BEFORE the pass; `emit_stage`
     /// serializes the manifest into the EMIT row's `steps` slot.
     pub lod_plan: LodPlan,
+    /// Bookkeeping pre-reads (0010-T6 §4.1 B1): one state per OPEN
+    /// thread — full-log clock projection + deadline status (vs
+    /// `day_after`) + the effective deadline day. Driver-owned (the
+    /// pass body stays pure); `list_threads` window order (by id).
+    pub bookkeeping_threads: Vec<ThreadState>,
+    /// Window `thread.progress` increments — the `[day_before,
+    /// day_after]` INCLUSIVE window (the day-boundary convention
+    /// mirrors the `day_events` preload exactly,
+    /// store/event.rs:746-768). Rides the shared §3.2 contract; the
+    /// T6 planners read the full-log projection instead (the log is
+    /// authoritative, §5.2:863-866).
+    pub window_increments: Vec<WindowIncrement>,
+    /// EXISTING `(pass_id, step_seq)` chronicle keys for every
+    /// chronicle-type objective condition referenced by an open thread
+    /// (liveness source for the §3.3 completion check — the log is
+    /// authoritative, §5.2:863-866).
+    pub chronicle_keys: BTreeSet<(String, i64)>,
+    /// Protected cat-1 set (player-agreed event ids) — the
+    /// protected-deadline marker source (§3.3). Reuses the driver's
+    /// existing protected pre-read (no second query, §4.1).
+    pub player_agreed_events: BTreeSet<EntityId>,
 }
 
 /// The phase-7 report as a RETURN value alongside the `sim.report` row
@@ -238,20 +273,49 @@ fn tick_row_effect(
 }
 
 /// 2 — collect: the day boundary + its event window. ONE row — rtype
-/// `sim.day_start`, payload `{day_before, day_after, event_ids}`,
-/// provenance Authored (§6: derived deterministically from stored data,
-/// no model), day = `day_after`. The T6-T8 deterministic-delta passes
-/// consume this boundary record (seam, §3).
+/// `sim.day_start`, payload `{day_before, day_after, event_ids,
+/// bookkeeping}`, provenance Authored (§6: derived deterministically
+/// from stored data, no model), day = `day_after`. The T6-T8
+/// deterministic-delta passes consume this boundary record (seam, §3).
+/// The `bookkeeping` key (0010-T6 §3.5, T5 manifest precedent — no new
+/// stage, no step renumbering) folds BOTH itemized reports under the
+/// shared pure planners on the driver-preloaded inputs.
 fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
     let event_ids = ctx
         .day_events
         .iter()
         .map(|event| event.event_id.as_str().to_string())
         .collect::<Vec<_>>();
+    // §3.2 shared input contract: the window events ride the shape
+    // (built from the `day_events` pre-read); the T6 checks consume the
+    // derived full-log projections + `chronicle_keys`, so the slice is
+    // an invariant carrier, not a stage read.
+    let window_event_ids = ctx
+        .day_events
+        .iter()
+        .map(|event| event.event_id.clone())
+        .collect::<Vec<_>>();
+    let input = BookkeepingInput {
+        day_before: ctx.day_before,
+        day_after: ctx.day_after,
+        event_ids: &window_event_ids,
+        threads: &ctx.bookkeeping_threads,
+        window_increments: &ctx.window_increments,
+        chronicle_keys: &ctx.chronicle_keys,
+        player_agreed_events: &ctx.player_agreed_events,
+    };
+    let deadlines_clocks = serde_json::to_value(plan_deadlines_clocks(&input))
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let obligations = serde_json::to_value(plan_obligations(&input))
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     let payload = serde_json::json!({
         "day_before": ctx.day_before,
         "day_after": ctx.day_after,
         "event_ids": event_ids,
+        "bookkeeping": {
+            "deadlines_clocks": deadlines_clocks,
+            "obligations": obligations,
+        },
     });
     let effect = tick_row_effect(
         ctx,
@@ -585,6 +649,91 @@ pub async fn run_day_tick(
         .map_err(|e| driver_error(format!("protected-event pre-read: {e}")))?;
     future_events.retain(|event| !protected.contains(&event.event_id));
 
+    // 4b. Bookkeeping pre-reads (0010-T6 §4.1 B1, T5 block-2b
+    //    precedent): driver-owned and impure — the pass body stays pure
+    //    (§2: store reads ride the context). ONE state per OPEN thread
+    //    (`list_threads` order: by id — deterministic): full-log clock
+    //    projection + deadline status (vs `day_after`) + the effective
+    //    deadline day; the `[day_before, day_after]` INCLUSIVE
+    //    `thread.progress` window (the boundary convention MIRRORS the
+    //    day_events preload exactly, store/event.rs:746-768 — pinned by
+    //    the seam boundary test); the existing-chronicle key set for
+    //    referenced objective conditions (targeted ordered queries);
+    //    and the cat-1 protected set — reusing the pre-read above (no
+    //    second query).
+    let mut bookkeeping_threads = Vec::new();
+    for thread in
+        list_threads(store, None).map_err(|e| driver_error(format!("thread pre-read: {e}")))?
+    {
+        if thread.status != ThreadStatus::Open {
+            continue;
+        }
+        let clock = thread_clock(store, &thread.id)
+            .map_err(|e| driver_error(format!("thread clock: {e}")))?;
+        let deadline = deadline_status(store, &thread.id, day_after)
+            .map_err(|e| driver_error(format!("deadline status: {e}")))?;
+        let deadline_effective_day = bookkeeping_effective_day(store, "day_tick", &thread)?;
+        bookkeeping_threads.push(ThreadState {
+            thread,
+            clock,
+            deadline,
+            deadline_effective_day,
+        });
+    }
+    // The window's progress increments, grouped per thread in log order
+    // (query() ORDER BY day, pass_id, step_seq — deterministic; the
+    // shared strict parser refuses corrupt payloads, never skips).
+    let progress_rows = query(
+        store,
+        &RecordFilter {
+            day_range: Some((day_before, day_after)),
+            rtype: Some(PROGRESS_RTYPE.to_string()),
+            ..Default::default()
+        },
+        None,
+    )
+    .map_err(|e| driver_error(format!("progress-window pre-read: {e}")))?;
+    let mut window_map: BTreeMap<EntityId, WindowIncrement> = BTreeMap::new();
+    for row in progress_rows {
+        let increment = parse_progress_payload(&row.payload)
+            .map_err(|e| driver_error(format!("progress-window payload: {e}")))?;
+        let entry = window_map
+            .entry(increment.thread.clone())
+            .or_insert_with(|| WindowIncrement {
+                thread: increment.thread.clone(),
+                net_segments: 0,
+                record_ids: Vec::new(),
+            });
+        entry.net_segments += increment.segments;
+        entry
+            .record_ids
+            .push(format!("{}#{}", row.pass_id, row.step_seq));
+    }
+    let window_increments = window_map.into_values().collect();
+    // Chronicle keys referenced by open threads' objective conditions —
+    // existence-checked with targeted ordered queries (the log is
+    // authoritative, §5.2:863-866; §3.3 completion liveness source).
+    let mut referenced: BTreeSet<(String, i64)> = BTreeSet::new();
+    for state in &bookkeeping_threads {
+        for condition in &state.thread.objective {
+            if let ObjectiveCondition::Chronicle { pass_id, step_seq } = condition {
+                referenced.insert((pass_id.clone(), *step_seq));
+            }
+        }
+    }
+    let mut chronicle_keys: BTreeSet<(String, i64)> = BTreeSet::new();
+    for (pass_id, step_seq) in &referenced {
+        let rows = store
+            .query(
+                "SELECT id FROM chronicle WHERE pass_id = ? AND step_seq = ?",
+                &[Value::Text(pass_id.clone()), Value::Integer(*step_seq)],
+            )
+            .map_err(|e| driver_error(format!("chronicle-key pre-read: {e}")))?;
+        if !rows.is_empty() {
+            chronicle_keys.insert((pass_id.clone(), *step_seq));
+        }
+    }
+
     // 5. ONE journaled call (driver-side, step_seq 3 — the single-run
     //    design, §4). Replay identity keys on content hashes, never commit
     //    hashes (game_system.md:1428-1429): Reinject returns the recorded
@@ -627,6 +776,10 @@ pub async fn run_day_tick(
         future_events,
         simulated_output: simulated_output.clone(),
         lod_plan,
+        bookkeeping_threads,
+        window_increments,
+        chronicle_keys,
+        player_agreed_events: protected,
     };
     let mut dolt = DoltStoreExecutor::new(store);
     let mut executor = PipelineCommitExecutor::new(&mut dolt);
