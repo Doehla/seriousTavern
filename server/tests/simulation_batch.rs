@@ -393,12 +393,13 @@ async fn skip_five_days_yields_five_deterministic_checkpoints() {
         assert_eq!(records[0].step_seq, 3);
         assert_eq!(records[0].output.as_str(), Some(narrative(day).as_str()));
     }
-    // Row content pins: 14 rows (2 × 5 day rows + the 4 window-sweep
-    // rows: bookkeeping steps 1/2 + T7 steps 3/4), each day row on its
-    // own day. The sweep rows carry the window-scoped pass id (pinned
-    // literal — the same discipline as the ref-name pins above).
+    // Row content pins: 17 rows (2 × 5 day rows + the 7 window-sweep
+    // rows: bookkeeping steps 1/2 + T7 steps 3/4 + T8 steps 5/6/7),
+    // each day row on its own day. The sweep rows carry the
+    // window-scoped pass id (pinned literal — the same discipline as
+    // the ref-name pins above).
     let rows = all_rows(&store);
-    assert_eq!(rows.len(), 14);
+    assert_eq!(rows.len(), 17);
     for row in &rows {
         assert!(
             row.pass_id == "sim_sweep_d1_d5"
@@ -435,7 +436,7 @@ async fn skip_five_days_yields_five_deterministic_checkpoints() {
             .expect("summary row");
         assert_eq!(summary_row.payload["daily_summary"], json!(narrative(day)));
     }
-    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 14);
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 17);
 
     // Tier-1 summaries: exactly one row per day ({pass}#0), no
     // duplicates, content the simulation output verbatim.
@@ -681,19 +682,19 @@ async fn batch_day_reports_carry_the_lod_manifest() {
     // The pinned rows stay byte-identical: exactly the two pinned
     // day-fact ids per day, in order — the manifest rides the return
     // value ONLY (no extra DAY rows; the barriers committed all of
-    // them: a raw reader sees exactly 8 — the 4 day rows + the 4
+    // them: a raw reader sees exactly 11 — the 4 day rows + the 7
     // window-sweep rows under sim_sweep_d1_d2).
     let rows = all_rows(&store);
     assert_eq!(
         rows.len(),
-        8,
-        "2 days × 2 pinned day-fact rows + 4 sweep rows"
+        11,
+        "2 days × 2 pinned day-fact rows + 7 sweep rows"
     );
     for day in 1..=2i64 {
         let pass_id = tick_pass_id(day).expect("tick pass id");
         assert_eq!(pass_row_ids(tmp.path(), &pass_id), expected_ids(&pass_id));
     }
-    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 8);
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 11);
 }
 
 // --- test 5: 0010-T6 part B2 — the batched day-start row is byte-identical
@@ -981,7 +982,7 @@ async fn sweep_rows_present_under_window_scoped_pass_id() {
         "one call per day, sweep is pure"
     );
 
-    // The window-scoped pass id: exactly four rows, in step order,
+    // The window-scoped pass id: exactly seven rows, in step order,
     // under the literal pass id (never recomputed from production).
     assert_eq!(
         pass_row_ids(tmp.path(), "sim_sweep_d1_d2"),
@@ -989,7 +990,10 @@ async fn sweep_rows_present_under_window_scoped_pass_id() {
             "sim_sweep_d1_d2#1".to_string(),
             "sim_sweep_d1_d2#2".to_string(),
             "sim_sweep_d1_d2#3".to_string(),
-            "sim_sweep_d1_d2#4".to_string()
+            "sim_sweep_d1_d2#4".to_string(),
+            "sim_sweep_d1_d2#5".to_string(),
+            "sim_sweep_d1_d2#6".to_string(),
+            "sim_sweep_d1_d2#7".to_string()
         ]
     );
 
@@ -998,7 +1002,7 @@ async fn sweep_rows_present_under_window_scoped_pass_id() {
         .iter()
         .filter(|r| r.pass_id == "sim_sweep_d1_d2")
         .collect();
-    assert_eq!(sweep_rows.len(), 4, "exactly the four sweep rows");
+    assert_eq!(sweep_rows.len(), 7, "exactly the seven sweep rows");
 
     // Row 1 — deadlines/clocks: step 1, day = window end, Gm /
     // Authored / simulation, payload = window bounds + the report.
@@ -1115,14 +1119,14 @@ async fn sweep_rows_present_under_window_scoped_pass_id() {
         rows.iter()
             .filter(|r| r.pass_id.starts_with("sim_sweep"))
             .count(),
-        4,
+        7,
         "no sweep-id leakage into per-day rows"
     );
 
-    // Row inventory: 2 days × 2 day-fact rows + the 4 sweep rows +
+    // Row inventory: 2 days × 2 day-fact rows + the 7 sweep rows +
     // the 4 seeded rows (1 seed chronicle record + 3 progress
     // increments) — nothing else.
-    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 12);
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 15);
 
     // Refs: exactly the per-day checkpoint refs for days 1-2 — the
     // sweep writes NO ref (the per-day refs remain the only anchors).
@@ -1158,15 +1162,19 @@ async fn sweep_pass_ids_do_not_collide_across_windows() {
         "one call per day across both windows"
     );
 
-    // BOTH windows' sweep rows are present — literal pass ids, four
-    // rows each (bookkeeping steps 1/2 + T7 steps 3/4), in step order.
+    // BOTH windows' sweep rows are present — literal pass ids, seven
+    // rows each (bookkeeping steps 1/2 + T7 steps 3/4 + T8 steps
+    // 5/6/7), in step order.
     assert_eq!(
         pass_row_ids(tmp.path(), "sim_sweep_d1_d2"),
         vec![
             "sim_sweep_d1_d2#1".to_string(),
             "sim_sweep_d1_d2#2".to_string(),
             "sim_sweep_d1_d2#3".to_string(),
-            "sim_sweep_d1_d2#4".to_string()
+            "sim_sweep_d1_d2#4".to_string(),
+            "sim_sweep_d1_d2#5".to_string(),
+            "sim_sweep_d1_d2#6".to_string(),
+            "sim_sweep_d1_d2#7".to_string()
         ]
     );
     assert_eq!(
@@ -1175,26 +1183,29 @@ async fn sweep_pass_ids_do_not_collide_across_windows() {
             "sim_sweep_d3_d5#1".to_string(),
             "sim_sweep_d3_d5#2".to_string(),
             "sim_sweep_d3_d5#3".to_string(),
-            "sim_sweep_d3_d5#4".to_string()
+            "sim_sweep_d3_d5#4".to_string(),
+            "sim_sweep_d3_d5#5".to_string(),
+            "sim_sweep_d3_d5#6".to_string(),
+            "sim_sweep_d3_d5#7".to_string()
         ]
     );
 
     let rows = all_rows(&store);
-    // Exactly EIGHT sweep rows in total — the second window did not
+    // Exactly FOURTEEN sweep rows in total — the second window did not
     // overwrite the first.
     let sweep_rows: Vec<&ChronicleRecord> = rows
         .iter()
         .filter(|r| r.pass_id.starts_with("sim_sweep"))
         .collect();
-    assert_eq!(sweep_rows.len(), 8, "two windows × four sweep rows");
+    assert_eq!(sweep_rows.len(), 14, "two windows × seven sweep rows");
 
-    // Per-window identity: the four rtypes at steps 1/2/3/4, steps
-    // 1/2 Gm / Authored / simulation and steps 3/4 Gm / Simulated /
-    // simulation, and the window's OWN bounds (day = day_after; the
-    // payload carries both bounds).
+    // Per-window identity: the seven rtypes at steps 1/2/3/4/5/6/7,
+    // steps 1/2 Gm / Authored / simulation and steps 3-7 Gm /
+    // Simulated / simulation, and the window's OWN bounds (day =
+    // day_after; the payload carries both bounds).
     for (pass_id, start, end) in [("sim_sweep_d1_d2", 1i64, 2i64), ("sim_sweep_d3_d5", 3, 5)] {
         let window: Vec<&ChronicleRecord> = rows.iter().filter(|r| r.pass_id == pass_id).collect();
-        assert_eq!(window.len(), 4, "window {pass_id}");
+        assert_eq!(window.len(), 7, "window {pass_id}");
         let dl = window
             .iter()
             .find(|r| r.rtype == "sim.bookkeeping_deadlines_clocks")
@@ -1326,8 +1337,8 @@ async fn failed_window_commits_no_sweep_rows() {
 
 /// Rerunning the SAME window is idempotent at the sweep: the resume
 /// anchor sees days 1-2 committed and the sweep's re-run guard sees
-/// all FOUR sweep rows committed ⇒ the run is a no-op success — the raw
-/// committed row count is UNCHANGED, the four sweep rows are
+/// all SEVEN sweep rows committed ⇒ the run is a no-op success — the raw
+/// committed row count is UNCHANGED, the seven sweep rows are
 /// BYTE-IDENTICAL (ids + payloads compared via serde_json::Value
 /// equality), and exactly the two per-day refs remain (no sweep ref,
 /// no duplicates).
@@ -1350,7 +1361,7 @@ async fn sweep_rerun_is_idempotent() {
     assert_eq!(get_current_day(&store).expect("current day"), Some(2));
 
     // Capture the committed state: row count, all rows, refs, and the
-    // four sweep rows' full payloads (id + payload, step order).
+    // seven sweep rows' full payloads (id + payload, step order).
     let committed_before = raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle");
     let rows_before = all_rows(&store);
     let refs_before = ref_names(&store);
@@ -1362,14 +1373,17 @@ async fn sweep_rerun_is_idempotent() {
         .map(|r| (format!("{}#{}", r.pass_id, r.step_seq), r.payload.clone()))
         .collect();
     sweep_before.sort_by(|a, b| a.0.cmp(&b.0));
-    assert_eq!(sweep_before.len(), 4);
+    assert_eq!(sweep_before.len(), 7);
     assert_eq!(
         pass_row_ids(tmp.path(), "sim_sweep_d1_d2"),
         vec![
             "sim_sweep_d1_d2#1".to_string(),
             "sim_sweep_d1_d2#2".to_string(),
             "sim_sweep_d1_d2#3".to_string(),
-            "sim_sweep_d1_d2#4".to_string()
+            "sim_sweep_d1_d2#4".to_string(),
+            "sim_sweep_d1_d2#5".to_string(),
+            "sim_sweep_d1_d2#6".to_string(),
+            "sim_sweep_d1_d2#7".to_string()
         ]
     );
     let calls_before = transport.requests().len();
@@ -1388,7 +1402,7 @@ async fn sweep_rerun_is_idempotent() {
     );
 
     // Nothing moved: same raw committed count, same rows, same refs,
-    // the four sweep rows BYTE-IDENTICAL (ids + payloads), and zero
+    // the seven sweep rows BYTE-IDENTICAL (ids + payloads), and zero
     // extra transport calls.
     assert_eq!(
         raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"),
@@ -1411,7 +1425,10 @@ async fn sweep_rerun_is_idempotent() {
             "sim_sweep_d1_d2#1".to_string(),
             "sim_sweep_d1_d2#2".to_string(),
             "sim_sweep_d1_d2#3".to_string(),
-            "sim_sweep_d1_d2#4".to_string()
+            "sim_sweep_d1_d2#4".to_string(),
+            "sim_sweep_d1_d2#5".to_string(),
+            "sim_sweep_d1_d2#6".to_string(),
+            "sim_sweep_d1_d2#7".to_string()
         ]
     );
     // Still exactly the two per-day refs — the guard committed no

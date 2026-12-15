@@ -44,14 +44,21 @@ mod tick;
 
 pub use batch::{BatchContext, BatchReport, run_skip_window};
 pub use bookkeeping::{
-    BOOKKEEPING_DEADLINES_STAGE, BOOKKEEPING_DRIFT_STAGE, BOOKKEEPING_OBLIGATIONS_STAGE,
-    BOOKKEEPING_PROPAGATION_STAGE, BookkeepingInput, BookkeepingWindowPreloads, DeadlineClockItem,
-    DeadlineClockItemKind, DeadlineClockReport, DeadlineStatusToken, DriftInput, DriftReport,
-    OBLIGATION_KIND, ObligationItem, ObligationItemKind, ObligationReport, PlannedBeliefAppend,
-    PlannedDriftProposal, PlannedEvidenceAppend, PlannedEvolutionAppend, PropagationExisting,
-    PropagationInput, PropagationReport, ThreadState, WindowChronicleRecord, WindowIncrement,
-    bookkeeping_window_preloads, drift_insert_effects, is_obligation_thread, plan_deadlines_clocks,
-    plan_drift, plan_obligations, plan_propagation, propagation_insert_effects,
+    BOOKKEEPING_CONSISTENCY_STAGE, BOOKKEEPING_DEADLINES_STAGE, BOOKKEEPING_DRIFT_STAGE,
+    BOOKKEEPING_OBLIGATIONS_STAGE, BOOKKEEPING_PLOT_REVIEW_STAGE, BOOKKEEPING_PROPAGATION_STAGE,
+    BOOKKEEPING_RESOURCE_DRIFT_STAGE, BookkeepingInput, BookkeepingT8Preloads,
+    BookkeepingWindowPreloads, ConsistencyFlag, ConsistencyInput, ConsistencyKind,
+    ConsistencyReport, DeadlineClockItem, DeadlineClockItemKind, DeadlineClockReport,
+    DeadlineStatusToken, DriftInput, DriftReport, OBLIGATION_KIND, ObligationItem,
+    ObligationItemKind, ObligationReport, PlannedBeliefAppend, PlannedDriftProposal,
+    PlannedEvidenceAppend, PlannedEvolutionAppend, PlotAssessmentItem, PlotAssessmentKind,
+    PlotReviewInput, PlotReviewReport, PlotSubjectKind, PropagationExisting, PropagationInput,
+    PropagationReport, ResourceDriftInput, ResourceDriftItem, ResourceDriftOrigin,
+    ResourceDriftReport, ResourceRule, RuleClass, T8FoldReports, ThreadState, WindowActivity,
+    WindowChronicleRecord, WindowIncrement, bookkeeping_t8_preloads, bookkeeping_window_preloads,
+    derive_window_activity, drift_insert_effects, is_obligation_thread, merge_dangling_reports,
+    plan_consistency, plan_deadlines_clocks, plan_drift, plan_obligations, plan_plot_review,
+    plan_propagation, plan_resource_drift, plan_t8_fold, propagation_insert_effects, resource_rule,
 };
 pub use checkpoint::{checkpoint_ref_for_pass, day_checkpoint_ref};
 pub use lod::{

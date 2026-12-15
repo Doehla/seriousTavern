@@ -516,15 +516,16 @@ async fn fold_and_sweep_materialize_propagation_and_drift() {
          pinned digests (main +1, town -1), pc proposal-only (§5 items 2-3)",
     );
 
-    // The sweep window [1,1]: FOUR rows under the window-scoped pass id
-    // (T6 steps 1/2 + T7 steps 3/4 — the guard's completeness set).
+    // The sweep window [1,1]: SEVEN rows under the window-scoped pass
+    // id (T6 steps 1/2 + T7 steps 3/4 + T8 steps 5/6/7 — the guard's
+    // completeness set).
     let sweep_pass = "sim_sweep_d1_d1";
     assert_eq!(
         pass_row_ids(tmp.path(), sweep_pass),
-        (1..=4i64)
+        (1..=7i64)
             .map(|i| format!("{sweep_pass}#{i}"))
             .collect::<Vec<_>>(),
-        "the sweep commits all four rows"
+        "the sweep commits all seven rows"
     );
     let prop_row = rows
         .iter()
@@ -796,11 +797,11 @@ async fn partial_sweep_rows_rerun_converges_to_clean_run() {
     assert_eq!(report.days.len(), 1, "the uncommitted day 1 runs once");
     assert!(report.sweep_ran);
 
-    // Convergence: the full four-row set, with steps 3/4 byte-identical
+    // Convergence: the full seven-row set, with steps 3/4 byte-identical
     // to the clean-run literals (the convergence twin).
     assert_eq!(
         pass_row_ids(tmp.path(), SWEEP_PASS_D1_D1),
-        (1..=4i64)
+        (1..=7i64)
             .map(|i| format!("{SWEEP_PASS_D1_D1}#{i}"))
             .collect::<Vec<_>>()
     );
@@ -896,21 +897,23 @@ async fn failed_sweep_commits_nothing_and_recovers() {
     let edges_before = raw_table_dump(tmp.path(), "edges");
 
     // A clean run first: the day fold materializes the T7 domain and
-    // the sweep commits its four rows.
+    // the sweep commits its seven rows.
     let transport = Arc::new(FakeTransport::new(vec![response(1)]));
     let client1 = client(transport);
     skip(&store, &client1, &journal, &registry, 1, 1).await;
     assert_eq!(
         pass_row_ids(tmp.path(), SWEEP_PASS_D1_D1),
-        (1..=4i64)
+        (1..=7i64)
             .map(|i| format!("{SWEEP_PASS_D1_D1}#{i}"))
             .collect::<Vec<_>>()
     );
 
     // Surgery: raw-delete the two T7 sweep rows (3/4) through the
     // store's own write channel and commit, so the re-run's guard sees
-    // the PARTIAL set {1,2} and the raw read witnesses the absence
-    // (committed state only — the failed re-run must not restore them).
+    // the PARTIAL set {1,2,5,6,7} (the T7 pair 3/4 is gone — any
+    // incomplete set trips the same guard path) and the raw read
+    // witnesses the absence (committed state only — the failed re-run
+    // must not restore them).
     for step in [3i64, 4] {
         store
             .query(
@@ -926,7 +929,10 @@ async fn failed_sweep_commits_nothing_and_recovers() {
         pass_row_ids(tmp.path(), SWEEP_PASS_D1_D1),
         vec![
             format!("{SWEEP_PASS_D1_D1}#1"),
-            format!("{SWEEP_PASS_D1_D1}#2")
+            format!("{SWEEP_PASS_D1_D1}#2"),
+            format!("{SWEEP_PASS_D1_D1}#5"),
+            format!("{SWEEP_PASS_D1_D1}#6"),
+            format!("{SWEEP_PASS_D1_D1}#7")
         ],
         "the surgery committed"
     );
@@ -1032,14 +1038,18 @@ async fn failed_sweep_commits_nothing_and_recovers() {
         "the failure precedes any model call"
     );
 
-    // NO partial appends persist: the surgery's absence is untouched,
-    // the domain tables are exactly as the clean run left them, and
-    // the calendar never moved.
+    // NO partial appends persist: the surgery's absence is untouched
+    // (the committed set is still the partial {1,2,5,6,7} — the T7
+    // pair 3/4 stays deleted), the domain tables are exactly as the
+    // clean run left them, and the calendar never moved.
     assert_eq!(
         pass_row_ids(tmp.path(), SWEEP_PASS_D1_D1),
         vec![
             format!("{SWEEP_PASS_D1_D1}#1"),
-            format!("{SWEEP_PASS_D1_D1}#2")
+            format!("{SWEEP_PASS_D1_D1}#2"),
+            format!("{SWEEP_PASS_D1_D1}#5"),
+            format!("{SWEEP_PASS_D1_D1}#6"),
+            format!("{SWEEP_PASS_D1_D1}#7")
         ],
         "the failed sweep committed nothing"
     );
@@ -1073,7 +1083,7 @@ async fn failed_sweep_commits_nothing_and_recovers() {
     );
     assert_eq!(
         pass_row_ids(tmp.path(), SWEEP_PASS_D1_D1),
-        (1..=4i64)
+        (1..=7i64)
             .map(|i| format!("{SWEEP_PASS_D1_D1}#{i}"))
             .collect::<Vec<_>>()
     );

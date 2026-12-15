@@ -902,7 +902,11 @@ async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
     // serde impls). The T7 pair (0010-T7 §4.2) folds ADDITIVELY: this
     // fixture's window `[1, 1]` contains the three day-1 `thread.progress`
     // seeds (source_count 3) but NO edges ⇒ propagation/drift are the
-    // pinned empty reports.
+    // pinned empty reports. The T8 trio (0010-T8 §4.2) folds
+    // ADDITIVELY: this fixture has no owned items / org stock ⇒ empty
+    // resource drift; the three day-1 threads drive the pinned plot
+    // review; no events/arcs/characters in the horizon ⇒ empty
+    // consistency.
     let rows = all_rows(&store);
     let day_start = rows
         .iter()
@@ -1007,6 +1011,46 @@ async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
                     "proposals": [],
                     "proposed": 0,
                     "skipped": 0,
+                },
+                "resource_drift": {
+                    "drift_count": 0,
+                    "items": [],
+                    "none_count": 0,
+                },
+                "plot_review": {
+                    "advance_count": 2,
+                    "assessments": [
+                        {
+                            "subject_kind": "thread",
+                            "subject_id": "thread.obligation.favor-due",
+                            "kind": "advance_proposal",
+                            "player_adjacent": false,
+                            "evidence": ["chronicle:seedpass#1"],
+                        },
+                        {
+                            "subject_kind": "thread",
+                            "subject_id": "thread.quest.complete-me",
+                            "kind": "advance_proposal",
+                            "player_adjacent": false,
+                            "evidence": ["chronicle:seedpass#1"],
+                        },
+                        {
+                            "subject_kind": "thread",
+                            "subject_id": "thread.quest.overdue-failed",
+                            "kind": "pred_blocked_flag",
+                            "player_adjacent": false,
+                            "evidence": ["pred:pred.state.anything"],
+                        },
+                    ],
+                    "pred_blocked_count": 1,
+                    "stall_count": 0,
+                    "wake_count": 0,
+                },
+                "consistency": {
+                    "conflict_count": 0,
+                    "dangling_count": 0,
+                    "dead_npc_count": 0,
+                    "flags": [],
                 },
             },
         }),

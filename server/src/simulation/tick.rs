@@ -66,8 +66,9 @@ use crate::threads::{
 use doltlite::Value;
 
 use super::bookkeeping::{
-    BookkeepingWindowPreloads, bookkeeping_effective_day, bookkeeping_window_preloads,
-    drift_insert_effects, propagation_insert_effects,
+    BookkeepingT8Preloads, BookkeepingWindowPreloads, bookkeeping_effective_day,
+    bookkeeping_t8_preloads, bookkeeping_window_preloads, drift_insert_effects, plan_t8_fold,
+    propagation_insert_effects,
 };
 use super::{
     ArcSummary, BookkeepingInput, DriftInput, LodInputs, LodManifest, LodPlan, PropagationInput,
@@ -168,6 +169,14 @@ pub struct TickContext<'a> {
     /// and this driver share it verbatim — B2 byte-identity). The
     /// window is the single simulated day `[day_after, day_after]`.
     pub t7: BookkeepingWindowPreloads,
+    /// T8 seam preloads (0010-T8 §4.1/§4.2): the resource side (owned
+    /// inventory + catalog + orgs), the plot side (arcs + characters),
+    /// and the consistency side (events over the window+upcoming
+    /// horizon + the merged dangling report) — read driver-side by the
+    /// SHARED [`bookkeeping_t8_preloads`] helper (day-unit driver and
+    /// sweep share it verbatim — B2 byte-identity). The T8 fold emits
+    /// REPORT-ONLY payload keys (B1: zero domain writes).
+    pub t8: BookkeepingT8Preloads,
 }
 
 /// The phase-7 report as a RETURN value alongside the `sim.report` row
@@ -317,9 +326,30 @@ fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effe
         chronicle_keys: &ctx.chronicle_keys,
         player_agreed_events: &ctx.player_agreed_events,
     };
-    let deadlines_clocks = serde_json::to_value(plan_deadlines_clocks(&input))
+    let deadlines_clocks_report = plan_deadlines_clocks(&input);
+    let obligations_report = plan_obligations(&input);
+    // T8 seam (0010-T8 §4.2): the SAME `bookkeeping` key grows
+    // `resource_drift`/`plot_review`/`consistency` (additive — no new
+    // stage, no step renumbering). Window = the single simulated day
+    // `[day_after, day_after]` — pinned IDENTICAL in the day-unit
+    // driver so the B2 byte-identity holds. B1: the T8 reports are
+    // REPORT-ONLY inputs — NO insert effects ride this stage for them
+    // (T9/GM disposition owns the domain writes). B4: the plot
+    // review's T6 inputs are the SAME report values computed above
+    // (the shared [`plan_t8_fold`] takes them by reference — no second
+    // derivation).
+    let t8_fold = plan_t8_fold(
+        &ctx.t8,
+        &ctx.t7.window_records,
+        &ctx.bookkeeping_threads,
+        &ctx.pc,
+        (ctx.day_after, ctx.day_after),
+        &deadlines_clocks_report,
+        &obligations_report,
+    );
+    let deadlines_clocks = serde_json::to_value(&deadlines_clocks_report)
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
-    let obligations = serde_json::to_value(plan_obligations(&input))
+    let obligations = serde_json::to_value(&obligations_report)
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     // T7 seam (0010-T7 §4.2): the SAME `bookkeeping` key grows
     // `propagation`/`drift` (additive — no new stage, no step
@@ -353,6 +383,12 @@ fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effe
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     let drift_json = serde_json::to_value(&drift)
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let resource_drift_json = serde_json::to_value(&t8_fold.resource_drift)
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let plot_review_json = serde_json::to_value(&t8_fold.plot_review)
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let consistency_json = serde_json::to_value(&t8_fold.consistency)
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     let payload = serde_json::json!({
         "day_before": ctx.day_before,
         "day_after": ctx.day_after,
@@ -362,6 +398,9 @@ fn collect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effe
             "obligations": obligations,
             "propagation": propagation_json,
             "drift": drift_json,
+            "resource_drift": resource_drift_json,
+            "plot_review": plot_review_json,
+            "consistency": consistency_json,
         },
     });
     let effect = tick_row_effect(
@@ -823,6 +862,13 @@ pub async fn run_day_tick(
     // committed log; this tick's rows land at the checkpoint barrier.
     let t7 = bookkeeping_window_preloads(store, "day_tick", (day_after, day_after), pass_id)
         .map_err(|e| driver_error(format!("bookkeeping pre-read: {e}")))?;
+    // T8 seam preloads (0010-T8 §4.1/§4.2): the SHARED T8 pre-read
+    // helper over the single simulated day `[day_after, day_after]` —
+    // the same helper the day-unit driver and the sweep use (B2
+    // byte-identity). Driver-side, pre-pass: the inputs reflect the
+    // committed state; this tick's rows land at the checkpoint barrier.
+    let t8 = bookkeeping_t8_preloads(store, "day_tick", (day_after, day_after))
+        .map_err(|e| driver_error(format!("bookkeeping pre-read: {e}")))?;
     let ctx = TickContext {
         pass_id: pass_id.to_string(),
         day_before,
@@ -838,6 +884,7 @@ pub async fn run_day_tick(
         chronicle_keys,
         player_agreed_events: protected,
         t7,
+        t8,
     };
     let mut dolt = DoltStoreExecutor::new(store);
     let mut executor = PipelineCommitExecutor::new(&mut dolt);

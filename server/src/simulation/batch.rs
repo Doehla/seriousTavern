@@ -69,16 +69,18 @@ use crate::threads::{
 use doltlite::Value;
 
 use super::bookkeeping::{
-    bookkeeping_effective_day, bookkeeping_window_preloads, drift_insert_effects,
-    propagation_insert_effects,
+    bookkeeping_effective_day, bookkeeping_t8_preloads, bookkeeping_window_preloads,
+    derive_window_activity, drift_insert_effects, plan_t8_fold, propagation_insert_effects,
 };
 use super::{
-    ArcSummary, BOOKKEEPING_DEADLINES_STAGE, BOOKKEEPING_DRIFT_STAGE,
-    BOOKKEEPING_OBLIGATIONS_STAGE, BOOKKEEPING_PROPAGATION_STAGE, BookkeepingInput,
-    BookkeepingWindowPreloads, DriftInput, LodInputs, LodManifest, PropagationInput,
-    SimulationError, ThreadState, ThreadSummary, WindowIncrement, day_checkpoint_ref,
-    fidelity_directives, plan_deadlines_clocks, plan_drift, plan_lod, plan_obligations,
-    plan_propagation, protected_event_ids, tick_pass_id,
+    ArcSummary, BOOKKEEPING_CONSISTENCY_STAGE, BOOKKEEPING_DEADLINES_STAGE,
+    BOOKKEEPING_DRIFT_STAGE, BOOKKEEPING_OBLIGATIONS_STAGE, BOOKKEEPING_PLOT_REVIEW_STAGE,
+    BOOKKEEPING_PROPAGATION_STAGE, BOOKKEEPING_RESOURCE_DRIFT_STAGE, BookkeepingInput,
+    BookkeepingT8Preloads, BookkeepingWindowPreloads, ConsistencyInput, DriftInput, LodInputs,
+    LodManifest, PlotReviewInput, PropagationInput, ResourceDriftInput, SimulationError,
+    ThreadState, ThreadSummary, WindowIncrement, day_checkpoint_ref, fidelity_directives,
+    plan_consistency, plan_deadlines_clocks, plan_drift, plan_lod, plan_obligations,
+    plan_plot_review, plan_propagation, plan_resource_drift, protected_event_ids, tick_pass_id,
 };
 
 /// Pass name for the two-stage per-day pass (informational; journaled
@@ -119,6 +121,17 @@ const SWEEP_OBLIGATIONS_STEP: usize = 2;
 /// window-scoped pass id [`sweep_pass_id`].
 const SWEEP_PROPAGATION_STEP: usize = 3;
 const SWEEP_DRIFT_STEP: usize = 4;
+
+/// The T8 sweep's three pinned row step constants (0010-T8 §4.3 —
+/// one row per step, registered AFTER the T7 pair): the resource-drift
+/// report at step 5, the plot-review report at step 6, the consistency
+/// report at step 7, all under the window-scoped pass id
+/// [`sweep_pass_id`]. B1: these stages emit REPORT ROWS ONLY — zero
+/// domain writes (the planned deltas/assessments/flags are §7.2-routed
+/// INPUTS; T9/GM disposition owns the writes).
+const SWEEP_RESOURCE_DRIFT_STEP: usize = 5;
+const SWEEP_PLOT_REVIEW_STEP: usize = 6;
+const SWEEP_CONSISTENCY_STEP: usize = 7;
 
 // Step_seqs (journal keys + chronicle ids `{pass_id}#{step_seq}`) — the
 // tick's PINNED constants (tick.rs:80-84 re-expressed): a batched day's
@@ -177,6 +190,14 @@ pub struct BatchContext<'a> {
     /// day-unit window is the single simulated day `[day_after,
     /// day_after]`; the sweep window is `[start, end]`.
     pub t7: BookkeepingWindowPreloads,
+    /// T8 seam preloads (0010-T8 §4.1/§4.2): the resource side (owned
+    /// inventory + catalog + orgs), the plot side (arcs + characters),
+    /// and the consistency side (events over the window+upcoming
+    /// horizon + the merged dangling report) — read driver-side by the
+    /// SHARED [`bookkeeping_t8_preloads`] helper (tick driver, day-unit
+    /// driver, and sweep share it verbatim — B2 byte-identity). The
+    /// T8 stages emit REPORT ROWS ONLY (B1: zero domain writes).
+    pub t8: BookkeepingT8Preloads,
 }
 
 /// One simulated day's outcome in a batch run — mirrors [`super::TickReport`]
@@ -327,9 +348,29 @@ fn collect_stage<'a>(ctx: &BatchContext<'a>) -> Result<(BatchContext<'a>, Vec<Ef
         chronicle_keys: &ctx.chronicle_keys,
         player_agreed_events: &ctx.player_agreed_events,
     };
-    let deadlines_clocks = serde_json::to_value(plan_deadlines_clocks(&input))
+    let deadlines_clocks_report = plan_deadlines_clocks(&input);
+    let obligations_report = plan_obligations(&input);
+    // T8 seam (0010-T8 §4.2): the SAME `bookkeeping` key grows
+    // `resource_drift`/`plot_review`/`consistency` (additive — no new
+    // stage, no step renumbering). Window = the single simulated day
+    // `[day_after, day_after]` — pinned IDENTICAL in the tick driver so
+    // the B2 byte-identity holds. B1: the T8 reports are REPORT-ONLY
+    // inputs — NO insert effects ride this stage for them (T9/GM
+    // disposition owns the domain writes). B4: the plot review's T6
+    // inputs are the SAME report values computed above (the shared
+    // [`plan_t8_fold`] takes them by reference — no second derivation).
+    let t8_fold = plan_t8_fold(
+        &ctx.t8,
+        &ctx.t7.window_records,
+        &ctx.bookkeeping_threads,
+        &ctx.pc,
+        (ctx.day_after, ctx.day_after),
+        &deadlines_clocks_report,
+        &obligations_report,
+    );
+    let deadlines_clocks = serde_json::to_value(&deadlines_clocks_report)
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
-    let obligations = serde_json::to_value(plan_obligations(&input))
+    let obligations = serde_json::to_value(&obligations_report)
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     // T7 seam (0010-T7 §4.2): the SAME `bookkeeping` key grows
     // `propagation`/`drift` (additive — no new stage, no step
@@ -363,6 +404,12 @@ fn collect_stage<'a>(ctx: &BatchContext<'a>) -> Result<(BatchContext<'a>, Vec<Ef
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     let drift_json = serde_json::to_value(&drift)
         .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let resource_drift_json = serde_json::to_value(&t8_fold.resource_drift)
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let plot_review_json = serde_json::to_value(&t8_fold.plot_review)
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
+    let consistency_json = serde_json::to_value(&t8_fold.consistency)
+        .map_err(|e| stage_error(COLLECT_STAGE, format!("bookkeeping report: {e}")))?;
     let payload = serde_json::json!({
         "day_before": ctx.day_before,
         "day_after": ctx.day_after,
@@ -372,6 +419,9 @@ fn collect_stage<'a>(ctx: &BatchContext<'a>) -> Result<(BatchContext<'a>, Vec<Ef
             "obligations": obligations,
             "propagation": propagation_json,
             "drift": drift_json,
+            "resource_drift": resource_drift_json,
+            "plot_review": plot_review_json,
+            "consistency": consistency_json,
         },
     });
     let effect = batch_row_effect(
@@ -602,11 +652,137 @@ fn sweep_drift_stage<'a>(
     Ok((ctx.clone(), effects))
 }
 
+/// Sweep stage 5 — resource drift (0010-T8 §4.3): the PURE
+/// `plan_resource_drift` report over the T8 preloads (window = the
+/// whole sweep window), ONE chronicle row (rtype
+/// `sim.bookkeeping_resource_drift` — single-dot grammar per
+/// [`sweep_deadlines_stage`], step [`SWEEP_RESOURCE_DRIFT_STEP`]),
+/// provenance Simulated (the §3.5 T7/T8 pin — see
+/// [`sweep_propagation_stage`]), day = `day_after` (= the window end).
+/// B1: REPORT ROW ONLY — zero domain writes, NO insert effects (the
+/// planned deltas are §7.2-routed INPUTS; T9/GM disposition owns the
+/// writes).
+fn sweep_resource_drift_stage<'a>(
+    ctx: &BatchContext<'a>,
+) -> Result<(BatchContext<'a>, Vec<Effect>), FlowError> {
+    let report = plan_resource_drift(&ResourceDriftInput {
+        owned_items: &ctx.t8.owned_items,
+        catalog: &ctx.t8.catalog,
+        orgs: &ctx.t8.orgs,
+        window: (ctx.day_before, ctx.day_after),
+    });
+    let payload = serde_json::json!({
+        "day_before": ctx.day_before,
+        "day_after": ctx.day_after,
+        "window": [ctx.day_before, ctx.day_after],
+        "resource_drift": report,
+    });
+    let effect = batch_row_effect(
+        ctx,
+        SWEEP_RESOURCE_DRIFT_STEP,
+        "sim.bookkeeping_resource_drift",
+        payload,
+        Provenance::Simulated,
+        BOOKKEEPING_RESOURCE_DRIFT_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
+}
+
+/// Sweep stage 6 — plot review (0010-T8 §4.3): the PURE
+/// `plan_plot_review` report over the T8 preloads + the T6 report
+/// values, ONE chronicle row (rtype `sim.bookkeeping_plot_review`,
+/// step [`SWEEP_PLOT_REVIEW_STEP`]), provenance Simulated, day =
+/// `day_after`. B4 (CODER PINNED): the plot review's T6 inputs are
+/// RECOMPUTED from the SAME context preloads inside this stage — the
+/// planners are pure and deterministic, so the recomputed values are
+/// byte-identical to steps 1/2's reports (the brief §4.1's "pass the
+/// same values" intent; steps 1/2 serialize inline without exposing
+/// their values). B1: REPORT ROW ONLY — zero domain writes.
+fn sweep_plot_review_stage<'a>(
+    ctx: &BatchContext<'a>,
+) -> Result<(BatchContext<'a>, Vec<Effect>), FlowError> {
+    let input = BookkeepingInput {
+        day_before: ctx.day_before,
+        day_after: ctx.day_after,
+        // Shape invariant carrier only — see [`sweep_deadlines_stage`].
+        event_ids: &[],
+        threads: &ctx.bookkeeping_threads,
+        window_increments: &ctx.window_increments,
+        chronicle_keys: &ctx.chronicle_keys,
+        player_agreed_events: &ctx.player_agreed_events,
+    };
+    let deadline_report = plan_deadlines_clocks(&input);
+    let obligation_report = plan_obligations(&input);
+    let window_activity =
+        derive_window_activity(&ctx.t8.events, &ctx.t7.window_records, &ctx.t8.arcs);
+    let report = plan_plot_review(&PlotReviewInput {
+        deadline_report: &deadline_report,
+        obligation_report: &obligation_report,
+        threads: &ctx.bookkeeping_threads,
+        arcs: &ctx.t8.arcs,
+        window_activity: &window_activity,
+        pc: &ctx.pc,
+        window: (ctx.day_before, ctx.day_after),
+        events: &ctx.t8.events,
+    });
+    let payload = serde_json::json!({
+        "day_before": ctx.day_before,
+        "day_after": ctx.day_after,
+        "window": [ctx.day_before, ctx.day_after],
+        "plot_review": report,
+    });
+    let effect = batch_row_effect(
+        ctx,
+        SWEEP_PLOT_REVIEW_STEP,
+        "sim.bookkeeping_plot_review",
+        payload,
+        Provenance::Simulated,
+        BOOKKEEPING_PLOT_REVIEW_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
+}
+
+/// Sweep stage 7 — consistency (0010-T8 §4.3): the PURE
+/// `plan_consistency` report over the T8 preloads (events over the
+/// window+upcoming horizon + the merged dangling report — the pinned
+/// relevance horizon lives in [`bookkeeping_t8_preloads`]), ONE
+/// chronicle row (rtype `sim.bookkeeping_consistency`, step
+/// [`SWEEP_CONSISTENCY_STEP`]), provenance Simulated, day =
+/// `day_after`. B1: REPORT ROW ONLY — zero domain writes (the flagged
+/// inconsistencies are §7.2-routed INPUTS for GM disposition).
+fn sweep_consistency_stage<'a>(
+    ctx: &BatchContext<'a>,
+) -> Result<(BatchContext<'a>, Vec<Effect>), FlowError> {
+    let report = plan_consistency(&ConsistencyInput {
+        events: &ctx.t8.events,
+        arcs: &ctx.t8.arcs,
+        characters: &ctx.t8.characters,
+        dangling: &ctx.t8.dangling,
+        window: (ctx.day_before, ctx.day_after),
+    });
+    let payload = serde_json::json!({
+        "day_before": ctx.day_before,
+        "day_after": ctx.day_after,
+        "window": [ctx.day_before, ctx.day_after],
+        "consistency": report,
+    });
+    let effect = batch_row_effect(
+        ctx,
+        SWEEP_CONSISTENCY_STEP,
+        "sim.bookkeeping_consistency",
+        payload,
+        Provenance::Simulated,
+        BOOKKEEPING_CONSISTENCY_STAGE,
+    )?;
+    Ok((ctx.clone(), vec![effect]))
+}
+
 /// Assemble the window-sweep pass (§2.2/§3.5): the named pure
 /// bookkeeping stages — deadlines/clocks (step 1), obligations (step
-/// 2), then the T7 pair propagation (step 3) + drift (step 4) — keyed
-/// on the window-scoped pass id. T9/T13 approvals
-/// would land as the sweep's LAST effect (`RequestApproval`,
+/// 2), the T7 pair propagation (step 3) + drift (step 4), then the T8
+/// pair-of-three resource drift (step 5) + plot review (step 6) +
+/// consistency (step 7) — keyed on the window-scoped pass id. T9/T13
+/// approvals would land as the sweep's LAST effect (`RequestApproval`,
 /// flow/effect.rs:29-36); a paused window returns the named Paused
 /// error exactly as tick.rs:546-548.
 pub fn window_sweep_pass<'a>() -> Pass<BatchContext<'a>> {
@@ -628,6 +804,18 @@ pub fn window_sweep_pass<'a>() -> Pass<BatchContext<'a>> {
             Stage {
                 name: BOOKKEEPING_DRIFT_STAGE,
                 run: sweep_drift_stage,
+            },
+            Stage {
+                name: BOOKKEEPING_RESOURCE_DRIFT_STAGE,
+                run: sweep_resource_drift_stage,
+            },
+            Stage {
+                name: BOOKKEEPING_PLOT_REVIEW_STAGE,
+                run: sweep_plot_review_stage,
+            },
+            Stage {
+                name: BOOKKEEPING_CONSISTENCY_STAGE,
+                run: sweep_consistency_stage,
             },
         ],
     }
@@ -1018,6 +1206,10 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
     // byte-identity). Driver-side, pre-pass: the window reflects the
     // committed log; this day's rows land at the barrier below.
     let t7 = bookkeeping_window_preloads(run.store, "day_unit", (day, day), &pass_id)?;
+    // T8 seam preloads (0010-T8 §4.1/§4.2): the SHARED T8 pre-read
+    // helper over the single simulated day `[day, day]` — the same
+    // helper the tick driver and the sweep use (B2 byte-identity).
+    let t8 = bookkeeping_t8_preloads(run.store, "day_unit", (day, day))?;
     let ctx = BatchContext {
         pass_id: pass_id.clone(),
         day_before,
@@ -1031,6 +1223,7 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
         player_agreed_events: protected,
         simulated_output: simulated_output.clone(),
         t7,
+        t8,
     };
     let mut dolt = DoltStoreExecutor::new(run.store);
     let mut executor = PipelineCommitExecutor::new(&mut dolt);
@@ -1099,17 +1292,18 @@ fn sweep_pass_id(start: i64, end: i64) -> String {
     format!("sim_sweep_d{start}_d{end}")
 }
 
-/// Re-run guard (§4.3, T7 extension 0010-T7 §3.6): true when ALL FOUR
-/// sweep rows of the window-scoped pass (T6 steps 1/2 + T7 steps 3/4)
-/// already exist — the sweep already ran for this window. A re-run
-/// would replay IDENTICAL upserts, which leave the dolt working tree
-/// clean and make the plain commit below fail ("nothing to commit,
-/// working tree clean" — proven empirically against doltlite); the
-/// guard turns a committed-window re-run into a no-op success,
-/// mirroring the day-unit resume-anchor philosophy. A PARTIAL failure
-/// (a row leaked into the working set before a failed barrier) is NOT
-/// guarded: the incomplete set re-runs, the upserts rewrite both rows,
-/// the commit sees the change and converges.
+/// Re-run guard (§4.3, T7 extension 0010-T7 §3.6 + T8 extension
+/// 0010-T8 §4.3): true when ALL SEVEN sweep rows of the window-scoped
+/// pass (T6 steps 1/2 + T7 steps 3/4 + T8 steps 5/6/7) already exist —
+/// the sweep already ran for this window. A re-run would replay
+/// IDENTICAL upserts, which leave the dolt working tree clean and make
+/// the plain commit below fail ("nothing to commit, working tree
+/// clean" — proven empirically against doltlite); the guard turns a
+/// committed-window re-run into a no-op success, mirroring the
+/// day-unit resume-anchor philosophy. A PARTIAL failure (a row leaked
+/// into the working set before a failed barrier) is NOT guarded: the
+/// incomplete set re-runs, the upserts rewrite both rows, the commit
+/// sees the change and converges.
 fn sweep_rows_committed(store: &Store, pass_id: &str) -> Result<bool, PipelineError> {
     let rows = store
         .query(
@@ -1124,7 +1318,10 @@ fn sweep_rows_committed(store: &Store, pass_id: &str) -> Result<bool, PipelineEr
     Ok(steps.contains(&(SWEEP_DEADLINES_STEP as i64))
         && steps.contains(&(SWEEP_OBLIGATIONS_STEP as i64))
         && steps.contains(&(SWEEP_PROPAGATION_STEP as i64))
-        && steps.contains(&(SWEEP_DRIFT_STEP as i64)))
+        && steps.contains(&(SWEEP_DRIFT_STEP as i64))
+        && steps.contains(&(SWEEP_RESOURCE_DRIFT_STEP as i64))
+        && steps.contains(&(SWEEP_PLOT_REVIEW_STEP as i64))
+        && steps.contains(&(SWEEP_CONSISTENCY_STEP as i64)))
 }
 
 /// The window-scoped bookkeeping preloads (§4.3; the
@@ -1138,6 +1335,12 @@ struct SweepPreloads {
     /// T7 seam preloads (0010-T7 §4.1/§4.3): the shared window
     /// pre-reads for the `[start, end]` sweep window.
     t7: BookkeepingWindowPreloads,
+    /// T8 seam preloads (0010-T8 §4.1/§4.3): the shared T8 pre-reads
+    /// (items/orgs/arcs/characters/events/dangling) for the
+    /// `[start, end]` sweep window — read by the SHARED
+    /// [`bookkeeping_t8_preloads`] helper (tick + day-unit drivers
+    /// share it verbatim — B2 byte-identity).
+    t8: BookkeepingT8Preloads,
 }
 
 /// Window-scoped bookkeeping preloads (§4.3 — the day-unit 3b block
@@ -1237,21 +1440,26 @@ fn window_bookkeeping_preloads(
         (start, end),
         &sweep_pass_id(start, end),
     )?;
+    // T8 seam preloads (0010-T8 §4.1/§4.3): the SHARED T8 pre-read
+    // helper over `[start, end]` — the same helper the tick and
+    // day-unit drivers use (B2 byte-identity).
+    let t8 = bookkeeping_t8_preloads(store, "window_sweep", (start, end))?;
     Ok(SweepPreloads {
         threads: bookkeeping_threads,
         increments: window_increments,
         chronicle_keys,
         player_agreed_events,
         t7,
+        t8,
     })
 }
 
-/// Run the window sweep once (§2.2/§3.5, 0010-T6 §4.3 + 0010-T7 §3.5):
-/// the FOUR named pure bookkeeping stages under the window-scoped pass
-/// id `sim_sweep_d<start>_d<end>`, each emitting ONE chronicle row
-/// (steps 1-4), then ONE plain commit. The sweep context is
-/// WINDOW-scoped: `day_before`/`day_after` carry the window bounds and
-/// the deadline statuses are computed against the WINDOW END. Zero
+/// Run the window sweep once (§2.2/§3.5, 0010-T6 §4.3, 0010-T7 §3.5,
+/// 0010-T8 §4.3): the SEVEN named pure bookkeeping stages under the
+/// window-scoped pass id `sim_sweep_d<start>_d<end>`, each emitting ONE
+/// chronicle row (steps 1-7), then ONE plain commit. The sweep context
+/// is WINDOW-scoped: `day_before`/`day_after` carry the window bounds
+/// and the deadline statuses are computed against the WINDOW END. Zero
 /// model calls — the stages are pure (AC4).
 fn run_window_sweep(
     store: &Store,
@@ -1284,6 +1492,7 @@ fn run_window_sweep(
         player_agreed_events: preloads.player_agreed_events,
         simulated_output: String::new(),
         t7: preloads.t7,
+        t8: preloads.t8,
     };
     // A fresh executor pair per pass run (the day-unit precedent): the
     // chronicle upserts ride the connection; the barrier below versions

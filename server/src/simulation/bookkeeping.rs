@@ -61,19 +61,32 @@
 //! `window_end` falling back to `day`; Event: the linked event's
 //! `scheduled_date`; `None` = no deadline) — the planner stays store-free.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use crate::arcs::{
+    Arc, ArcStatus, LinkedEventRef, dangling_report as arc_dangling_report, list_arcs,
+};
 use crate::beliefs::BeliefSubject;
+use crate::calendar::Date;
 use crate::campaign::sha256_hex;
+use crate::characters::{
+    CharacterRecord, dangling_report as character_dangling_report, list_characters,
+};
 use crate::chronicle::{RecordFilter, query};
 use crate::edges::{EdgeFilter, EdgeRecord, list_edges};
 use crate::flow::{Effect, FlowError};
-use crate::ids::EntityId;
+use crate::ids::{DanglingEntry, DanglingReport, EntityId};
+use crate::items::{CatalogItem, OwnedItem, list_catalog_items, list_owned_items};
+use crate::orgs::{Org, dangling_report as org_dangling_report, list_orgs};
 use crate::pipeline::PipelineError;
-use crate::store::Store;
-use crate::threads::{ClockView, DeadlineStatus, ObjectiveCondition, Thread, ThreadDeadline};
+use crate::store::{
+    EventRecord, Store, dangling_report as event_dangling_report, list_events_scheduled_between,
+};
+use crate::threads::{
+    ClockView, DeadlineStatus, ObjectiveCondition, Thread, ThreadDeadline, ThreadStatus,
+};
 use crate::visibility::Visibility;
 use doltlite::Value;
 
@@ -1030,6 +1043,929 @@ pub fn plan_drift(input: &DriftInput<'_>) -> DriftReport {
     }
 }
 
+// --- T8: resource drift, plot review, consistency checks -------------------------
+//
+// Design brief 0010-T8 (§3). SAME purity discipline as the T6/T7
+// planners above: no store access, no wall clock, no `Instant`/
+// `SystemTime` — the injected window bounds are the only "now"; every
+// input slice is sorted internally by a deterministic key; identical
+// input ⇒ byte-identical report (replay exactness).
+//
+// B1 — REPORT-ONLY: T8 emits ZERO domain writes. Unlike T7 (whose
+// reports materialize belief/edge_evolution INSERTS), the T8 reports
+// are pure report data: the seam materializes them as chronicle
+// REPORT rows (§3.6 payloads below); actual qty/relationship/plot
+// changes land when the GM disposes via the §7.2 flow (T9). The
+// safety valve is structural: the planners have NO write channel — no
+// thread/arc status write, no clock write, no qty mutation.
+
+/// §7.7 pass 5 — resource drift (design brief §3.1). STAGE name (the
+/// chronicle rtype is the single-dot `sim.bookkeeping_resource_drift`,
+/// §3.6 — the seam's concern).
+pub const BOOKKEEPING_RESOURCE_DRIFT_STAGE: &str = "bookkeeping.resource_drift";
+
+/// §7.7 pass 6 — plot-thread review (design brief §3.1). STAGE name
+/// (the chronicle rtype is the single-dot `sim.bookkeeping_plot_review`,
+/// §3.6 — the seam's concern).
+pub const BOOKKEEPING_PLOT_REVIEW_STAGE: &str = "bookkeeping.plot_review";
+
+/// World-consistency check (design brief §3.1; B9: an ADDITIONAL named
+/// stage — its outputs are §7.2-routed flags, not a bookkeeping
+/// adjustment pass). STAGE name (the chronicle rtype is the single-dot
+/// `sim.bookkeeping_consistency`, §3.6 — the seam's concern).
+pub const BOOKKEEPING_CONSISTENCY_STAGE: &str = "bookkeeping.consistency";
+
+// --- T8 resource drift vocabulary (design brief §3.3; B2/B3) ----------------------
+
+/// Resource-rule classification (§3.3.1/B2) — serde snake_case wire view.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleClass {
+    /// Consumed over time (negative per-day delta).
+    Consumption,
+    /// Produced/gained over time (positive per-day delta).
+    Production,
+    /// Perishable: spoils (negative per-day delta, distinct class).
+    Spoilage,
+    /// Degrades/goes missing (negative per-day delta).
+    Loss,
+    /// No rule applies: the item NEVER drifts (unknown/absent class —
+    /// the documented default; never guess, OQ-T8-2).
+    None,
+}
+
+/// One pinned resource rule (§3.3.1): the signed per-day delta + class.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResourceRule {
+    /// Signed per-day quantity delta (negative = drain).
+    pub per_day_delta: i64,
+    /// The rule's class.
+    pub rule_class: RuleClass,
+}
+
+/// The default rule: unknown/absent class ⇒ NO drift, never guess (B2).
+const RESOURCE_RULE_NONE: ResourceRule = ResourceRule {
+    per_day_delta: 0,
+    rule_class: RuleClass::None,
+};
+
+/// THE pinned rule table (B2/OQ-T8-2: code-owned built-ins — resclass is
+/// grammar-only with no registry, so the rules live in code;
+/// author-defined rules are the recorded limitation). Keys are bare
+/// class tokens in ONE token space: the resclass id's KIND segment
+/// (primary — §1.2 ids are 3-segment `domain.kind.slug`, so
+/// `resclass.food.bread` keys as `food`) or a free-text `category`
+/// value (fallback).
+///
+/// Lookup order (pinned, §3.3.1): `resclass_ref` Some ⇒ its kind
+/// segment is the ONLY key consulted (a miss is a miss — NO category
+/// fallback, since category is consulted "only when resclass_ref is
+/// None"); None ⇒ the category string is the key. Unknown/absent key ⇒
+/// [`RESOURCE_RULE_NONE`].
+const RESOURCE_RULE_TABLE: &[(&str, ResourceRule)] = &[
+    (
+        "perishable",
+        ResourceRule {
+            per_day_delta: -2,
+            rule_class: RuleClass::Spoilage,
+        },
+    ),
+    (
+        "food",
+        ResourceRule {
+            per_day_delta: -1,
+            rule_class: RuleClass::Consumption,
+        },
+    ),
+    (
+        "fuel",
+        ResourceRule {
+            per_day_delta: -1,
+            rule_class: RuleClass::Consumption,
+        },
+    ),
+    (
+        "raw_material",
+        ResourceRule {
+            per_day_delta: 1,
+            rule_class: RuleClass::Production,
+        },
+    ),
+    (
+        "tool",
+        ResourceRule {
+            per_day_delta: -1,
+            rule_class: RuleClass::Loss,
+        },
+    ),
+];
+
+/// The pinned pure rule lookup (§3.3.1/B2). PURE — no store, no clock;
+/// testable in isolation (test plan item 5).
+pub fn resource_rule(resclass_ref: Option<&EntityId>, category: &str) -> ResourceRule {
+    let key = match resclass_ref {
+        Some(id) => id.kind(),
+        None => category,
+    };
+    RESOURCE_RULE_TABLE
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map_or(RESOURCE_RULE_NONE, |(_, rule)| *rule)
+}
+
+/// The driver-preloaded inputs for [`plan_resource_drift`] (§3.2).
+#[derive(Debug)]
+pub struct ResourceDriftInput<'a> {
+    /// Owned inventory rows (items DAL read).
+    pub owned_items: &'a [OwnedItem],
+    /// The catalog — the resclass_ref/category rule source (by
+    /// `catalog_ref`/`item_ref`).
+    pub catalog: &'a [CatalogItem],
+    /// Org rows — `cohesion_inputs.stock` supplies the org-stock side.
+    pub orgs: &'a [Org],
+    /// The window bounds `(day_before, day_after)`. `days_in_window` is
+    /// derived deterministically (CODER PIN, §3.3: the half-open
+    /// `(day_before, day_after]` count = `day_after - day_before`, T6's
+    /// obligations "Due" convention `day_before < day <= day_after`; no
+    /// wall clock). PRECONDITION: `day_after >= day_before` — the
+    /// driver guarantees it (a negative span would invert projections;
+    /// a zero span yields zero-delta items; "never clamped" stays the
+    /// pinned rule — 0010-T8 review NIT).
+    pub window: (i64, i64),
+}
+
+/// One drift item's origin discriminator (§3.3.3, serde-tagged).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "origin", rename_all = "snake_case")]
+pub enum ResourceDriftOrigin {
+    /// An `item_owned` record.
+    Owned {
+        /// The owned record id (string form).
+        owned_id: String,
+        /// The owning character/org id (string form).
+        owner_id: String,
+    },
+    /// An org `cohesion_inputs.stock` entry.
+    OrgStock {
+        /// The org id (string form).
+        org_id: String,
+    },
+}
+
+/// One projected drift record (§3.3.2/§3.3.3).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ResourceDriftItem {
+    /// The origin (owned record vs org stock).
+    pub origin: ResourceDriftOrigin,
+    /// The catalog item ref (string form).
+    pub catalog_ref: String,
+    /// The resolved resclass ref (string form; None = unset).
+    pub resclass_ref: Option<String>,
+    /// The pinned rule's class.
+    pub rule_class: RuleClass,
+    /// The pinned rule's per-day delta.
+    pub per_day_delta: i64,
+    /// The derived window day count (see [`ResourceDriftInput::window`]).
+    pub days_in_window: i64,
+    /// `per_day_delta * days_in_window` (honest — never clamped).
+    pub projected_delta: i64,
+    /// Current qty + projected_delta. MAY go negative — reported
+    /// honestly, never clamped (the GM sees the shortfall; T6's
+    /// honest-`filled` precedent).
+    pub projected_qty: i64,
+    /// The location anchor (string form) — owned items only (org stock
+    /// carries no location); None when unset.
+    pub scope_ref: Option<String>,
+}
+
+/// The output of [`plan_resource_drift`] (§3.3.4). ZERO domain writes
+/// (B1): the qty columns are untouched — this report IS the output.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ResourceDriftReport {
+    /// Drift items sorted by (origin id, catalog ref) — deterministic.
+    pub items: Vec<ResourceDriftItem>,
+    /// The number of drift items emitted.
+    pub drift_count: usize,
+    /// Evaluated inventory entries with NO drift (unknown/absent rule
+    /// or unresolved catalog ref). PINNED diagnostic reading:
+    /// `drift_count + none_count` = total evaluated entries (owned rows
+    /// + stock entries).
+    pub none_count: usize,
+}
+
+/// The origin's sort key (owned record id vs org id — string compare;
+/// the domains never collide, §1.2 prefixes).
+fn origin_sort_key(origin: &ResourceDriftOrigin) -> &str {
+    match origin {
+        ResourceDriftOrigin::Owned { owned_id, .. } => owned_id,
+        ResourceDriftOrigin::OrgStock { org_id } => org_id,
+    }
+}
+
+/// One catalog entry lookup (shared by both drift sides).
+fn catalog_entry<'a>(catalog: &'a [CatalogItem], id: &EntityId) -> Option<&'a CatalogItem> {
+    catalog.iter().find(|entry| entry.catalog_id == *id)
+}
+
+/// §7.7 pass 5 — the resource-drift planner (§3.3; B1/B2/B3). PURE:
+/// zero domain writes (B1 — the report IS the output; adjustments are
+/// GM-disposed via §7.2/T9, never auto-applied). Deterministic:
+/// input-order-independent (both sides sorted by id), no clock, no RNG.
+pub fn plan_resource_drift(input: &ResourceDriftInput<'_>) -> ResourceDriftReport {
+    let (day_before, day_after) = input.window;
+    // Precondition (documented on the field): a negative span would
+    // invert projections and a zero span yields zero-delta items.
+    debug_assert!(
+        day_after >= day_before,
+        "window precondition: day_after >= day_before"
+    );
+    let days_in_window = day_after - day_before;
+    let mut items: Vec<ResourceDriftItem> = Vec::new();
+    let mut evaluated: usize = 0;
+
+    // Owned inventory — sorted by owned id (input-order independence).
+    let mut owned: Vec<&OwnedItem> = input.owned_items.iter().collect();
+    owned.sort_by(|a, b| a.owned_id.as_str().cmp(b.owned_id.as_str()));
+    for item in owned {
+        evaluated += 1;
+        let Some(entry) = catalog_entry(input.catalog, &item.catalog_ref) else {
+            continue; // unresolved catalog ref ⇒ no rule ⇒ no item
+        };
+        let rule = resource_rule(entry.resclass_ref.as_ref(), &entry.category);
+        if rule.rule_class == RuleClass::None {
+            continue; // §3.3.2: None-class items emit NOTHING
+        }
+        let projected_delta = rule.per_day_delta * days_in_window;
+        items.push(ResourceDriftItem {
+            origin: ResourceDriftOrigin::Owned {
+                owned_id: item.owned_id.as_str().to_owned(),
+                owner_id: item.owner_id.as_str().to_owned(),
+            },
+            catalog_ref: item.catalog_ref.as_str().to_owned(),
+            resclass_ref: entry.resclass_ref.as_ref().map(|r| r.as_str().to_owned()),
+            rule_class: rule.rule_class,
+            per_day_delta: rule.per_day_delta,
+            days_in_window,
+            projected_delta,
+            projected_qty: item.qty + projected_delta,
+            scope_ref: item.scope_ref.as_ref().map(|s| s.as_str().to_owned()),
+        });
+    }
+
+    // Org stock — orgs sorted by id; stock entries in stored order.
+    let mut orgs: Vec<&Org> = input.orgs.iter().collect();
+    orgs.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    for org in orgs {
+        for stock in &org.cohesion_inputs.stock {
+            evaluated += 1;
+            let Some(entry) = catalog_entry(input.catalog, &stock.item_ref) else {
+                continue;
+            };
+            let rule = resource_rule(entry.resclass_ref.as_ref(), &entry.category);
+            if rule.rule_class == RuleClass::None {
+                continue;
+            }
+            let projected_delta = rule.per_day_delta * days_in_window;
+            items.push(ResourceDriftItem {
+                origin: ResourceDriftOrigin::OrgStock {
+                    org_id: org.id.as_str().to_owned(),
+                },
+                catalog_ref: stock.item_ref.as_str().to_owned(),
+                resclass_ref: entry.resclass_ref.as_ref().map(|r| r.as_str().to_owned()),
+                rule_class: rule.rule_class,
+                per_day_delta: rule.per_day_delta,
+                days_in_window,
+                projected_delta,
+                projected_qty: stock.qty + projected_delta,
+                scope_ref: None, // org stock carries no location (§3.3.3)
+            });
+        }
+    }
+
+    // Deterministic order: (origin id, catalog ref) (§3.3.4).
+    items.sort_by(|a, b| {
+        (origin_sort_key(&a.origin), a.catalog_ref.as_str())
+            .cmp(&(origin_sort_key(&b.origin), b.catalog_ref.as_str()))
+    });
+
+    let drift_count = items.len();
+    ResourceDriftReport {
+        items,
+        drift_count,
+        none_count: evaluated.saturating_sub(drift_count),
+    }
+}
+
+// --- T8 plot-review vocabulary (design brief §3.4; B4) -----------------------------
+
+/// The window-activity input (§3.2/§4.1; OQ-T8-6): the driver's
+/// deterministic derivation of what the window touched. Pure data — the
+/// planner consumes it, never derives it.
+#[derive(Debug, Default)]
+pub struct WindowActivity {
+    /// Scope-instance ids named by the window's chronicle records
+    /// (string form — T7's `WindowChronicleRecord` scopes).
+    pub record_scopes: BTreeSet<String>,
+    /// Event ids active in the window.
+    pub event_ids: BTreeSet<EntityId>,
+    /// Char/org ids named by window activity (the driver's pinned
+    /// derivation — §4.1/OQ-T8-6).
+    pub participants: BTreeSet<EntityId>,
+}
+
+/// The CLOSED assessment kind enum (§3.4/B4): proposals/flags ONLY —
+/// there is NO "Resolved" kind (resolution is T9/GM territory; the
+/// safety valve is structural: the planner has no write channel).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlotAssessmentKind {
+    /// Propose advancing/resolving the subject (the proposal SAYS
+    /// advance; nothing is resolved here).
+    AdvanceProposal,
+    /// Flag: the subject appears stalled.
+    StallFlag,
+    /// Propose waking a stalled subject whose people show window
+    /// activity.
+    WakeProposal,
+    /// Flag: T6 deferred a `Pred` verification — the
+    /// `CompletionBlockedUnverifiable` items surfaced GM-visible until
+    /// T9 (evidence = T6's `Pred` condition Display forms).
+    PredBlockedFlag,
+}
+
+impl PlotAssessmentKind {
+    /// The snake_case token (deterministic sort key — §3.4.6).
+    fn token(self) -> &'static str {
+        match self {
+            Self::AdvanceProposal => "advance_proposal",
+            Self::StallFlag => "stall_flag",
+            Self::WakeProposal => "wake_proposal",
+            Self::PredBlockedFlag => "pred_blocked_flag",
+        }
+    }
+}
+
+/// The subject discriminator (thread vs arc — the two plot subjects).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlotSubjectKind {
+    /// A plot thread (T6 `ThreadState`'s thread).
+    Thread,
+    /// A plot arc (arcs DAL record).
+    Arc,
+}
+
+/// One plot assessment item (§3.4).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PlotAssessmentItem {
+    /// Thread vs arc.
+    pub subject_kind: PlotSubjectKind,
+    /// The subject's id (string form).
+    pub subject_id: String,
+    /// The CLOSED kind (proposal/flag — never a resolution).
+    pub kind: PlotAssessmentKind,
+    /// `pc ∈ subject participants` ⇒ true (T9 routes these through
+    /// confirmation; T8 never resolves).
+    pub player_adjacent: bool,
+    /// Deterministic evidence tokens (thread rules carry the T6 item's
+    /// evidence; arc rules and no-evidence flags carry none).
+    pub evidence: Vec<String>,
+}
+
+/// The driver-preloaded inputs for [`plan_plot_review`] (§3.2).
+#[derive(Debug)]
+pub struct PlotReviewInput<'a> {
+    /// The T6 deadlines/clocks report for the SAME preloads (B4: pass
+    /// the driver's existing values — no re-derivation).
+    pub deadline_report: &'a DeadlineClockReport,
+    /// The T6 obligations report (same single-source rule, B4).
+    pub obligation_report: &'a ObligationReport,
+    /// The thread states (T6 type — status/participants source).
+    pub threads: &'a [ThreadState],
+    /// The arc records (arcs DAL read).
+    pub arcs: &'a [Arc],
+    /// The window's activity (the driver's pinned derivation, OQ-T8-6).
+    pub window_activity: &'a WindowActivity,
+    /// The player character id (player-adjacency marker).
+    pub pc: &'a EntityId,
+    /// The window bounds `(day_before, day_after)`. CODER-PINNED
+    /// ADDITION to the §3.2 sketch: only `day_after` is consumed — arc
+    /// rule 5's `scheduled_date <= day_after` bound. The tuple shape
+    /// matches the sibling T8 inputs (the driver builds all three from
+    /// the same window).
+    pub window: (i64, i64),
+    /// The event records — CODER-PINNED ADDITION to the §3.2 sketch:
+    /// arc rule 5 needs each linked event's `scheduled_date`. The
+    /// driver reuses the SAME events preload consistency consumes
+    /// (§4.1) — no extra store read.
+    pub events: &'a [EventRecord],
+}
+
+/// The output of [`plan_plot_review`] (§3.4). ZERO mutations: no
+/// thread/arc status writes, no clock writes — the safety valve is
+/// structural (the planner has no write channel at all).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PlotReviewReport {
+    /// Assessments sorted by (subject id, kind token); deduped to one
+    /// item per (subject, kind) (§3.4.6) — byte-identical replays.
+    pub assessments: Vec<PlotAssessmentItem>,
+    /// AdvanceProposal count.
+    pub advance_count: usize,
+    /// StallFlag count.
+    pub stall_count: usize,
+    /// WakeProposal count.
+    pub wake_count: usize,
+    /// PredBlockedFlag count.
+    pub pred_blocked_count: usize,
+}
+
+/// §3.4 window-relevance helper (pinned, deterministic): an arc is
+/// window-relevant iff any `LinkedEventRef::Event` id ∈
+/// `event_ids` OR its `scope_anchor` ∈ `record_scopes` OR any
+/// participant ∈ `participants`.
+fn arc_window_relevant(arc: &Arc, activity: &WindowActivity) -> bool {
+    arc.linked_events
+        .iter()
+        .any(|link| matches!(link, LinkedEventRef::Event(id) if activity.event_ids.contains(id)))
+        || arc
+            .scope_anchor
+            .as_ref()
+            .is_some_and(|scope| activity.record_scopes.contains(scope.as_str()))
+        || arc
+            .participants
+            .iter()
+            .any(|p| activity.participants.contains(p))
+}
+
+/// §3.4 thread-activity helper (CODER-PINNED source, OQ-T8-6): a
+/// thread is active iff any of its PARTICIPANTS ∈ window participants.
+/// Pinned because [`Thread`]/[`ThreadState`] carry NO scope anchor —
+/// the §3.2 "scope if present" alternative is unavailable, so the
+/// participant check is the only derivable signal. `giver` is
+/// deliberately NOT counted (the brief scopes activity to `participants`).
+fn thread_active(thread: &Thread, activity: &WindowActivity) -> bool {
+    thread
+        .participants
+        .iter()
+        .any(|p| activity.participants.contains(p))
+}
+
+/// Push one assessment item (helper — keeps the rule bodies tight).
+fn push_assessment(
+    items: &mut Vec<PlotAssessmentItem>,
+    subject_kind: PlotSubjectKind,
+    subject_id: &str,
+    kind: PlotAssessmentKind,
+    player_adjacent: bool,
+    evidence: Vec<String>,
+) {
+    items.push(PlotAssessmentItem {
+        subject_kind,
+        subject_id: subject_id.to_owned(),
+        kind,
+        player_adjacent,
+        evidence,
+    });
+}
+
+/// §3.4 thread-level rules — the T6 reports are the SINGLE SOURCE of
+/// truth (B4: clock deltas from the passes above; no re-derivation).
+fn thread_assessments(input: &PlotReviewInput<'_>, items: &mut Vec<PlotAssessmentItem>) {
+    let thread_by_id: BTreeMap<&str, &ThreadState> = input
+        .threads
+        .iter()
+        .map(|state| (state.thread.id.as_str(), state))
+        .collect();
+    let adjacent = |state: &ThreadState| state.thread.participants.iter().any(|p| p == input.pc);
+
+    for item in &input.deadline_report.items {
+        let Some(state) = thread_by_id.get(item.thread.as_str()) else {
+            continue; // item thread not in the preload set — skip
+        };
+        match item.kind {
+            // Rule 1: completion ∧ Open ⇒ AdvanceProposal — the "thread
+            // resolution appears as proposal only" AC: the proposal SAYS
+            // advance/resolve; nothing is resolved here.
+            DeadlineClockItemKind::Completion if state.thread.status == ThreadStatus::Open => {
+                push_assessment(
+                    items,
+                    PlotSubjectKind::Thread,
+                    item.thread.as_str(),
+                    PlotAssessmentKind::AdvanceProposal,
+                    adjacent(state),
+                    item.evidence.clone(),
+                );
+            }
+            // Rule 3 (deadline side): unverifiable completions surface
+            // GM-visible (T6 deferred Pred verification "until T8/T9");
+            // evidence = T6's `Pred` condition Display forms.
+            DeadlineClockItemKind::CompletionBlockedUnverifiable => {
+                push_assessment(
+                    items,
+                    PlotSubjectKind::Thread,
+                    item.thread.as_str(),
+                    PlotAssessmentKind::PredBlockedFlag,
+                    adjacent(state),
+                    item.evidence.clone(),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    for item in &input.obligation_report.items {
+        let Some(state) = thread_by_id.get(item.thread.as_str()) else {
+            continue;
+        };
+        match item.kind {
+            // Rule 2: Unmet ⇒ WakeProposal when the thread's people show
+            // window activity (stalled-but-active: wake it), else
+            // StallFlag.
+            ObligationItemKind::Unmet => {
+                let kind = if thread_active(&state.thread, input.window_activity) {
+                    PlotAssessmentKind::WakeProposal
+                } else {
+                    PlotAssessmentKind::StallFlag
+                };
+                push_assessment(
+                    items,
+                    PlotSubjectKind::Thread,
+                    item.thread.as_str(),
+                    kind,
+                    adjacent(state),
+                    item.evidence.clone(),
+                );
+            }
+            // Rule 3 (obligation side) — same Pred-deferral surfacing.
+            ObligationItemKind::CompletionBlockedUnverifiable => {
+                push_assessment(
+                    items,
+                    PlotSubjectKind::Thread,
+                    item.thread.as_str(),
+                    PlotAssessmentKind::PredBlockedFlag,
+                    adjacent(state),
+                    item.evidence.clone(),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// §3.4 arc-level rules (arcs have NO clocks — status + links + window
+/// only).
+fn arc_assessments(input: &PlotReviewInput<'_>, items: &mut Vec<PlotAssessmentItem>) {
+    let mut arcs: Vec<&Arc> = input.arcs.iter().collect();
+    arcs.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    let (_, day_after) = input.window;
+    for arc in arcs {
+        if arc.status != ArcStatus::Active {
+            continue; // only Active arcs are assessed (§3.4.4/§3.4.5)
+        }
+        let adjacent = arc.participants.iter().any(|p| p == input.pc);
+        if !arc_window_relevant(arc, input.window_activity) {
+            // Rule 4: Active ∧ no window activity ⇒ stalled.
+            push_assessment(
+                items,
+                PlotSubjectKind::Arc,
+                arc.id.as_str(),
+                PlotAssessmentKind::StallFlag,
+                adjacent,
+                Vec::new(),
+            );
+            continue;
+        }
+        // Rule 5: ≥1 Event link ∧ ALL have `scheduled_date <= day_after`
+        // ⇒ the linked events have played out — propose advancing the
+        // arc. Arcs with NO Event links produce NO arc-level item (no
+        // signal — documented, §3.4.5; Chronicle links carry no date and
+        // are ignored). An Event link missing from the events preload is
+        // treated as not-played-out (conservative).
+        let event_links: Vec<&EntityId> = arc
+            .linked_events
+            .iter()
+            .filter_map(|link| match link {
+                LinkedEventRef::Event(id) => Some(id),
+                LinkedEventRef::Chronicle { .. } => None,
+            })
+            .collect();
+        if event_links.is_empty() {
+            continue;
+        }
+        let all_played_out = event_links.iter().all(|id| {
+            input
+                .events
+                .iter()
+                .find(|event| event.event_id == **id)
+                .is_some_and(|event| event.scheduled_date.day_number() <= day_after)
+        });
+        if all_played_out {
+            push_assessment(
+                items,
+                PlotSubjectKind::Arc,
+                arc.id.as_str(),
+                PlotAssessmentKind::AdvanceProposal,
+                adjacent,
+                Vec::new(),
+            );
+        }
+    }
+}
+
+/// §7.7 pass 6 — the plot-thread review planner (§3.4/B4). PURE +
+/// proposals-only: consumes the T6 reports (single source of truth) +
+/// arc status/links/window activity; emits a CLOSED kind vocabulary
+/// (no "Resolved" kind exists — the safety valve is structural: the
+/// planner has no write channel at all).
+pub fn plan_plot_review(input: &PlotReviewInput<'_>) -> PlotReviewReport {
+    let mut items: Vec<PlotAssessmentItem> = Vec::new();
+    thread_assessments(input, &mut items);
+    arc_assessments(input, &mut items);
+
+    // §3.4.6: sort by (subject id, kind token) + dedupe one item per
+    // (subject, kind) — byte-identical replays. `sort_by` is stable, so
+    // equal-key items keep generation order (thread rules before arc
+    // rules); `retain` keeps the FIRST in that deterministic order.
+    items.sort_by(|a, b| {
+        (a.subject_id.as_str(), a.kind.token()).cmp(&(b.subject_id.as_str(), b.kind.token()))
+    });
+    let mut seen: BTreeSet<(String, PlotSubjectKind, PlotAssessmentKind)> = BTreeSet::new();
+    items.retain(|item| seen.insert((item.subject_id.clone(), item.subject_kind, item.kind)));
+
+    let advance_count = items
+        .iter()
+        .filter(|item| item.kind == PlotAssessmentKind::AdvanceProposal)
+        .count();
+    let stall_count = items
+        .iter()
+        .filter(|item| item.kind == PlotAssessmentKind::StallFlag)
+        .count();
+    let wake_count = items
+        .iter()
+        .filter(|item| item.kind == PlotAssessmentKind::WakeProposal)
+        .count();
+    let pred_blocked_count = items
+        .iter()
+        .filter(|item| item.kind == PlotAssessmentKind::PredBlockedFlag)
+        .count();
+    PlotReviewReport {
+        assessments: items,
+        advance_count,
+        stall_count,
+        wake_count,
+        pred_blocked_count,
+    }
+}
+
+// --- T8 consistency vocabulary (design brief §3.5; B5/B6/B7) -----------------------
+
+/// The CLOSED consistency kind enum (§3.5): GM-visible flags routed as
+/// INPUTS to the §7.2 flow (T9 implements; T8 raises) — never
+/// auto-applied, never auto-resolved.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsistencyKind {
+    /// A dead character (B5 token) participates in an event via an arc
+    /// (primary join) or is located at the event's scope anchor
+    /// (secondary join) — B6.
+    DeadNpcAtEvent,
+    /// An unresolved id from the §1.2 dangling report (B7 — broken
+    /// scope assumptions; T8 SURFACES the report, never re-derives it).
+    DanglingRef,
+    /// Two distinct events share `scheduled_date` AND `scope_anchor` —
+    /// the NARROW deterministic conflict rule (OQ-T8-5: EventRecord has
+    /// no participant/overlap fields; over-flagging is safe).
+    DateScopeConflict,
+}
+
+impl ConsistencyKind {
+    /// The snake_case token (deterministic sort key — §3.5.4).
+    fn token(self) -> &'static str {
+        match self {
+            Self::DeadNpcAtEvent => "dead_npc_at_event",
+            Self::DanglingRef => "dangling_ref",
+            Self::DateScopeConflict => "date_scope_conflict",
+        }
+    }
+}
+
+/// One consistency flag (§3.5).
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ConsistencyFlag {
+    /// The CLOSED kind.
+    pub kind: ConsistencyKind,
+    /// The subject ids (string form; shape per kind —
+    /// DeadNpcAtEvent: [character, event] (the dedupe pair; arc ids ride
+    /// in evidence); DanglingRef: [ref]; DateScopeConflict: the
+    /// conflicting event ids).
+    pub subjects: Vec<String>,
+    /// Deterministic evidence tokens (join routes `arc_join:<arc>` /
+    /// `location_join`; dangling status tokens; conflict dates).
+    pub evidence: Vec<String>,
+    /// Human-readable GM-facing message (static per kind).
+    pub message: String,
+}
+
+/// The driver-preloaded inputs for [`plan_consistency`] (§3.2).
+#[derive(Debug)]
+pub struct ConsistencyInput<'a> {
+    /// The event set — PINNED relevance horizon (§3.5.1/OQ): the
+    /// planner treats ALL events in the set as relevant; the DRIVER
+    /// scopes the preload to window+upcoming (the lean the brief pins).
+    pub events: &'a [EventRecord],
+    /// The arc records (the dead-NPC arc join's source).
+    pub arcs: &'a [Arc],
+    /// The character records (B5 death token + B6 location join).
+    pub characters: &'a [CharacterRecord],
+    /// The §1.2 dangling report (the exported `dangling_report` fns'
+    /// merged output — the driver pins the merge, §4.1).
+    pub dangling: &'a DanglingReport,
+    /// The window bounds `(day_before, day_after)` — carried for the
+    /// seam row payload + future narrowing (the pinned horizon above
+    /// consumes the whole event set as-is).
+    pub window: (i64, i64),
+}
+
+/// The output of [`plan_consistency`] (§3.5.4). ZERO mutations.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ConsistencyReport {
+    /// Flags sorted by (kind token, subject ids) — byte-identical
+    /// replays.
+    pub flags: Vec<ConsistencyFlag>,
+    /// DeadNpcAtEvent flag count.
+    pub dead_npc_count: usize,
+    /// DanglingRef flag count.
+    pub dangling_count: usize,
+    /// DateScopeConflict flag count.
+    pub conflict_count: usize,
+}
+
+/// B5 death token (pinned convention, OQ-T8-4): a character is dead iff
+/// `status_flags` contains the exact string `"dead"` (case-sensitive).
+/// Retirement is a SEPARATE lifecycle concept ≠ death — not treated
+/// here.
+fn is_dead(character: &CharacterRecord) -> bool {
+    character
+        .status_flags
+        .as_ref()
+        .is_some_and(|flags| flags.iter().any(|flag| flag == "dead"))
+}
+
+/// §3.5.1 — DeadNpcAtEvent: arc join (PRIMARY) + location join
+/// (SECONDARY), deduped by (character, event) — one flag per pair
+/// regardless of which join(s) fired; the join routes ride in evidence
+/// (`arc_join:<arc>` / `location_join`, sorted+deduped).
+fn dead_npc_flags(input: &ConsistencyInput<'_>, flags: &mut Vec<ConsistencyFlag>) {
+    let mut routes: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+
+    // Arc join (primary): per arc, per Event link, per participant —
+    // dead participant ∧ event present in the set ⇒ route.
+    let mut arcs: Vec<&Arc> = input.arcs.iter().collect();
+    arcs.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    for arc in arcs {
+        for link in &arc.linked_events {
+            let LinkedEventRef::Event(event_id) = link else {
+                continue; // Chronicle links carry no event record to join
+            };
+            if !input.events.iter().any(|event| event.event_id == *event_id) {
+                continue; // event not in the (window+upcoming) set
+            }
+            let mut participants: Vec<&EntityId> = arc.participants.iter().collect();
+            participants.sort();
+            for participant in participants {
+                let Some(character) = input.characters.iter().find(|c| &c.id == participant) else {
+                    continue; // unknown participant — death unverifiable
+                };
+                if !is_dead(character) {
+                    continue;
+                }
+                routes
+                    .entry((
+                        participant.as_str().to_owned(),
+                        event_id.as_str().to_owned(),
+                    ))
+                    .or_default()
+                    .insert(format!("arc_join:{}", arc.id.as_str()));
+            }
+        }
+    }
+
+    // Location join (secondary): dead character whose `location` equals
+    // an event's `scope_anchor` ⇒ route.
+    let mut characters: Vec<&CharacterRecord> = input.characters.iter().collect();
+    characters.sort_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+    let mut events: Vec<&EventRecord> = input.events.iter().collect();
+    events.sort_by(|a, b| a.event_id.as_str().cmp(b.event_id.as_str()));
+    for character in characters {
+        if !is_dead(character) {
+            continue;
+        }
+        let Some(location) = character.location.as_ref() else {
+            continue;
+        };
+        for event in &events {
+            if event.scope_anchor == *location {
+                routes
+                    .entry((
+                        character.id.as_str().to_owned(),
+                        event.event_id.as_str().to_owned(),
+                    ))
+                    .or_default()
+                    .insert("location_join".to_owned());
+            }
+        }
+    }
+
+    for ((character, event), evidence) in routes {
+        flags.push(ConsistencyFlag {
+            kind: ConsistencyKind::DeadNpcAtEvent,
+            subjects: vec![character, event],
+            evidence: evidence.into_iter().collect(), // BTreeSet ⇒ sorted
+            message: "dead character at event".to_owned(),
+        });
+    }
+}
+
+/// §3.5.2 — DanglingRef: surface every entry of the preloaded §1.2
+/// dangling report (T8's job is to SURFACE it in the window's report,
+/// not to re-derive it — the merged report is the driver's concern,
+/// §4.1).
+fn dangling_flags(input: &ConsistencyInput<'_>, flags: &mut Vec<ConsistencyFlag>) {
+    for entry in &input.dangling.entries {
+        flags.push(ConsistencyFlag {
+            kind: ConsistencyKind::DanglingRef,
+            subjects: vec![entry.id.as_str().to_owned()],
+            evidence: vec![entry.status.to_string()],
+            message: "unresolved id reference".to_owned(),
+        });
+    }
+}
+
+/// §3.5.3 — DateScopeConflict: the NARROW rule (OQ-T8-5): distinct
+/// events sharing `scheduled_date` AND `scope_anchor`. One flag per
+/// conflicting GROUP (subjects = the group's distinct event ids,
+/// sorted; the canonical two-event case yields exactly [E1, E2]; a
+/// larger sharing group yields ONE flag listing it — documented
+/// generalization, over-flagging safe).
+fn date_scope_flags(input: &ConsistencyInput<'_>, flags: &mut Vec<ConsistencyFlag>) {
+    let mut groups: BTreeMap<(i64, String), BTreeSet<String>> = BTreeMap::new();
+    let mut events: Vec<&EventRecord> = input.events.iter().collect();
+    events.sort_by(|a, b| a.event_id.as_str().cmp(b.event_id.as_str()));
+    for event in events {
+        groups
+            .entry((
+                event.scheduled_date.day_number(),
+                event.scope_anchor.as_str().to_owned(),
+            ))
+            .or_default()
+            .insert(event.event_id.as_str().to_owned());
+    }
+    for ((day, _scope), event_ids) in groups {
+        if event_ids.len() < 2 {
+            continue;
+        }
+        flags.push(ConsistencyFlag {
+            kind: ConsistencyKind::DateScopeConflict,
+            subjects: event_ids.into_iter().collect(), // BTreeSet ⇒ sorted
+            evidence: vec![day.to_string()],
+            message: "conflicting events on one date".to_owned(),
+        });
+    }
+}
+
+/// The additional named stage — the world-consistency checker
+/// (§3.5/B6/B7/B9: NOT a bookkeeping adjustment pass — its outputs are
+/// §7.2-routed GM flags). PURE: raises flags (inputs to the §7.2 flow,
+/// T9 implements; T8 raises) — never auto-applies, never mutates.
+pub fn plan_consistency(input: &ConsistencyInput<'_>) -> ConsistencyReport {
+    let mut flags: Vec<ConsistencyFlag> = Vec::new();
+    dead_npc_flags(input, &mut flags);
+    dangling_flags(input, &mut flags);
+    date_scope_flags(input, &mut flags);
+
+    // §3.5.4: sort by (kind token, subject ids) — byte-identical replays.
+    flags.sort_by(|a, b| (a.kind.token(), &a.subjects).cmp(&(b.kind.token(), &b.subjects)));
+
+    let dead_npc_count = flags
+        .iter()
+        .filter(|flag| flag.kind == ConsistencyKind::DeadNpcAtEvent)
+        .count();
+    let dangling_count = flags
+        .iter()
+        .filter(|flag| flag.kind == ConsistencyKind::DanglingRef)
+        .count();
+    let conflict_count = flags
+        .iter()
+        .filter(|flag| flag.kind == ConsistencyKind::DateScopeConflict)
+        .count();
+    ConsistencyReport {
+        flags,
+        dead_npc_count,
+        dangling_count,
+        conflict_count,
+    }
+}
+
 // --- driver pre-read: the shared effective-deadline-day derivation
 // (0010-T6 review fix 2) ---------------------------------------------------------
 //
@@ -1317,4 +2253,247 @@ pub fn drift_insert_effects(report: &DriftReport) -> Vec<Effect> {
             }))
         })
         .collect()
+}
+
+// --- T8 seam: shared driver pre-reads (0010-T8 §4.1) -------------------------
+//
+// Same purity-line rationale as the T7 window pre-reads above: the T8
+// inputs (resource/plot/consistency) are driver-side pre-reads, shared
+// VERBATIM by the tick driver and the window sweep (one shared helper
+// set is preferred over duplicated copies — drift between them would
+// break the B2 byte-identity of the two `sim.day_start` folds). The
+// T8 stages emit REPORT ROWS ONLY (B1: zero domain writes — the
+// planned deltas/assessments/flags are §7.2-routed INPUTS, never
+// auto-applied; T9/GM disposition owns the writes).
+
+/// The T8 event-relevance horizon (§3.5.1/OQ + §4.1): the consistency
+/// event preload spans `[window.0, window.1 + T8_EVENT_HORIZON_DAYS]`
+/// — window+upcoming (the lean the brief pins: [`plan_consistency`]
+/// treats ALL events in the input set as relevant; the DRIVER scopes
+/// the set). Mirrors the tick's `FLAG_HORIZON` (tick.rs reconcile
+/// future window) so the two horizons stay in lockstep. Deterministic
+/// (pure day arithmetic — no wall clock).
+const T8_EVENT_HORIZON_DAYS: i64 = 7;
+
+/// Everything the T8 seam stages need for ONE bookkeeping window
+/// (§4.1): the resource side (owned inventory + catalog + orgs), the
+/// plot side (arcs + characters), and the consistency side (events
+/// over the window+upcoming horizon + the MERGED dangling report) —
+/// read driver-side by the SHARED [`bookkeeping_t8_preloads`] helper.
+#[derive(Clone)]
+pub struct BookkeepingT8Preloads {
+    /// `item_owned` rows (DAL order: by owned id — deterministic).
+    pub owned_items: Vec<OwnedItem>,
+    /// `item_catalog` rows (the resclass_ref/category rule source).
+    pub catalog: Vec<CatalogItem>,
+    /// `orgs` rows (GM view — `cohesion_inputs.stock` supplies the
+    /// org-stock side of the drift report).
+    pub orgs: Vec<Org>,
+    /// `arcs` rows (GM view — the plot review + consistency source).
+    pub arcs: Vec<Arc>,
+    /// `characters` rows (all provenances, GM view — the death-token +
+    /// location joins' source).
+    pub characters: Vec<CharacterRecord>,
+    /// Events scheduled in `[window.0, window.1 + T8_EVENT_HORIZON_DAYS]`
+    /// (the pinned relevance horizon — see the const doc).
+    pub events: Vec<EventRecord>,
+    /// The MERGED dangling report (the §4.1 pinned merge — see
+    /// [`merge_dangling_reports`]).
+    pub dangling: DanglingReport,
+}
+
+/// Pre-read one bookkeeping window's T8 inputs (§4.1 — the ONLY T8
+/// store access; the planners stay pure over the result). `step` names
+/// the calling driver stage for the named-failure shape (the drivers'
+/// `driver_error` pattern): `day_tick` / `day_unit` / `window_sweep`.
+/// NO pass exclusion (unlike the T7 window records): every input here
+/// is a DOMAIN table read (items/orgs/arcs/characters/events/dangling),
+/// not the calling pass's own output — replays see identical state.
+pub fn bookkeeping_t8_preloads(
+    store: &Store,
+    step: &'static str,
+    window: (i64, i64),
+) -> Result<BookkeepingT8Preloads, PipelineError> {
+    let fail = |what: &'static str, e: String| {
+        PipelineError::StageFailed(FlowError::StageFailed {
+            step,
+            message: format!("bookkeeping pre-read {what}: {e}"),
+        })
+    };
+    let owned_items = list_owned_items(store).map_err(|e| fail("owned items", e.to_string()))?;
+    let catalog = list_catalog_items(store).map_err(|e| fail("item catalog", e.to_string()))?;
+    let orgs = list_orgs(store, None).map_err(|e| fail("org list", e.to_string()))?;
+    let arcs = list_arcs(store, None).map_err(|e| fail("arc list", e.to_string()))?;
+    let characters =
+        list_characters(store, None, None).map_err(|e| fail("character list", e.to_string()))?;
+    // The consistency relevance horizon: window+upcoming (pinned const;
+    // pure day arithmetic — the `date_of` named-failure precedent).
+    let start = Date::try_from_day_number(window.0)
+        .map_err(|e| fail("event horizon start", e.to_string()))?;
+    let horizon = window.1.checked_add(T8_EVENT_HORIZON_DAYS).ok_or_else(|| {
+        fail(
+            "event horizon",
+            "window end overflows past the horizon".into(),
+        )
+    })?;
+    let end =
+        Date::try_from_day_number(horizon).map_err(|e| fail("event horizon end", e.to_string()))?;
+    let events = list_events_scheduled_between(store, start, end)
+        .map_err(|e| fail("event list", e.to_string()))?;
+    // The dangling merge (§4.1 pinned): the event report already covers
+    // the item refs (items has NO separate dangling_report), so the
+    // four per-domain reports are event + arc + character + org.
+    let dangling = merge_dangling_reports(vec![
+        event_dangling_report(store).map_err(|e| fail("event dangling report", e.to_string()))?,
+        arc_dangling_report(store).map_err(|e| fail("arc dangling report", e.to_string()))?,
+        character_dangling_report(store)
+            .map_err(|e| fail("character dangling report", e.to_string()))?,
+        org_dangling_report(store).map_err(|e| fail("org dangling report", e.to_string()))?,
+    ]);
+    Ok(BookkeepingT8Preloads {
+        owned_items,
+        catalog,
+        orgs,
+        arcs,
+        characters,
+        events,
+        dangling,
+    })
+}
+
+/// The dangling merge (0010-T8 §4.1 — CODER PINNED): concatenate the
+/// per-domain reports' entries, then re-apply the [`crate::ids::find_dangling`]
+/// contract — sort by `(status, id)`, dedup by `(status, id)` — so the
+/// merged report is byte-equal to a single-pass report over the union
+/// of the four domains' refs (deterministic; repeated runs identical).
+/// Note the dedup key is the PAIR: the same id under different statuses
+/// (retired in one domain, missing in another) survives twice, exactly
+/// as [`crate::ids::find_dangling`] would emit it.
+pub fn merge_dangling_reports(reports: Vec<DanglingReport>) -> DanglingReport {
+    let mut entries: Vec<DanglingEntry> = reports
+        .into_iter()
+        .flat_map(|report| report.entries)
+        .collect();
+    entries.sort_by(|a, b| a.status.cmp(&b.status).then_with(|| a.id.cmp(&b.id)));
+    entries.dedup_by(|a, b| a.status == b.status && a.id == b.id);
+    DanglingReport { entries }
+}
+
+/// The [`WindowActivity`] derivation (OQ-T8-6 — CODER PINNED, §4.1
+/// lean): deterministic, pure, no wall clock, no LLM. Rules:
+/// - `record_scopes`: the scope of every window chronicle record (the
+///   T7 `WindowChronicleRecord` preload — string form; the same
+///   derivation as the T7 `window_scopes`).
+/// - `event_ids`: every event in the input set (the driver scopes the
+///   set to window+upcoming — [`T8_EVENT_HORIZON_DAYS`]).
+/// - `participants`: the char/org ids named by the window events'
+///   prereqs (the prereq vocabulary is event/pred/scope today, so this
+///   usually contributes nothing — the rule is pinned GENERICALLY so a
+///   future char/org prereq vocabulary lights up without a driver
+///   change) + the participants of WINDOW-LINKED arcs, where an arc is
+///   window-linked iff ANY `LinkedEventRef::Event` id ∈ `event_ids` OR
+///   its `scope_anchor` (string form) ∈ `record_scopes`. Non-participant
+///   roles (e.g. a thread's `giver`) are NOT counted — the planner's
+///   [`thread_active`] participant-only rule mirrors this.
+pub fn derive_window_activity(
+    events: &[EventRecord],
+    window_records: &[WindowChronicleRecord],
+    arcs: &[Arc],
+) -> WindowActivity {
+    let record_scopes: BTreeSet<String> = window_records
+        .iter()
+        .map(|record| record.scope.clone())
+        .collect();
+    let event_ids: BTreeSet<EntityId> = events.iter().map(|event| event.event_id.clone()).collect();
+    let mut participants: BTreeSet<EntityId> = BTreeSet::new();
+    for event in events {
+        for prereq in &event.prereqs {
+            if matches!(prereq.domain(), "char" | "org") {
+                participants.insert(prereq.clone());
+            }
+        }
+    }
+    for arc in arcs {
+        let event_linked = arc
+            .linked_events
+            .iter()
+            .any(|linked| matches!(linked, LinkedEventRef::Event(id) if event_ids.contains(id)));
+        let scope_linked = arc
+            .scope_anchor
+            .as_ref()
+            .is_some_and(|anchor| record_scopes.contains(anchor.as_str()));
+        if event_linked || scope_linked {
+            participants.extend(arc.participants.iter().cloned());
+        }
+    }
+    WindowActivity {
+        record_scopes,
+        event_ids,
+        participants,
+    }
+}
+
+/// The folded T8 reports — the `bookkeeping` payload's three T8 keys
+/// (§4.2), planned by [`plan_t8_fold`].
+pub struct T8FoldReports {
+    /// The resource-drift report (`bookkeeping.resource_drift`).
+    pub resource_drift: ResourceDriftReport,
+    /// The plot-review report (`bookkeeping.plot_review`).
+    pub plot_review: PlotReviewReport,
+    /// The consistency report (`bookkeeping.consistency`).
+    pub consistency: ConsistencyReport,
+}
+
+/// The three T8 reports folded for ONE window (the tick + day-unit
+/// `sim.day_start` fold — §4.2): resource drift + plot review +
+/// consistency over the SHARED preloads. Both folds call THIS helper so
+/// their `bookkeeping` payloads stay byte-identical (B2 — the T7
+/// shared-helper rationale). The sweep stages 5/6/7 plan the same
+/// reports individually (window-granular rows) over the same inputs.
+///
+/// B4 (plot review's T6 inputs — CODER PINNED): the caller passes the
+/// T6 report VALUES it computed for the payload from the SAME preloads
+/// (the planners are pure and deterministic — same inputs ⇒ same
+/// values, so this IS "the same values": no second derivation rule, no
+/// drift). The sweep's plot-review stage recomputes the T6 reports
+/// from the context preloads for the same reason (steps 1/2 serialize
+/// inline without exposing their values).
+pub fn plan_t8_fold(
+    t8: &BookkeepingT8Preloads,
+    window_records: &[WindowChronicleRecord],
+    threads: &[ThreadState],
+    pc: &EntityId,
+    window: (i64, i64),
+    deadline_report: &DeadlineClockReport,
+    obligation_report: &ObligationReport,
+) -> T8FoldReports {
+    let resource_drift = plan_resource_drift(&ResourceDriftInput {
+        owned_items: &t8.owned_items,
+        catalog: &t8.catalog,
+        orgs: &t8.orgs,
+        window,
+    });
+    let window_activity = derive_window_activity(&t8.events, window_records, &t8.arcs);
+    let plot_review = plan_plot_review(&PlotReviewInput {
+        deadline_report,
+        obligation_report,
+        threads,
+        arcs: &t8.arcs,
+        window_activity: &window_activity,
+        pc,
+        window,
+        events: &t8.events,
+    });
+    let consistency = plan_consistency(&ConsistencyInput {
+        events: &t8.events,
+        arcs: &t8.arcs,
+        characters: &t8.characters,
+        dangling: &t8.dangling,
+        window,
+    });
+    T8FoldReports {
+        resource_drift,
+        plot_review,
+        consistency,
+    }
 }
