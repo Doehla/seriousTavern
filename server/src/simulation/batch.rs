@@ -38,24 +38,32 @@
 
 use std::collections::BTreeMap;
 
+use crate::arcs::list_arcs;
 use crate::assembly::{AssembledPrompt, AssemblyInputs};
 use crate::calendar::{Date, advance_day, get_current_day};
 use crate::campaign::sha256_hex;
+use crate::characters::list_characters;
 use crate::chronicle::{ChronicleRecord, Provenance, Visibility, append_effect};
 use crate::compaction::{CompactionContext, promote_turn_summary, summary_id_for};
 use crate::flow::{Effect, FlowError, Journal, ModelCallEffect, Outcome, Pass, Stage, run};
 use crate::ids::EntityId;
 use crate::llm::{LlmClient, Registry, Role};
+use crate::orgs::list_orgs;
 use crate::pipeline::{
     JournaledCall, PipelineCommitExecutor, PipelineError, assemble_phase, exec_journaled_call,
     resolve_role_profile,
 };
+use crate::prompt_config::resolve;
 use crate::store::refs::RefKind;
 use crate::store::{
     CheckpointInfo, EventRecord, Store, executor::DoltStoreExecutor, list_events_scheduled_between,
 };
+use crate::threads::{ThreadStatus, deadline_status, list_threads, thread_clock};
 
-use super::{SimulationError, day_checkpoint_ref, tick_pass_id};
+use super::{
+    ArcSummary, LodInputs, LodManifest, SimulationError, ThreadSummary, day_checkpoint_ref,
+    fidelity_directives, plan_lod, protected_event_ids, tick_pass_id,
+};
 
 /// Pass name for the two-stage per-day pass (informational; journaled
 /// identity keys on the day's `sim_tick_d<day>` pass id + step seq).
@@ -133,6 +141,10 @@ pub struct BatchDayReport {
     /// True when `promote_turn_summary` wrote a tier-1 row (a re-run
     /// skips on the content-hash gate ⇒ false).
     pub promoted: bool,
+    /// The day's LOD manifest (0010-T5): per-entity fidelity decisions
+    /// in salience order. A RETURN value only — NO new chronicle rows
+    /// (batched days pin steps 2/5, §2.1; `sim.report` is per-tick).
+    pub manifest: LodManifest,
 }
 
 /// The batch report (§6): the window the caller requested, one entry per
@@ -460,11 +472,90 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
         .checked_sub(1)
         .ok_or_else(|| driver_error("day_unit", format!("day {day} has no predecessor")))?;
 
+    // 1b. LOD planning (0010-T5 §4): build the same world snapshot the
+    //     tick driver builds, resolve the Simulation template
+    //     (content_hash binding + budget), and plan the day BEFORE
+    //     assembly — the per-entity fidelity directives fold into the
+    //     `rules` slot VALUE (OQ-1 option (a), adjudicated 2026-12-14),
+    //     so the journaled call sees the folded prompt. Every read is a
+    //     deterministic DAL window (ORDER BY id); deadline statuses are
+    //     computed against the INJECTED day (no wall clock).
+    let template = resolve(run.store, run.config_name, Role::Simulation)
+        .map_err(|e| driver_error("day_unit", format!("prompt-template resolution: {e}")))?;
+    let characters = list_characters(run.store, None, None)
+        .map_err(|e| driver_error("day_unit", format!("character pre-read: {e}")))?
+        .into_iter()
+        .map(|character| character.id)
+        .collect();
+    let orgs = list_orgs(run.store, None)
+        .map_err(|e| driver_error("day_unit", format!("org pre-read: {e}")))?
+        .into_iter()
+        .map(|org| org.id)
+        .collect();
+    let mut threads = Vec::new();
+    for thread in list_threads(run.store, None)
+        .map_err(|e| driver_error("day_unit", format!("thread pre-read: {e}")))?
+    {
+        let clock = thread_clock(run.store, &thread.id)
+            .map_err(|e| driver_error("day_unit", format!("thread clock: {e}")))?;
+        let deadline = deadline_status(run.store, &thread.id, day)
+            .map_err(|e| driver_error("day_unit", format!("deadline status: {e}")))?;
+        // Open obligation (§7.5:1656-1658): Open AND carrying objective
+        // conditions (folded driver-side per lod.rs ThreadSummary).
+        let open_objectives = thread.status == ThreadStatus::Open && !thread.objective.is_empty();
+        threads.push(ThreadSummary {
+            id: thread.id,
+            participants: thread.participants,
+            status: thread.status,
+            clock_filled: clock.filled,
+            clock_size: clock.size,
+            open_objectives,
+            deadline,
+        });
+    }
+    let arcs = list_arcs(run.store, None)
+        .map_err(|e| driver_error("day_unit", format!("arc pre-read: {e}")))?
+        .into_iter()
+        .map(|arc| ArcSummary {
+            id: arc.id,
+            status: arc.status,
+        })
+        .collect();
+    let lod_inputs = LodInputs {
+        pc: run.pc.clone(),
+        day,
+        profile_binding: template.content_hash.clone(),
+        characters,
+        orgs,
+        threads,
+        arcs,
+        // The anchoring resolver does not exist yet (T12 owns it); the
+        // seam stays empty in T5 (lod.rs LodInputs.anchored).
+        anchored: Vec::new(),
+        player_agreed: protected_event_ids(run.store)
+            .map_err(|e| driver_error("day_unit", format!("protected-event pre-read: {e}")))?
+            .into_iter()
+            .collect(),
+    };
+    let lod_plan = plan_lod(&lod_inputs, &template.simulation_budget);
+    let directives = fidelity_directives(&lod_plan);
+
     // 2. Assembly (writes NOTHING — wiring.rs:448-449). The Simulation
     //    template fills `[rules, calendar_date, pc_state]`;
     //    `calendar_date` fills automatically from `inputs.day`.
     let mut slot_values = BTreeMap::new();
-    slot_values.insert("rules".to_string(), run.rules.to_string());
+    // OQ-1 option (a): the LOD fidelity directives fold into the rules
+    // slot VALUE — appended after the existing rules text, only when
+    // non-empty. Zero config/vocab change (SLOT_VOCABULARY stays
+    // closed — the T2 D-5 guardrail).
+    let mut rules_slot = run.rules.to_string();
+    if !directives.is_empty() {
+        if !rules_slot.is_empty() && !rules_slot.ends_with('\n') {
+            rules_slot.push('\n');
+        }
+        rules_slot.push_str(&directives);
+    }
+    slot_values.insert("rules".to_string(), rules_slot);
     slot_values.insert("pc_state".to_string(), run.pc_state.to_string());
     let assembled = assemble_phase(
         run.store,
@@ -581,6 +672,7 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
         chronicle_ids,
         simulated_output,
         promoted: compaction.promoted > 0,
+        manifest: lod_plan.manifest,
     })
 }
 

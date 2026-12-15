@@ -18,6 +18,9 @@
 //!   DERIVED from existing columns (no new tables/columns):
 //!   player-agreed events, PC-owned state, canon anchors. T9 gates
 //!   schedule adjustments through these resolvers.
+//! * [`lod`] — the 0010-T5 fidelity-tier planner: PURE tier assignment,
+//!   budget accounting, and the itemized simulation manifest over
+//!   driver-injected plain data (holds no `Store`; stage purity).
 //!
 //! No new ID domains (§7.8: all reused — `save`, `event`, ...); no
 //! wall-clock dependence anywhere (day is pass-injected from the
@@ -29,12 +32,17 @@ use crate::store::StoreError;
 
 mod batch;
 mod checkpoint;
+mod lod;
 mod pass_id;
 mod protected;
 mod tick;
 
 pub use batch::{BatchContext, BatchReport, run_skip_window};
 pub use checkpoint::{checkpoint_ref_for_pass, day_checkpoint_ref};
+pub use lod::{
+    ArcSummary, Disposition, LodInputs, LodManifest, LodManifestItem, LodPlan, LodTier,
+    ThreadSummary, fidelity_directives, plan_lod,
+};
 pub use pass_id::{parse_tick_pass_id, tick_pass_id};
 pub use protected::{
     CanonAnchors, PcOwnedProtected, ProtectedCategory, protected_canon_anchors,

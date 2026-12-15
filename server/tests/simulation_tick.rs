@@ -6,9 +6,12 @@
 //! alone reproduces a tick with an exhausted transport (test 3); and a
 //! failed model phase never commits — no rows, no refs, no sidecar,
 //! calendar untouched — with recovery converging to a never-failed
-//! twin store (test 4). Fully deterministic: FakeTransport only, fixed
-//! journal clocks, no wall clock, no network (compaction.rs:14-15
-//! precedent).
+//! twin store (test 4). Test 5 (0010-T5 §5 item 5) pins the LOD seam:
+//! the `sim.report` `steps` slot carries the manifest verbatim, the
+//! empty world's items slot is empty, and a re-run Reinjects an
+//! identical manifest at zero transport. Fully deterministic:
+//! FakeTransport only, fixed journal clocks, no wall clock, no network
+//! (compaction.rs:14-15 precedent).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -19,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 
 use serious_tavern::calendar::{get_current_day, init_play_state};
+use serious_tavern::characters::{Provenance as CharacterProvenance, create_character};
 use serious_tavern::chronicle::{self, ChronicleRecord, Provenance, RecordFilter, Visibility};
 use serious_tavern::flow::{Journal, JournalRecord};
 use serious_tavern::ids::EntityId;
@@ -27,7 +31,10 @@ use serious_tavern::llm::{
 };
 use serious_tavern::memory::list_summaries;
 use serious_tavern::pipeline::PipelineError;
-use serious_tavern::simulation::{TickReport, day_checkpoint_ref, run_day_tick, tick_pass_id};
+use serious_tavern::prompt_config::resolve;
+use serious_tavern::simulation::{
+    Disposition, LodTier, TickReport, day_checkpoint_ref, run_day_tick, tick_pass_id,
+};
 use serious_tavern::store::Store;
 use serious_tavern::store::refs::RefKind;
 
@@ -585,4 +592,124 @@ async fn failed_phase_never_commits_and_recovery_converges() {
     assert_eq!(clean.simulated_output, recovered.simulated_output);
     assert_eq!(clean.day_before, recovered.day_before);
     assert_eq!(clean.day_after, recovered.day_after);
+}
+
+// --- test 5: the LOD manifest rides the EMIT steps slot + Reinjects ---------
+
+/// §5 item 5 (0010-T5): the tick's `sim.report` `steps` slot carries the
+/// LOD manifest VERBATIM (the serde value of `TickReport.manifest` —
+/// the manifest replaces the static stage-name list); a seeded world
+/// puts the character in the manifest (Background tier at the default
+/// budget, cost = the BG skeleton golden); the EMPTY world's items slot
+/// is the empty list; and a re-run of the same pass id Reinjects the
+/// journaled call at zero transport with an IDENTICAL manifest (the
+/// planner is pure — the world did not change).
+#[tokio::test]
+async fn lod_manifest_rides_emit_steps_slot_and_reinjects() {
+    // Store A: one seeded character — the manifest's single candidate.
+    let tmp = TempStore::new("lod-seam");
+    let store = tmp.create();
+    let jroot = TempRoot::new("lod-seam");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new(vec![response(1)]));
+    let client_a = client(transport.clone());
+    let registry = registry();
+    init_play_state(&store, 0).expect("init play state");
+
+    let baker = EntityId::parse("char.npc.baker").expect("valid fixture id");
+    create_character(
+        &store,
+        &baker,
+        "npc",
+        CharacterProvenance::Campaign,
+        None,
+        "Baker",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed character");
+
+    let pass_id = tick_pass_id(1).expect("tick pass id");
+    let report = tick(&store, &client_a, &journal, &registry, &pass_id).await;
+
+    // The report carries the manifest: exactly the seeded character,
+    // Background tier (no deadline/clock/protected pressure), simulated
+    // at the default budget, cost = the BG skeleton golden (11 tokens:
+    // "bookkeeping note: char.npc.baker [sources: ]" = 44 chars).
+    assert_eq!(report.manifest.items.len(), 1);
+    let item = &report.manifest.items[0];
+    assert_eq!(item.entity, "char.npc.baker");
+    assert_eq!(item.tier, LodTier::Background);
+    assert_eq!(item.disposition, Disposition::Simulated);
+    assert_eq!(item.demoted_from, None);
+    assert!(item.source_ids.is_empty(), "plain chars carry no sources");
+    assert_eq!(item.budget_consumed, 11);
+    assert_eq!(report.manifest.total_consumed, 11);
+    assert_eq!(report.manifest.demotion_count, 0);
+    // The binding is the resolved template's content hash.
+    let template = resolve(&store, CONFIG_NAME, Role::Simulation).expect("resolve template");
+    assert_eq!(item.profile_binding, template.content_hash);
+
+    // The EMIT row (step 6, rtype sim.report) carries the SAME manifest
+    // in its `steps` slot — the serde value, byte-identical to the
+    // report's manifest.
+    let rows_a = all_rows(&store);
+    let emit = rows_a
+        .iter()
+        .find(|r| r.rtype == "sim.report")
+        .expect("emit row");
+    assert_eq!(emit.pass_id, pass_id);
+    assert_eq!(emit.step_seq, 6, "the emit row is step 6");
+    assert_eq!(
+        emit.payload["steps"],
+        serde_json::to_value(&report.manifest).expect("manifest serializes")
+    );
+    // The rest of the emit payload is the untouched T2 contract.
+    assert_eq!(emit.payload["digest_items"], json!([]));
+    assert_eq!(emit.payload["awareness"], "deferred");
+
+    // Re-run the SAME pass id: the journaled call Reinjects — zero
+    // extra transport, IDENTICAL manifest (pure planner, unchanged
+    // world), rows replace.
+    let replay = tick(&store, &client_a, &journal, &registry, &pass_id).await;
+    assert_eq!(transport.requests().len(), 1, "Reinject at zero transport");
+    assert_eq!(
+        replay.manifest, report.manifest,
+        "manifest is deterministic"
+    );
+    assert!(
+        journal.lookup(&pass_id, 3).expect("lookup").is_some(),
+        "the journaled observation is recorded"
+    );
+
+    // Store B: the EMPTY world — no characters/orgs/threads/arcs, no
+    // player-agreed events ⇒ the manifest covers NOTHING and the steps
+    // slot's items list is the empty list (still the manifest shape).
+    let tmp2 = TempStore::new("lod-seam-empty");
+    let store2 = tmp2.create();
+    let jroot2 = TempRoot::new("lod-seam-empty");
+    let journal2 = journal_at(jroot2.path());
+    let transport2 = Arc::new(FakeTransport::new(vec![response(1)]));
+    let client_b = client(transport2.clone());
+    init_play_state(&store2, 0).expect("init play state");
+
+    let pass_id2 = tick_pass_id(1).expect("tick pass id");
+    let report2 = tick(&store2, &client_b, &journal2, &registry, &pass_id2).await;
+    assert!(
+        report2.manifest.items.is_empty(),
+        "empty world, empty manifest"
+    );
+    let rows_b = all_rows(&store2);
+    let emit2 = rows_b
+        .iter()
+        .find(|r| r.rtype == "sim.report")
+        .expect("emit row");
+    assert_eq!(emit2.payload["steps"]["items"], json!([]));
+    assert_eq!(
+        emit2.payload["steps"],
+        serde_json::to_value(&report2.manifest).expect("manifest serializes")
+    );
 }

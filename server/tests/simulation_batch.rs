@@ -11,8 +11,11 @@
 //! they differ across DB files by construction). Test 3 pins
 //! idempotence: rerunning a fully-committed window is a no-op success —
 //! zero new rows/refs/summaries, no calendar advance, zero transport
-//! calls. Fully deterministic: FakeTransport only, fixed journal clocks,
-//! no wall clock, no network (simulation_tick.rs precedent).
+//! calls. Test 4 (0010-T5 §5 item 5) pins the LOD seam: the manifest
+//! rides the day report's RETURN value while the pinned day-fact rows
+//! stay byte-identical. Fully deterministic: FakeTransport only, fixed
+//! journal clocks, no wall clock, no network (simulation_tick.rs
+//! precedent).
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -23,6 +26,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 
 use serious_tavern::calendar::{get_current_day, init_play_state};
+use serious_tavern::characters::{Provenance as CharacterProvenance, create_character};
 use serious_tavern::chronicle::{self, ChronicleRecord, Provenance, RecordFilter, Visibility};
 use serious_tavern::flow::{Journal, JournalRecord};
 use serious_tavern::ids::EntityId;
@@ -31,7 +35,10 @@ use serious_tavern::llm::{
 };
 use serious_tavern::memory::{SummaryRecord, list_summaries};
 use serious_tavern::pipeline::PipelineError;
-use serious_tavern::simulation::{BatchReport, day_checkpoint_ref, run_skip_window, tick_pass_id};
+use serious_tavern::prompt_config::resolve;
+use serious_tavern::simulation::{
+    BatchReport, Disposition, LodTier, day_checkpoint_ref, run_skip_window, tick_pass_id,
+};
 use serious_tavern::store::Store;
 use serious_tavern::store::refs::RefKind;
 /// Test-scoped temp store file: unique per test (pid + counter + label),
@@ -588,4 +595,76 @@ async fn rerun_of_committed_window_is_idempotent() {
         calls_before,
         "a committed window re-simulates nothing"
     );
+}
+
+// --- test 4: the LOD manifest rides the batch day report (§5-5) ------------
+
+/// §5 item 5 (0010-T5): the batch's `BatchDayReport.manifest` carries
+/// the day's LOD manifest on the RETURN value — while the pinned
+/// day-fact rows `{pass_id}#2`/`#5` stay byte-identical (the manifest
+/// never rides the chronicle: no extra rows). The planner is pure: an
+/// unchanged world yields the IDENTICAL manifest every day, and the
+/// binding is the resolved template's content hash.
+#[tokio::test]
+async fn batch_day_reports_carry_the_lod_manifest() {
+    let tmp = TempStore::new("lod-batch");
+    let store = tmp.create();
+    let jroot = TempRoot::new("lod-batch");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new((1..=2i64).map(response).collect()));
+    let client = client(transport.clone());
+    let registry = registry();
+    init_play_state(&store, 0).expect("init play state");
+
+    // Seed one character: the manifest's single candidate.
+    let baker = EntityId::parse("char.npc.baker").expect("valid fixture id");
+    create_character(
+        &store,
+        &baker,
+        "npc",
+        CharacterProvenance::Campaign,
+        None,
+        "Baker",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed character");
+
+    let report = skip(&store, &client, &journal, &registry, 1, 2).await;
+    assert_eq!(report.days.len(), 2);
+
+    // Every day's report carries the manifest: exactly the seeded
+    // character — Background tier (no deadline/clock/protected
+    // pressure), simulated at the default budget, cost = the BG
+    // skeleton golden (11 tokens).
+    let template = resolve(&store, CONFIG_NAME, Role::Simulation).expect("resolve template");
+    for day_report in &report.days {
+        assert_eq!(day_report.manifest.items.len(), 1);
+        let item = &day_report.manifest.items[0];
+        assert_eq!(item.entity, "char.npc.baker");
+        assert_eq!(item.tier, LodTier::Background);
+        assert_eq!(item.disposition, Disposition::Simulated);
+        assert_eq!(item.demoted_from, None);
+        assert!(item.source_ids.is_empty(), "plain chars carry no sources");
+        assert_eq!(item.budget_consumed, 11);
+        assert_eq!(item.profile_binding, template.content_hash);
+    }
+    // Pure planner, unchanged world: the two days' manifests are
+    // IDENTICAL (determinism at the seam).
+    assert_eq!(report.days[0].manifest, report.days[1].manifest);
+
+    // The pinned rows stay byte-identical: exactly the two pinned
+    // day-fact ids per day, in order — the manifest rides the return
+    // value ONLY (no extra rows anywhere; the barrier committed all of
+    // them: a raw reader sees exactly 4).
+    let rows = all_rows(&store);
+    assert_eq!(rows.len(), 4, "2 days × 2 pinned day-fact rows");
+    for day in 1..=2i64 {
+        let pass_id = tick_pass_id(day).expect("tick pass id");
+        assert_eq!(pass_row_ids(tmp.path(), &pass_id), expected_ids(&pass_id));
+    }
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle"), 4);
 }

@@ -38,23 +38,31 @@
 
 use std::collections::BTreeMap;
 
+use crate::arcs::list_arcs;
 use crate::assembly::{AssembledPrompt, AssemblyInputs};
 use crate::calendar::{Date, advance_day, get_current_day};
 use crate::campaign::sha256_hex;
+use crate::characters::list_characters;
 use crate::chronicle::{ChronicleRecord, Provenance, Visibility, append_effect};
 use crate::compaction::{CompactionContext, promote_turn_summary, summary_id_for};
 use crate::flow::{Effect, FlowError, Journal, ModelCallEffect, Outcome, Pass, Stage, run};
 use crate::ids::EntityId;
 use crate::llm::{LlmClient, Registry, Role};
+use crate::orgs::list_orgs;
 use crate::pipeline::{
     JournaledCall, PipelineCommitExecutor, PipelineError, assemble_phase, exec_journaled_call,
     resolve_role_profile, valid_pass_id,
 };
+use crate::prompt_config::resolve;
 use crate::store::{
     CheckpointInfo, EventRecord, Store, executor::DoltStoreExecutor, list_events_scheduled_between,
 };
+use crate::threads::{ThreadStatus, deadline_status, list_threads, thread_clock};
 
-use super::{SimulationError, parse_tick_pass_id, protected_event_ids};
+use super::{
+    ArcSummary, LodInputs, LodManifest, LodPlan, SimulationError, ThreadSummary,
+    fidelity_directives, parse_tick_pass_id, plan_lod, protected_event_ids,
+};
 
 /// The future-window horizon (§2): the reconcile stage inspects events
 /// scheduled in `[day_after+1, day_after+FLAG_HORIZON]`. T4-style
@@ -110,6 +118,10 @@ pub struct TickContext<'a> {
     pub future_events: Vec<EventRecord>,
     /// The journaled Simulation call's output (driver pre-fetched).
     pub simulated_output: String,
+    /// The day's LOD plan (0010-T5): tier assignment + itemized
+    /// manifest, computed driver-side BEFORE the pass; `emit_stage`
+    /// serializes the manifest into the EMIT row's `steps` slot.
+    pub lod_plan: LodPlan,
 }
 
 /// The phase-7 report as a RETURN value alongside the `sim.report` row
@@ -133,6 +145,10 @@ pub struct TickReport {
     /// True when `promote_turn_summary` wrote a tier-1 row (a re-run
     /// skips on the content-hash gate ⇒ false).
     pub promoted: bool,
+    /// The day's LOD manifest (0010-T5): per-entity fidelity decisions
+    /// in salience order — the same manifest that rides the EMIT row's
+    /// `steps` slot (the manifest replaces the static stage-name list).
+    pub manifest: LodManifest,
 }
 
 // --- error helpers (§9.1 named failures) -----------------------------------------
@@ -319,15 +335,7 @@ fn summarize_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Ef
 /// tickets — zero invention).
 fn emit_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
     let payload = serde_json::json!({
-        "steps": [
-            DETECT_STAGE,
-            PAUSE_STAGE,
-            COLLECT_STAGE,
-            SIMULATE_STAGE,
-            RECONCILE_STAGE,
-            SUMMARIZE_STAGE,
-            EMIT_STAGE,
-        ],
+        "steps": ctx.lod_plan.manifest,
         "digest_items": [],
         "awareness": "deferred",
     });
@@ -452,11 +460,90 @@ pub async fn run_day_tick(
     //    refusal, never a silent fallback — wiring.rs:536-537 pattern).
     let (profile_id, model) = resolve_role_profile(store, registry, config_name, Role::Simulation)?;
 
+    // 2b. LOD planning (0010-T5 §4): build the world snapshot, resolve
+    //     the Simulation template (content_hash binding + budget), and
+    //     plan the day BEFORE assembly — the per-entity fidelity
+    //     directives fold into the `rules` slot VALUE (OQ-1 option (a),
+    //     adjudicated 2026-12-14), so the journaled call sees the
+    //     folded prompt. Every read is a deterministic DAL window
+    //     (ORDER BY id); deadline statuses are computed against the
+    //     INJECTED day (no wall clock).
+    let template = resolve(store, config_name, Role::Simulation)
+        .map_err(|e| driver_error(format!("prompt-template resolution: {e}")))?;
+    let characters = list_characters(store, None, None)
+        .map_err(|e| driver_error(format!("character pre-read: {e}")))?
+        .into_iter()
+        .map(|character| character.id)
+        .collect();
+    let orgs = list_orgs(store, None)
+        .map_err(|e| driver_error(format!("org pre-read: {e}")))?
+        .into_iter()
+        .map(|org| org.id)
+        .collect();
+    let mut threads = Vec::new();
+    for thread in
+        list_threads(store, None).map_err(|e| driver_error(format!("thread pre-read: {e}")))?
+    {
+        let clock = thread_clock(store, &thread.id)
+            .map_err(|e| driver_error(format!("thread clock: {e}")))?;
+        let deadline = deadline_status(store, &thread.id, day_after)
+            .map_err(|e| driver_error(format!("deadline status: {e}")))?;
+        // Open obligation (§7.5:1656-1658): Open AND carrying objective
+        // conditions (folded driver-side per lod.rs ThreadSummary).
+        let open_objectives = thread.status == ThreadStatus::Open && !thread.objective.is_empty();
+        threads.push(ThreadSummary {
+            id: thread.id,
+            participants: thread.participants,
+            status: thread.status,
+            clock_filled: clock.filled,
+            clock_size: clock.size,
+            open_objectives,
+            deadline,
+        });
+    }
+    let arcs = list_arcs(store, None)
+        .map_err(|e| driver_error(format!("arc pre-read: {e}")))?
+        .into_iter()
+        .map(|arc| ArcSummary {
+            id: arc.id,
+            status: arc.status,
+        })
+        .collect();
+    let lod_inputs = LodInputs {
+        pc: pc.clone(),
+        day: day_after,
+        profile_binding: template.content_hash.clone(),
+        characters,
+        orgs,
+        threads,
+        arcs,
+        // The anchoring resolver does not exist yet (T12 owns it); the
+        // seam stays empty in T5 (lod.rs LodInputs.anchored).
+        anchored: Vec::new(),
+        player_agreed: protected_event_ids(store)
+            .map_err(|e| driver_error(format!("protected-event pre-read: {e}")))?
+            .into_iter()
+            .collect(),
+    };
+    let lod_plan = plan_lod(&lod_inputs, &template.simulation_budget);
+    let directives = fidelity_directives(&lod_plan);
+
     // 3. Assembly (writes NOTHING — wiring.rs:448-449). The Simulation
     //    template fills `[rules, calendar_date, pc_state]`;
     //    `calendar_date` fills automatically from `inputs.day`.
     let mut slot_values = BTreeMap::new();
-    slot_values.insert("rules".to_string(), rules.to_string());
+    // OQ-1 option (a): the LOD fidelity directives fold into the rules
+    // slot VALUE — appended after the existing rules text, only when
+    // non-empty. Zero config/vocab change (SLOT_VOCABULARY stays
+    // closed — the T2 D-5 guardrail).
+    let mut rules_slot = rules.to_string();
+    if !directives.is_empty() {
+        if !rules_slot.is_empty() && !rules_slot.ends_with('\n') {
+            rules_slot.push('\n');
+        }
+        rules_slot.push_str(&directives);
+    }
+    slot_values.insert("rules".to_string(), rules_slot);
     slot_values.insert("pc_state".to_string(), pc_state.to_string());
     let assembled = assemble_phase(
         store,
@@ -526,6 +613,10 @@ pub async fn run_day_tick(
     //    the turn pipeline's two-run shape — §4). The executor never rides
     //    the context: a fresh DoltStoreExecutor + PipelineCommitExecutor
     //    wraps the store per pass run (wiring.rs:546-547 pattern).
+    // The report's manifest rides a clone: `lod_plan` moves into the
+    // context (the emit stage needs it) and the pass run consumes the
+    // context.
+    let manifest = lod_plan.manifest.clone();
     let ctx = TickContext {
         pass_id: pass_id.to_string(),
         day_before,
@@ -535,6 +626,7 @@ pub async fn run_day_tick(
         day_events,
         future_events,
         simulated_output: simulated_output.clone(),
+        lod_plan,
     };
     let mut dolt = DoltStoreExecutor::new(store);
     let mut executor = PipelineCommitExecutor::new(&mut dolt);
@@ -583,5 +675,6 @@ pub async fn run_day_tick(
         chronicle_ids,
         simulated_output,
         promoted: compaction.promoted > 0,
+        manifest,
     })
 }
