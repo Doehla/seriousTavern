@@ -1,0 +1,79 @@
+//! Simulation foundation (0010-T1, spec §7): the day-scoped pass-id
+//! scheme, the per-day checkpoint slug wrapper, and the derived
+//! protected-list representation.
+//!
+//! # Scope (T1 = foundation only)
+//!
+//! This module owns the SEAMS later tickets consume — it deliberately
+//! holds no tick driver, bookkeeping stages, adjustment flow, or
+//! chapters (0010 task doc T2/T3/T6+ own those):
+//!
+//! * [`pass_id`] — `sim_tick_d<day>` pass ids (§7.4: one id per
+//!   simulated in-game day), pure fns, no clock. T2/T3 issue per-day
+//!   ids from the same builder.
+//! * [`checkpoint`] — deterministic `save.checkpoint.*` slug per
+//!   simulated day over the existing ref API ([`crate::store::refs`]);
+//!   `store/` untouched. T10 reuses the wrapper for chapter-close tags.
+//! * [`protected`] — the three user-confirmed protected categories
+//!   DERIVED from existing columns (no new tables/columns):
+//!   player-agreed events, PC-owned state, canon anchors. T9 gates
+//!   schedule adjustments through these resolvers.
+//!
+//! No new ID domains (§7.8: all reused — `save`, `event`, ...); no
+//! wall-clock dependence anywhere (day is pass-injected from the
+//! calendar module by the callers).
+
+use std::fmt;
+
+use crate::store::StoreError;
+
+mod checkpoint;
+mod pass_id;
+mod protected;
+
+pub use checkpoint::{checkpoint_ref_for_pass, day_checkpoint_ref};
+pub use pass_id::{parse_tick_pass_id, tick_pass_id};
+pub use protected::{
+    CanonAnchors, PcOwnedProtected, ProtectedCategory, protected_canon_anchors,
+    protected_event_ids, protected_pc_owned,
+};
+
+// --- errors (hand-rolled; minimal-deps house rule) ---------------------------
+
+/// Why a simulation operation was refused — named reasons with
+/// deterministic Display (store/event.rs error convention). Every
+/// variant names the offending raw value verbatim so callers (and
+/// tests) never string-match blindly.
+#[derive(Debug)]
+pub enum SimulationError {
+    /// Day below zero — pass ids cannot encode negative days (§3.4 day
+    /// numbers never go negative).
+    NegativeDay { day: i64 },
+    /// Pass id outside the simulation scheme grammar (`sim_tick_d<day>`
+    /// with a canonical, unpadded, non-negative day suffix).
+    BadPassId { raw: String },
+    /// PC id outside the `char`/`org` domains a PC may occupy (the
+    /// beliefs holder gate precedent, beliefs/dal.rs).
+    BadPcDomain { raw: String },
+    /// Store layer failed (including corrupt id cells in protected
+    /// queries — store-level data bugs, reputation `parse_id_cell`
+    /// precedent).
+    Store(StoreError),
+}
+
+impl fmt::Display for SimulationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NegativeDay { day } => write!(f, "simulation day {day} is negative"),
+            Self::BadPassId { raw } => {
+                write!(f, "pass id `{raw}` outside the simulation scheme grammar")
+            }
+            Self::BadPcDomain { raw } => {
+                write!(f, "pc id `{raw}`: domain must be `char` or `org`")
+            }
+            Self::Store(e) => write!(f, "store error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SimulationError {}

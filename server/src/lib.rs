@@ -29,6 +29,7 @@ pub mod prompt_config;
 pub mod recall;
 pub mod reputation;
 pub mod rules;
+pub mod simulation;
 pub mod store;
 pub mod threads;
 pub mod tombstone;
