@@ -72,15 +72,17 @@ use super::bookkeeping::{
     bookkeeping_effective_day, bookkeeping_t8_preloads, bookkeeping_window_preloads,
     derive_window_activity, drift_insert_effects, plan_t8_fold, propagation_insert_effects,
 };
+use super::tick::{T9SeamInputs, approval_reason, pc_attended_events};
 use super::{
     ArcSummary, BOOKKEEPING_CONSISTENCY_STAGE, BOOKKEEPING_DEADLINES_STAGE,
     BOOKKEEPING_DRIFT_STAGE, BOOKKEEPING_OBLIGATIONS_STAGE, BOOKKEEPING_PLOT_REVIEW_STAGE,
     BOOKKEEPING_PROPAGATION_STAGE, BOOKKEEPING_RESOURCE_DRIFT_STAGE, BookkeepingInput,
     BookkeepingT8Preloads, BookkeepingWindowPreloads, ConsistencyInput, DriftInput, LodInputs,
-    LodManifest, PlotReviewInput, PropagationInput, ResourceDriftInput, SimulationError,
-    ThreadState, ThreadSummary, WindowIncrement, day_checkpoint_ref, fidelity_directives,
-    plan_consistency, plan_deadlines_clocks, plan_drift, plan_lod, plan_obligations,
-    plan_plot_review, plan_propagation, plan_resource_drift, protected_event_ids, tick_pass_id,
+    LodManifest, PlotReviewInput, PropagationInput, ResourceDriftInput, ScheduleInspectInput,
+    SimulationError, ThreadState, ThreadSummary, WindowIncrement, day_checkpoint_ref,
+    fidelity_directives, merge_routed_items, plan_consistency, plan_deadlines_clocks, plan_drift,
+    plan_lod, plan_obligations, plan_plot_review, plan_propagation, plan_resource_drift,
+    plan_schedule_adjustments, protected_event_ids, schedule_preloads, tick_pass_id,
 };
 
 /// Pass name for the two-stage per-day pass (informational; journaled
@@ -132,6 +134,21 @@ const SWEEP_DRIFT_STEP: usize = 4;
 const SWEEP_RESOURCE_DRIFT_STEP: usize = 5;
 const SWEEP_PLOT_REVIEW_STEP: usize = 6;
 const SWEEP_CONSISTENCY_STEP: usize = 7;
+
+/// The T9 sweep's pinned row step constant (0010-T9b §7a — the seam's
+/// ONE row, registered AFTER the T8 trio): the schedule-adjustment
+/// report at step 8, under the window-scoped pass id [`sweep_pass_id`].
+/// A1: REPORT ROW ONLY — zero domain writes (flag/propose-only; the
+/// conditional `RequestApproval` is a pass-time notify signal, never a
+/// gate — §1e). ⚠ ROW numbering ≠ runner stage index here (the row is
+/// `#8` at runner index 7 — the 1-based row constants vs the 0-based
+/// `Pass::stages` vector; a Paused outcome reports resume_step = 7).
+const SWEEP_SCHEDULE_STEP: usize = 8;
+
+/// Stage name for the sweep's T9 schedule-adjustment seam stage
+/// (0010-T9b §7a): defined HERE (not mod.rs/bookkeeping.rs — the seam
+/// owns its own name; additive-only discipline).
+const SWEEP_SCHEDULE_STAGE: &str = "sweep.schedule";
 
 // Step_seqs (journal keys + chronicle ids `{pass_id}#{step_seq}`) — the
 // tick's PINNED constants (tick.rs:80-84 re-expressed): a batched day's
@@ -198,6 +215,15 @@ pub struct BatchContext<'a> {
     /// driver, and sweep share it verbatim — B2 byte-identity). The
     /// T8 stages emit REPORT ROWS ONLY (B1: zero domain writes).
     pub t8: BookkeepingT8Preloads,
+    /// T9 seam inputs (0010-T9b §1g): the schedule-inspection preloads
+    /// plus the PC-attended set and the merged routed items — computed
+    /// driver-side pre-pass (stage purity); `sweep_schedule_stage`
+    /// runs the PURE planner over them and serializes the report into
+    /// its ONE row (§1c: flag/propose-only, zero domain writes). T9 is
+    /// SWEEP-ONLY (§7a): the day-unit carries an EMPTY shape carrier
+    /// (`batch_day_pass` has no T9 stage — its rows re-express the
+    /// tick's pinned step ids).
+    pub t9: T9SeamInputs,
 }
 
 /// One simulated day's outcome in a batch run — mirrors [`super::TickReport`]
@@ -777,14 +803,75 @@ fn sweep_consistency_stage<'a>(
     Ok((ctx.clone(), vec![effect]))
 }
 
+/// Sweep stage 8 — the T9 schedule-adjustment seam (0010-T9b §1b/§1c):
+/// the PURE `plan_schedule_adjustments` report over the driver-preloaded
+/// T9 inputs (§1g), ONE chronicle row (rtype `sim.flag` — the tick's
+/// reconcile rtype, step [`SWEEP_SCHEDULE_STEP`]), provenance Authored
+/// (the T2 placeholder's provenance — brief §4.2), day = `day_after`
+/// (= the window end). The payload is the report VERBATIM — the SAME
+/// serde shape as the tick's reconcile row (A4), NOT the wrapped
+/// `{day_before, day_after, ...}` bookkeeping shape. A7 passthrough:
+/// the planner leaves `routed` EMPTY — the driver folded the merged
+/// items (§1g); the stage injects them verbatim.
+///
+/// `RequestApproval` rides LAST iff a player-facing item is pending
+/// (§1e — [`approval_reason`], shared with the tick's reconcile stage
+/// verbatim): flags/proposals carry `player_facing`, routed items
+/// `player_adjacent`. A1: notify, not gate — the runner pauses after
+/// the effect (§3a) and the named Paused driver error terminates the
+/// invocation; apply is caller-driven (`apply_schedule_adjustment`).
+/// ZERO domain writes either way (the flags/proposals/routed ride the
+/// one row's payload — §1c).
+fn sweep_schedule_stage<'a>(
+    ctx: &BatchContext<'a>,
+) -> Result<(BatchContext<'a>, Vec<Effect>), FlowError> {
+    let t9 = &ctx.t9;
+    let input = ScheduleInspectInput {
+        events: &t9.events,
+        owned_items: &t9.owned_items,
+        catalog: &t9.catalog,
+        protected: &t9.protected,
+        pc_attended: &t9.pc_attended,
+        // §1g window-granular mirror: the sweep's window is the whole
+        // sweep window; `day` = the window end (the sweep rows' day —
+        // the status computation's reference day, the sweep_deadlines_
+        // stage precedent).
+        window: (ctx.day_before, ctx.day_after),
+        day: ctx.day_after,
+    };
+    let mut report = plan_schedule_adjustments(&input);
+    report.routed = t9.routed.clone();
+    let payload = serde_json::to_value(&report)
+        .map_err(|e| stage_error(SWEEP_SCHEDULE_STAGE, format!("schedule report: {e}")))?;
+    let effect = batch_row_effect(
+        ctx,
+        SWEEP_SCHEDULE_STEP,
+        "sim.flag",
+        payload,
+        Provenance::Authored,
+        SWEEP_SCHEDULE_STAGE,
+    )?;
+    let mut effects = vec![effect];
+    // §1e: notify iff a player-facing item is pending — ALWAYS the LAST
+    // effect (the runner pauses immediately after it; trailing effects
+    // in the step drop — flow/effect.rs:29-36).
+    if let Some(reason) = approval_reason(&report) {
+        effects.push(Effect::RequestApproval { reason });
+    }
+    Ok((ctx.clone(), effects))
+}
+
 /// Assemble the window-sweep pass (§2.2/§3.5): the named pure
 /// bookkeeping stages — deadlines/clocks (step 1), obligations (step
-/// 2), the T7 pair propagation (step 3) + drift (step 4), then the T8
-/// pair-of-three resource drift (step 5) + plot review (step 6) +
-/// consistency (step 7) — keyed on the window-scoped pass id. T9/T13
-/// approvals would land as the sweep's LAST effect (`RequestApproval`,
-/// flow/effect.rs:29-36); a paused window returns the named Paused
-/// error exactly as tick.rs:546-548.
+/// 2), the T7 pair propagation (step 3) + drift (step 4), the T8 trio
+/// resource drift (step 5) + plot review (step 6) + consistency (step
+/// 7), and the T9 schedule-adjustment seam (step 8, LAST) — keyed on
+/// the window-scoped pass id. The T9 stage's conditional
+/// `RequestApproval` (player-facing item pending — §1e) rides its
+/// effects LAST (`RequestApproval`, flow/effect.rs:29-36); a paused
+/// window returns the named Paused error exactly as the tick's Paused
+/// arm (tick.rs:1071-1082 — the S1b cite; the old tick.rs:546-548
+/// cite drifted when the T9 wiring landed).
 pub fn window_sweep_pass<'a>() -> Pass<BatchContext<'a>> {
     Pass {
         name: SWEEP_PASS_NAME,
@@ -816,6 +903,10 @@ pub fn window_sweep_pass<'a>() -> Pass<BatchContext<'a>> {
             Stage {
                 name: BOOKKEEPING_CONSISTENCY_STAGE,
                 run: sweep_consistency_stage,
+            },
+            Stage {
+                name: SWEEP_SCHEDULE_STAGE,
+                run: sweep_schedule_stage,
             },
         ],
     }
@@ -1224,6 +1315,18 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
         simulated_output: simulated_output.clone(),
         t7,
         t8,
+        // T9 is SWEEP-ONLY (§7a): `batch_day_pass` has no T9 stage, so
+        // the day unit rides an EMPTY shape carrier (no pre-pass — the
+        // inputs would have no consumer; the two-stage day pass
+        // re-expresses the tick's pinned step ids).
+        t9: T9SeamInputs {
+            events: Vec::new(),
+            owned_items: Vec::new(),
+            catalog: Vec::new(),
+            protected: BTreeSet::new(),
+            pc_attended: BTreeSet::new(),
+            routed: Vec::new(),
+        },
     };
     let mut dolt = DoltStoreExecutor::new(run.store);
     let mut executor = PipelineCommitExecutor::new(&mut dolt);
@@ -1232,8 +1335,11 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
     match crate::flow::run(&batch_day_pass(), &pass_id, ctx, &mut executor) {
         Outcome::Success { .. } => {}
         Outcome::Failed(f) => return Err(PipelineError::StageFailed(f.error)),
-        // Unreachable in T3 (no RequestApproval emitted — §2.2); named
-        // rather than unwritten (the tick.rs:546-548 precedent).
+        // Unreachable in T3 (no RequestApproval emitted — §2.2; T9 is
+        // SWEEP-ONLY, §7a — `batch_day_pass` never grows a T9 stage);
+        // named rather than unwritten (the tick's named-Paused arm
+        // precedent — tick.rs:1071-1082; the old tick.rs:546-548 cite
+        // drifted when the T9 wiring landed).
         Outcome::Paused { resume_step, .. } => {
             return Err(driver_error(
                 "day_unit",
@@ -1293,17 +1399,17 @@ fn sweep_pass_id(start: i64, end: i64) -> String {
 }
 
 /// Re-run guard (§4.3, T7 extension 0010-T7 §3.6 + T8 extension
-/// 0010-T8 §4.3): true when ALL SEVEN sweep rows of the window-scoped
-/// pass (T6 steps 1/2 + T7 steps 3/4 + T8 steps 5/6/7) already exist —
-/// the sweep already ran for this window. A re-run would replay
-/// IDENTICAL upserts, which leave the dolt working tree clean and make
-/// the plain commit below fail ("nothing to commit, working tree
-/// clean" — proven empirically against doltlite); the guard turns a
-/// committed-window re-run into a no-op success, mirroring the
-/// day-unit resume-anchor philosophy. A PARTIAL failure (a row leaked
-/// into the working set before a failed barrier) is NOT guarded: the
-/// incomplete set re-runs, the upserts rewrite both rows, the commit
-/// sees the change and converges.
+/// 0010-T8 §4.3 + T9 extension 0010-T9b §7b): true when ALL EIGHT
+/// sweep rows of the window-scoped pass (T6 steps 1/2 + T7 steps 3/4 +
+/// T8 steps 5/6/7 + T9 step 8) already exist — the sweep already ran
+/// for this window. A re-run would replay IDENTICAL upserts, which
+/// leave the dolt working tree clean and make the plain commit below
+/// fail ("nothing to commit, working tree clean" — proven empirically
+/// against doltlite); the guard turns a committed-window re-run into a
+/// no-op success, mirroring the day-unit resume-anchor philosophy. A
+/// PARTIAL failure (a row leaked into the working set before a failed
+/// barrier) is NOT guarded: the incomplete set re-runs, the upserts
+/// rewrite the rows, the commit sees the change and converges.
 fn sweep_rows_committed(store: &Store, pass_id: &str) -> Result<bool, PipelineError> {
     let rows = store
         .query(
@@ -1321,7 +1427,8 @@ fn sweep_rows_committed(store: &Store, pass_id: &str) -> Result<bool, PipelineEr
         && steps.contains(&(SWEEP_DRIFT_STEP as i64))
         && steps.contains(&(SWEEP_RESOURCE_DRIFT_STEP as i64))
         && steps.contains(&(SWEEP_PLOT_REVIEW_STEP as i64))
-        && steps.contains(&(SWEEP_CONSISTENCY_STEP as i64)))
+        && steps.contains(&(SWEEP_CONSISTENCY_STEP as i64))
+        && steps.contains(&(SWEEP_SCHEDULE_STEP as i64)))
 }
 
 /// The window-scoped bookkeeping preloads (§4.3; the
@@ -1455,12 +1562,14 @@ fn window_bookkeeping_preloads(
 }
 
 /// Run the window sweep once (§2.2/§3.5, 0010-T6 §4.3, 0010-T7 §3.5,
-/// 0010-T8 §4.3): the SEVEN named pure bookkeeping stages under the
-/// window-scoped pass id `sim_sweep_d<start>_d<end>`, each emitting ONE
-/// chronicle row (steps 1-7), then ONE plain commit. The sweep context
+/// 0010-T8 §4.3, 0010-T9b §7a): the EIGHT named pure bookkeeping
+/// stages under the window-scoped pass id `sim_sweep_d<start>_d<end>`,
+/// each emitting ONE chronicle row (steps 1-8 — step 8 is the T9
+/// schedule-adjustment seam), then ONE plain commit. The sweep context
 /// is WINDOW-scoped: `day_before`/`day_after` carry the window bounds
 /// and the deadline statuses are computed against the WINDOW END. Zero
-/// model calls — the stages are pure (AC4).
+/// model calls — the stages are pure (AC4); the T9 seam's inputs ride
+/// the driver-computed context (§1g).
 fn run_window_sweep(
     store: &Store,
     pc: &EntityId,
@@ -1469,7 +1578,7 @@ fn run_window_sweep(
 ) -> Result<(), PipelineError> {
     let pass_id = sweep_pass_id(start, end);
 
-    // Re-run guard: both rows already committed ⇒ no-op success (the
+    // Re-run guard: all rows already committed ⇒ no-op success (the
     // guard's doc pins why the commit must stay off this path).
     if sweep_rows_committed(store, &pass_id)? {
         return Ok(());
@@ -1479,6 +1588,62 @@ fn run_window_sweep(
     // no day events — `day_events` stays empty (the window is not a
     // day; the stages' `event_ids` input is the empty shape carrier).
     let preloads = window_bookkeeping_preloads(store, start, end)?;
+    // T9 seam inputs (0010-T9b §1g option (a)): driver-precomputed
+    // schedule-inspection preloads + the PC-attended set (§2c binding —
+    // the tick driver's fn reused verbatim) + the merged routed
+    // passthrough items — stage purity keeps sweep_schedule_stage pure
+    // over the context. The routed inputs REPLAY the PURE T6/T7/T8
+    // plan calls over the SAME preloads/window (pinned option:
+    // duplicate pure computation — outputs byte-identical to the
+    // stage-local reports of steps 1/2/4/6; the tick driver's pre-pass
+    // is the wiring template, window-granular).
+    let schedule = schedule_preloads(store, (start, end))
+        .map_err(|e| driver_error("window_sweep", format!("schedule pre-read: {e}")))?;
+    let pc_attended = pc_attended_events(store, pc)
+        .map_err(|e| driver_error("window_sweep", format!("pc-attended arc read: {e}")))?;
+    let bk_input = BookkeepingInput {
+        day_before: start,
+        day_after: end,
+        // Shape invariant carrier only — identical to the sweep stages
+        // (§3.2: the sweep pre-reads no day events).
+        event_ids: &[],
+        threads: &preloads.threads,
+        window_increments: &preloads.increments,
+        chronicle_keys: &preloads.chronicle_keys,
+        player_agreed_events: &preloads.player_agreed_events,
+    };
+    let deadlines_clocks_report = plan_deadlines_clocks(&bk_input);
+    let obligations_report = plan_obligations(&bk_input);
+    let t8_fold = plan_t8_fold(
+        &preloads.t8,
+        &preloads.t7.window_records,
+        &preloads.threads,
+        pc,
+        (start, end),
+        &deadlines_clocks_report,
+        &obligations_report,
+    );
+    let window_scopes: BTreeSet<String> = preloads
+        .t7
+        .window_records
+        .iter()
+        .map(|record| record.scope.clone())
+        .collect();
+    let drift = plan_drift(&DriftInput {
+        edges: &preloads.t7.edges,
+        window_scopes: &window_scopes,
+        existing_evolution: &preloads.t7.existing_evolution,
+        existing_drift: &preloads.t7.existing_drift,
+        pc,
+        day_after: end,
+    });
+    let routed = merge_routed_items(
+        &t8_fold.consistency.flags,
+        &obligations_report.items,
+        &deadlines_clocks_report.items,
+        &drift.proposals,
+        &t8_fold.plot_review.assessments,
+    );
     let ctx = BatchContext {
         pass_id: pass_id.clone(),
         day_before: start,
@@ -1493,6 +1658,14 @@ fn run_window_sweep(
         simulated_output: String::new(),
         t7: preloads.t7,
         t8: preloads.t8,
+        t9: T9SeamInputs {
+            events: schedule.events,
+            owned_items: schedule.owned_items,
+            catalog: schedule.catalog,
+            protected: schedule.protected,
+            pc_attended,
+            routed,
+        },
     };
     // A fresh executor pair per pass run (the day-unit precedent): the
     // chronicle upserts ride the connection; the barrier below versions
@@ -1502,9 +1675,19 @@ fn run_window_sweep(
     match run(&window_sweep_pass(), &pass_id, ctx, &mut executor) {
         Outcome::Success { .. } => {}
         Outcome::Failed(f) => return Err(PipelineError::StageFailed(f.error)),
-        // Unreachable today (no stage emits RequestApproval); named
-        // rather than unwritten (the tick.rs:546-548 precedent — T9/T13
-        // approvals would land as the sweep's LAST effect).
+        // T9b (0010-T9b §1e/§3a): REACHABLE since the T9 stage (step 8,
+        // runner index 7 — ⚠ resume_step is the RUNNER index here, the
+        // row is `#8`) can emit RequestApproval (a player-facing item
+        // pending — §1e). The named Paused error terminates the
+        // invocation: pause = signal, not gate (§3b pinned — the commit
+        // barrier below never runs: no dolt versioning, no sweep ref;
+        // re-invocation is idempotent and apply is caller-driven). NB:
+        // pre-pause chronicle rows remain visible WHEN the wiring upsert
+        // path autocommits them — i.e. when no open absorbing txn exists
+        // (wiring.rs; §3b correction in the T9b findings); in a day-fold
+        // world that emits domain inserts the rows stay working-set-only
+        // until the txn resolves. Both behaviors are pinned in the
+        // t7/t8 seam tests.
         Outcome::Paused { resume_step, .. } => {
             return Err(driver_error(
                 "window_sweep",

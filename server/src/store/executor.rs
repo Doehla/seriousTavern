@@ -110,7 +110,14 @@ impl EffectExecutor for DoltStoreExecutor<'_> {
                 step_seq,
                 format!("asset emission not supported by the store executor: {payload}"),
             )),
-            // The runner never routes these (T2 §2); defensive refusal.
+            // T9b (0010 §3.7): the runner routes RequestApproval through
+            // the executor BEFORE its pause check (runner.rs:137-155) —
+            // the store has nothing to write. No-op: the Paused outcome
+            // that follows IS the signal (A1: notify, not gate); a
+            // refused effect here would turn the notify into a failure.
+            Effect::RequestApproval { .. } => Ok(()),
+            // The runner routes only these three variants (T2 §2);
+            // ModelCall is collected, never executed (Phase 1).
             other => Err(self.fail(
                 pass_id,
                 step_seq,

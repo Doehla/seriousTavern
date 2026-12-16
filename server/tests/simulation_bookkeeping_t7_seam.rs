@@ -201,6 +201,50 @@ async fn skip(
     .expect("run_skip_window")
 }
 
+/// The T9b pause variant of [`skip`]: a player-facing schedule item
+/// (§1e) makes the sweep's step 8 ride `RequestApproval` LAST ⇒ the
+/// runner pauses ⇒ the invocation terminates with the NAMED Paused
+/// error (pause = signal, not gate — simulation_tick.rs's
+/// reconcile-pause precedent). The error is pinned HERE so every call
+/// site stays a one-liner. The 8 sweep rows RIDE THE WORKING SET: the
+/// wiring upsert path absorbs them into the store connection's open
+/// transaction, and the pause skips the commit barrier (batch.rs
+/// :1696-1707) — so they are visible via the store handle (`all_rows`)
+/// but NOT to a raw fresh-connection read (`pass_row_ids`).
+/// `resume_step` is the RUNNER index (7); the schedule row is step 8.
+async fn skip_paused(
+    store: &Store,
+    client: &LlmClient,
+    journal: &Journal,
+    registry: &Registry,
+    start: i64,
+    end: i64,
+) {
+    let result = run_skip_window(
+        store,
+        client,
+        journal,
+        registry,
+        start,
+        end,
+        CONFIG_NAME,
+        &pc(),
+        RULES,
+        PC_STATE,
+    )
+    .await;
+    let PipelineError::StageFailed(FlowError::StageFailed { step, message }) =
+        result.expect_err("the player-facing schedule item pauses the sweep")
+    else {
+        panic!("the Paused outcome rides the named window_sweep stage failure");
+    };
+    assert_eq!(step, "window_sweep");
+    assert_eq!(
+        message, "sweep paused at step 7",
+        "resume_step = the RUNNER index (7); the schedule row is step 8"
+    );
+}
+
 // --- observation helpers (simulation_batch.rs templates) -------------------
 
 fn all_rows(store: &Store) -> Vec<ChronicleRecord> {
@@ -441,7 +485,12 @@ async fn fold_and_sweep_materialize_propagation_and_drift() {
 
     let transport = Arc::new(FakeTransport::new(vec![response(1)]));
     let client = client(transport);
-    skip(&store, &client, &journal, &registry, 1, 1).await;
+    // T9b: the re-derived pc drift proposal is player-adjacent ⇒
+    // routed ⇒ player-facing ⇒ the sweep pauses at step 8's trailing
+    // RequestApproval (the named error is pinned by the helper); the
+    // day fold committed normally before the pause, so every row pin
+    // below reads the full committed state.
+    skip_paused(&store, &client, &journal, &registry, 1, 1).await;
 
     // The day fold (step-2 row): the EXISTING `bookkeeping` key carries
     // the additive T7 pair — concrete wire pins (design §3.5/§4.2).
@@ -516,16 +565,29 @@ async fn fold_and_sweep_materialize_propagation_and_drift() {
          pinned digests (main +1, town -1), pc proposal-only (§5 items 2-3)",
     );
 
-    // The sweep window [1,1]: SEVEN rows under the window-scoped pass
-    // id (T6 steps 1/2 + T7 steps 3/4 + T8 steps 5/6/7 — the guard's
-    // completeness set).
+    // The sweep window [1,1]: EIGHT rows under the window-scoped pass
+    // id (T6 steps 1/2 + T7 steps 3/4 + T8 steps 5/6/7 + T9 step 8 —
+    // the guard's completeness set). T9b PAUSE SEMANTICS: the trailing
+    // RequestApproval pauses the sweep BEFORE the commit barrier, so
+    // the eight rows ride the WORKING SET — visible via the store
+    // handle (the content pins below read them) — while the DURABLE
+    // raw state holds nothing (a fresh connection sees no sweep rows).
     let sweep_pass = "sim_sweep_d1_d1";
     assert_eq!(
         pass_row_ids(tmp.path(), sweep_pass),
-        (1..=7i64)
-            .map(|i| format!("{sweep_pass}#{i}"))
-            .collect::<Vec<_>>(),
-        "the sweep commits all seven rows"
+        Vec::<String>::new(),
+        "the paused sweep commits nothing durably (the barrier never ran)"
+    );
+    let mut sweep_steps: Vec<usize> = rows
+        .iter()
+        .filter(|r| r.pass_id == sweep_pass)
+        .map(|r| r.step_seq)
+        .collect();
+    sweep_steps.sort_unstable();
+    assert_eq!(
+        sweep_steps,
+        (1..=8usize).collect::<Vec<_>>(),
+        "the working set materializes the full eight-row completeness set"
     );
     let prop_row = rows
         .iter()
@@ -793,17 +855,31 @@ async fn partial_sweep_rows_rerun_converges_to_clean_run() {
 
     let transport = Arc::new(FakeTransport::new(vec![response(1)]));
     let client = client(transport.clone());
-    let report = skip(&store, &client, &journal, &registry, 1, 1).await;
-    assert_eq!(report.days.len(), 1, "the uncommitted day 1 runs once");
-    assert!(report.sweep_ran);
+    // T9b: the first run PAUSES (the re-derived pc drift proposal is
+    // player-facing ⇒ RequestApproval rides step 8 LAST) — the day
+    // unit committed normally BEFORE the sweep (per-day barrier), but
+    // the sweep's own rows ride the WORKING SET (the pause skipped
+    // the commit barrier).
+    skip_paused(&store, &client, &journal, &registry, 1, 1).await;
+    assert_eq!(
+        transport.requests().len(),
+        1,
+        "the uncommitted day 1 runs once"
+    );
+    assert_eq!(get_current_day(&store).expect("current day"), Some(1));
 
-    // Convergence: the full seven-row set, with steps 3/4 byte-identical
-    // to the clean-run literals (the convergence twin).
+    // The DURABLE raw state still holds ONLY the seeded placeholders
+    // {1,2}, untouched — the paused sweep committed nothing. The
+    // working set (via the store handle below) carries the full
+    // convergence set, with steps 3/4 byte-identical to the clean-run
+    // literals (the convergence twin).
     assert_eq!(
         pass_row_ids(tmp.path(), SWEEP_PASS_D1_D1),
-        (1..=7i64)
-            .map(|i| format!("{SWEEP_PASS_D1_D1}#{i}"))
-            .collect::<Vec<_>>()
+        vec![
+            format!("{SWEEP_PASS_D1_D1}#1"),
+            format!("{SWEEP_PASS_D1_D1}#2")
+        ],
+        "the paused sweep committed nothing durably"
     );
     let rows = all_rows(&store);
     let prop_row = rows
@@ -897,23 +973,24 @@ async fn failed_sweep_commits_nothing_and_recovers() {
     let edges_before = raw_table_dump(tmp.path(), "edges");
 
     // A clean run first: the day fold materializes the T7 domain and
-    // the sweep commits its seven rows.
+    // the sweep rides its eight rows into the WORKING SET (then pauses
+    // — the pc drift proposal is player-facing; the pause skips the
+    // commit barrier, so the DURABLE raw state holds no sweep rows).
     let transport = Arc::new(FakeTransport::new(vec![response(1)]));
     let client1 = client(transport);
-    skip(&store, &client1, &journal, &registry, 1, 1).await;
+    skip_paused(&store, &client1, &journal, &registry, 1, 1).await;
     assert_eq!(
         pass_row_ids(tmp.path(), SWEEP_PASS_D1_D1),
-        (1..=7i64)
-            .map(|i| format!("{SWEEP_PASS_D1_D1}#{i}"))
-            .collect::<Vec<_>>()
+        Vec::<String>::new(),
+        "the paused sweep committed nothing durably"
     );
 
     // Surgery: raw-delete the two T7 sweep rows (3/4) through the
-    // store's own write channel and commit, so the re-run's guard sees
-    // the PARTIAL set {1,2,5,6,7} (the T7 pair 3/4 is gone — any
-    // incomplete set trips the same guard path) and the raw read
-    // witnesses the absence (committed state only — the failed re-run
-    // must not restore them).
+    // store's own write channel and commit — the commit ABSORBS the
+    // sweep's working set, so the durable set becomes the PARTIAL
+    // {1,2,5,6,7,8} (the T7 pair 3/4 is gone — any incomplete set
+    // trips the same guard path) and the raw read witnesses it (the
+    // failed re-run must not restore them).
     for step in [3i64, 4] {
         store
             .query(
@@ -932,7 +1009,8 @@ async fn failed_sweep_commits_nothing_and_recovers() {
             format!("{SWEEP_PASS_D1_D1}#2"),
             format!("{SWEEP_PASS_D1_D1}#5"),
             format!("{SWEEP_PASS_D1_D1}#6"),
-            format!("{SWEEP_PASS_D1_D1}#7")
+            format!("{SWEEP_PASS_D1_D1}#7"),
+            format!("{SWEEP_PASS_D1_D1}#8")
         ],
         "the surgery committed"
     );
@@ -1039,7 +1117,7 @@ async fn failed_sweep_commits_nothing_and_recovers() {
     );
 
     // NO partial appends persist: the surgery's absence is untouched
-    // (the committed set is still the partial {1,2,5,6,7} — the T7
+    // (the committed set is still the partial {1,2,5,6,7,8} — the T7
     // pair 3/4 stays deleted), the domain tables are exactly as the
     // clean run left them, and the calendar never moved.
     assert_eq!(
@@ -1049,7 +1127,8 @@ async fn failed_sweep_commits_nothing_and_recovers() {
             format!("{SWEEP_PASS_D1_D1}#2"),
             format!("{SWEEP_PASS_D1_D1}#5"),
             format!("{SWEEP_PASS_D1_D1}#6"),
-            format!("{SWEEP_PASS_D1_D1}#7")
+            format!("{SWEEP_PASS_D1_D1}#7"),
+            format!("{SWEEP_PASS_D1_D1}#8")
         ],
         "the failed sweep committed nothing"
     );
@@ -1070,12 +1149,17 @@ async fn failed_sweep_commits_nothing_and_recovers() {
     assert_eq!(get_current_day(&store).expect("current day"), Some(1));
 
     // Recovery: clear the dangling deadline (update_thread's Some(None)
-    // clears the deadline group) and re-run the SAME window — it
-    // converges to the clean-run twin, still with zero model calls.
+    // clears the deadline group) and re-run the SAME window — the
+    // guard sees the PARTIAL set ⇒ the FULL sweep re-runs ⇒ rows 3/4
+    // re-materialize in the WORKING SET and the set converges to the
+    // clean-run twin — but the re-run pauses again on the player-facing
+    // pc proposal, so the DURABLE raw state stays the surgery's partial
+    // set (the pause skipped the barrier). Still zero model calls and
+    // no calendar movement.
     update_thread(&store, &thread_id, None, None, None, Some(None), None)
         .expect("clear the dangling deadline");
-    let report = skip(&store, &client2, &journal, &registry, 1, 1).await;
-    assert!(report.days.is_empty(), "day 1 stays committed");
+    skip_paused(&store, &client2, &journal, &registry, 1, 1).await;
+    assert_eq!(get_current_day(&store).expect("current day"), Some(1));
     assert_eq!(
         transport2.requests().len(),
         0,
@@ -1083,11 +1167,29 @@ async fn failed_sweep_commits_nothing_and_recovers() {
     );
     assert_eq!(
         pass_row_ids(tmp.path(), SWEEP_PASS_D1_D1),
-        (1..=7i64)
-            .map(|i| format!("{SWEEP_PASS_D1_D1}#{i}"))
-            .collect::<Vec<_>>()
+        vec![
+            format!("{SWEEP_PASS_D1_D1}#1"),
+            format!("{SWEEP_PASS_D1_D1}#2"),
+            format!("{SWEEP_PASS_D1_D1}#5"),
+            format!("{SWEEP_PASS_D1_D1}#6"),
+            format!("{SWEEP_PASS_D1_D1}#7"),
+            format!("{SWEEP_PASS_D1_D1}#8")
+        ],
+        "the recovery run pauses before the barrier: the durable set \
+         stays the surgery's partial set"
     );
     let rows = all_rows(&store);
+    let mut sweep_steps: Vec<usize> = rows
+        .iter()
+        .filter(|r| r.pass_id == SWEEP_PASS_D1_D1)
+        .map(|r| r.step_seq)
+        .collect();
+    sweep_steps.sort_unstable();
+    assert_eq!(
+        sweep_steps,
+        (1..=8usize).collect::<Vec<_>>(),
+        "the working set re-materialized the full eight-row set"
+    );
     let prop_row = rows
         .iter()
         .find(|r| r.rtype == "sim.bookkeeping_propagation")

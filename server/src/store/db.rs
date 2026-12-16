@@ -125,6 +125,7 @@ impl Store {
         crate::reputation::ensure_tables(&store)?;
         crate::prompt_config::ensure_tables(&store)?;
         crate::memory::ensure_tables(&store)?;
+        crate::simulation::ensure_disposition_tables(&store)?;
         Ok(store)
     }
 
@@ -160,6 +161,7 @@ impl Store {
         crate::reputation::ensure_tables(&store)?;
         crate::prompt_config::ensure_tables(&store)?;
         crate::memory::ensure_tables(&store)?;
+        crate::simulation::ensure_disposition_tables(&store)?;
         Ok(store)
     }
 

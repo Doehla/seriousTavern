@@ -38,7 +38,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::arcs::list_arcs;
+use crate::arcs::{ArcError, ArcStatus, LinkedEventRef, list_arcs};
 use crate::assembly::{AssembledPrompt, AssemblyInputs};
 use crate::calendar::{Date, advance_day, get_current_day};
 use crate::campaign::sha256_hex;
@@ -49,6 +49,7 @@ use crate::chronicle::{
 use crate::compaction::{CompactionContext, promote_turn_summary, summary_id_for};
 use crate::flow::{Effect, FlowError, Journal, ModelCallEffect, Outcome, Pass, Stage, run};
 use crate::ids::EntityId;
+use crate::items::{CatalogItem, OwnedItem};
 use crate::llm::{LlmClient, Registry, Role};
 use crate::orgs::list_orgs;
 use crate::pipeline::{
@@ -72,14 +73,18 @@ use super::bookkeeping::{
 };
 use super::{
     ArcSummary, BookkeepingInput, DriftInput, LodInputs, LodManifest, LodPlan, PropagationInput,
-    SimulationError, ThreadState, ThreadSummary, WindowIncrement, fidelity_directives,
-    parse_tick_pass_id, plan_deadlines_clocks, plan_drift, plan_lod, plan_obligations,
-    plan_propagation, protected_event_ids,
+    RoutedItem, ScheduleAdjustmentReport, ScheduleInspectInput, SimulationError, ThreadState,
+    ThreadSummary, WindowIncrement, fidelity_directives, merge_routed_items, parse_tick_pass_id,
+    plan_deadlines_clocks, plan_drift, plan_lod, plan_obligations, plan_propagation,
+    plan_schedule_adjustments, protected_event_ids, schedule_preloads,
 };
 
-/// The future-window horizon (§2): the reconcile stage inspects events
-/// scheduled in `[day_after+1, day_after+FLAG_HORIZON]`. T4-style
-/// config may later own it.
+/// The future-window horizon (§2): the `future_events` preload spans
+/// `[day_after+1, day_after+FLAG_HORIZON]`. T9b note: the reconcile
+/// stage NO LONGER consumes it — the T9 planner rides its own pinned
+/// horizon (`SCHEDULE_EVENT_HORIZON_DAYS`, schedule.rs — same value,
+/// protected events INCLUDED); the preload/field stay (zero-API-removal
+/// discipline, §1g). T4-style config may later own it.
 const FLAG_HORIZON: i64 = 7;
 
 /// Pass name (informational; event ids come from pass_id + step_seq).
@@ -109,6 +114,38 @@ const SIMULATE_STEP: usize = 3;
 const RECONCILE_STEP: usize = 4;
 const SUMMARIZE_STEP: usize = 5;
 const EMIT_STEP: usize = 6;
+
+/// The T9 seam inputs (0010-T9b §1g): driver-precomputed
+/// schedule-inspection data riding the context so `reconcile_stage`
+/// stays PURE (§2: every store read happens driver-side). The routed
+/// passthrough items fold T8 consistency flags + T6 obligation/deadline
+/// items + T7 drift proposals + T8 plot assessments through the SHARED
+/// [`merge_routed_items`] helper (A7: flags/disposition-tracked only —
+/// T13 owns apply; the sweep seam MUST wire the merge identically).
+#[derive(Clone)]
+pub struct T9SeamInputs {
+    /// The schedule-inspection event set — the T8-pinned relevance
+    /// horizon (`[window.0, window.1 + 7]`), protected events INCLUDED
+    /// (the planner needs them for R1/R2 detection + player-facing
+    /// marking). NOT [`TickContext::future_events`]: that preload
+    /// excludes protected events and starts at `day_after+1`.
+    pub events: Vec<EventRecord>,
+    /// `item_owned` rows (the R3 quantity source; DAL order).
+    pub owned_items: Vec<OwnedItem>,
+    /// `item_catalog` rows (the resclass aggregation-key source).
+    pub catalog: Vec<CatalogItem>,
+    /// The protected event ids (A1 notify set — the schedule preload's
+    /// read; identical to `player_agreed_events` but the planner takes
+    /// it from the inspect input).
+    pub protected: BTreeSet<EntityId>,
+    /// The PC-attended event ids (§2c binding: events linked to ACTIVE
+    /// arcs the PC participates in — a COARSE PROXY for attendance;
+    /// scene-tracker presence is the T12 refinement, lod.rs:128).
+    pub pc_attended: BTreeSet<EntityId>,
+    /// The merged routed passthrough items, sorted by
+    /// (source, source_ref, subject) — [`merge_routed_items`].
+    pub routed: Vec<RoutedItem>,
+}
 
 // --- context & report (§2/§4) ----------------------------------------------------
 
@@ -177,6 +214,12 @@ pub struct TickContext<'a> {
     /// sweep share it verbatim — B2 byte-identity). The T8 fold emits
     /// REPORT-ONLY payload keys (B1: zero domain writes).
     pub t8: BookkeepingT8Preloads,
+    /// T9 seam inputs (0010-T9b §1g): the schedule-inspection
+    /// preloads + the PC-attended set + the merged routed items —
+    /// computed driver-side pre-pass (stage purity); `reconcile_stage`
+    /// runs the PURE planner over them and serializes the report into
+    /// its ONE row (§1b/§1c: flag/propose-only, zero domain writes).
+    pub t9: T9SeamInputs,
 }
 
 /// The phase-7 report as a RETURN value alongside the `sim.report` row
@@ -262,8 +305,9 @@ fn detect_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effec
 
 /// 1 — pause: a PURE MARKER in T2 (§4.1: the pause is driver-level
 /// orchestration semantics that temporally precedes the tick pass). No
-/// effects; carries the seam where T9's first RequestApproval lands (as
-/// the stage's LAST effect, flow/effect.rs:29-36).
+/// effects. T9b note: the first RequestApproval does NOT land here —
+/// the reconcile stage emits it as ITS last effect (§1e/§1c; the pause
+/// is a driver-level signal, not a stage marker).
 fn pause_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
     Ok((ctx.clone(), Vec::new()))
 }
@@ -433,22 +477,33 @@ fn simulate_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Eff
     Ok((ctx.clone(), Vec::new()))
 }
 
-/// 4 — reconcile: the future-window inspection. ONE row — rtype
-/// `sim.flag`, payload `{horizon_days, inspected, disposition}`,
-/// provenance Authored, day = `day_after`. T2 does the inspection + one
-/// bundled flag record; dependency computation and propose→validate→apply
-/// are T9 (§3). Protected cat-1 events are already excluded driver-side.
+/// 4 — reconcile: the schedule-adjustment seam (0010-T9b §1b/§1c).
+/// ONE row — rtype `sim.flag` (T2's rtype; placeholder payload → the
+/// report payload, §3.7 forced pin), provenance Authored, day =
+/// `day_after`. The driver-preloaded T9 inputs (§1g) feed the PURE
+/// planner; the report is FLAG/PROPOSE-ONLY (A1: notify, not gate —
+/// ZERO domain writes; apply is caller-driven via
+/// `apply_schedule_adjustment`). `RequestApproval` rides LAST iff a
+/// player-facing item is pending (§1e): the runner pauses after it
+/// (effects following it in the step drop — flow/effect.rs:29-36).
 fn reconcile_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
-    let inspected = ctx
-        .future_events
-        .iter()
-        .map(|event| event.event_id.as_str().to_string())
-        .collect::<Vec<_>>();
-    let payload = serde_json::json!({
-        "horizon_days": FLAG_HORIZON,
-        "inspected": inspected,
-        "disposition": "deferred_to_t9",
-    });
+    let t9 = &ctx.t9;
+    let input = ScheduleInspectInput {
+        events: &t9.events,
+        owned_items: &t9.owned_items,
+        catalog: &t9.catalog,
+        protected: &t9.protected,
+        pc_attended: &t9.pc_attended,
+        // §1g: the tick's PINNED window is the single simulated day.
+        window: (ctx.day_after, ctx.day_after),
+        day: ctx.day_after,
+    };
+    let mut report = plan_schedule_adjustments(&input);
+    // A7 passthrough: the planner leaves `routed` EMPTY — the driver
+    // folded the merged items (§1g); the stage injects them verbatim.
+    report.routed = t9.routed.clone();
+    let payload = serde_json::to_value(&report)
+        .map_err(|e| stage_error(RECONCILE_STAGE, format!("schedule report: {e}")))?;
     let effect = tick_row_effect(
         ctx,
         RECONCILE_STEP,
@@ -457,7 +512,74 @@ fn reconcile_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Ef
         Provenance::Authored,
         RECONCILE_STAGE,
     )?;
-    Ok((ctx.clone(), vec![effect]))
+    let mut effects = vec![effect];
+    // §1e: notify iff a player-facing item is pending — flags/proposals
+    // carry `player_facing`, routed items `player_adjacent` (the T9a
+    // markings; membership is NOT re-derived here). ALWAYS the LAST
+    // effect (the runner pauses immediately after it).
+    if let Some(reason) = approval_reason(&report) {
+        effects.push(Effect::RequestApproval { reason });
+    }
+    Ok((ctx.clone(), effects))
+}
+
+/// The §1e notify reason: a deterministic static template naming the
+/// affected ids (sorted, deduped — BTreeSet iteration; no wall clock,
+/// no model). `None` when NO player-facing item is pending (⇒ no
+/// RequestApproval ⇒ no pause). `pub(crate)` (0010-T9b S2): the sweep's
+/// T9 stage reuses THIS fn verbatim — tick + sweep wire the §1e rule
+/// identically (brief §4.1 "driver calls it identically").
+pub(crate) fn approval_reason(report: &ScheduleAdjustmentReport) -> Option<String> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for flag in &report.flags {
+        if flag.player_facing {
+            ids.insert(flag.target.clone());
+        }
+    }
+    for proposal in &report.proposals {
+        if proposal.player_facing {
+            ids.insert(proposal.target.clone());
+        }
+    }
+    for item in &report.routed {
+        if item.player_adjacent {
+            ids.insert(item.subject.clone());
+        }
+    }
+    if ids.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "player-facing schedule adjustments pending approval: {}",
+        ids.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// The PC-attended event set (§2c binding): events linked to any
+/// ACTIVE arc the PC participates in. Arc participation is a COARSE
+/// PROXY (membership ≠ scheduled attendance on a day) — the recorded
+/// binding; scene-tracker presence is the T12 refinement (lod.rs:128).
+/// `list_arcs(None)` is DAL-deterministic (ORDER BY id); the set
+/// dedupes. Status filter CHOICE: `Active` only (Proposed = not yet
+/// live; Resolved/Abandoned = past storylines) — recorded per §2c.
+/// `pub(crate)` (0010-T9b S2): the sweep driver reuses THIS binding
+/// verbatim — tick + sweep share the recorded §2c source.
+pub(crate) fn pc_attended_events(
+    store: &Store,
+    pc: &EntityId,
+) -> Result<BTreeSet<EntityId>, ArcError> {
+    let mut attended = BTreeSet::new();
+    for arc in list_arcs(store, None)? {
+        if arc.status != ArcStatus::Active || !arc.participants.contains(pc) {
+            continue;
+        }
+        for reference in &arc.linked_events {
+            if let LinkedEventRef::Event(id) = reference {
+                attended.insert(id.clone());
+            }
+        }
+    }
+    Ok(attended)
 }
 
 /// 5 — summarize: the daily summary. ONE row — rtype `sim.summary`,
@@ -798,7 +920,7 @@ pub async fn run_day_tick(
             .record_ids
             .push(format!("{}#{}", row.pass_id, row.step_seq));
     }
-    let window_increments = window_map.into_values().collect();
+    let window_increments: Vec<WindowIncrement> = window_map.into_values().collect();
     // Chronicle keys referenced by open threads' objective conditions —
     // existence-checked with targeted ordered queries (the log is
     // authoritative, §5.2:863-866; §3.3 completion liveness source).
@@ -869,6 +991,60 @@ pub async fn run_day_tick(
     // committed state; this tick's rows land at the checkpoint barrier.
     let t8 = bookkeeping_t8_preloads(store, "day_tick", (day_after, day_after))
         .map_err(|e| driver_error(format!("bookkeeping pre-read: {e}")))?;
+    // T9 seam inputs (0010-T9b §1g option (a)): driver-precomputed
+    // schedule-inspection preloads + the PC-attended set (§2c) + the
+    // merged routed passthrough items — stage purity keeps reconcile
+    // pure over the context. The routed inputs REPLAY collect_stage's
+    // PURE T6/T7/T8 plan calls over the SAME preloads/window (pinned
+    // option: duplicate pure computation — outputs byte-identical).
+    let schedule = schedule_preloads(store, (day_after, day_after))
+        .map_err(|e| driver_error(format!("schedule pre-read: {e}")))?;
+    let pc_attended = pc_attended_events(store, pc)
+        .map_err(|e| driver_error(format!("pc-attended arc read: {e}")))?;
+    let window_event_ids: Vec<EntityId> = day_events
+        .iter()
+        .map(|event| event.event_id.clone())
+        .collect();
+    let bk_input = BookkeepingInput {
+        day_before,
+        day_after,
+        event_ids: &window_event_ids,
+        threads: &bookkeeping_threads,
+        window_increments: &window_increments,
+        chronicle_keys: &chronicle_keys,
+        player_agreed_events: &protected,
+    };
+    let deadlines_clocks_report = plan_deadlines_clocks(&bk_input);
+    let obligations_report = plan_obligations(&bk_input);
+    let t8_fold = plan_t8_fold(
+        &t8,
+        &t7.window_records,
+        &bookkeeping_threads,
+        pc,
+        (day_after, day_after),
+        &deadlines_clocks_report,
+        &obligations_report,
+    );
+    let window_scopes: BTreeSet<String> = t7
+        .window_records
+        .iter()
+        .map(|record| record.scope.clone())
+        .collect();
+    let drift = plan_drift(&DriftInput {
+        edges: &t7.edges,
+        window_scopes: &window_scopes,
+        existing_evolution: &t7.existing_evolution,
+        existing_drift: &t7.existing_drift,
+        pc,
+        day_after,
+    });
+    let routed = merge_routed_items(
+        &t8_fold.consistency.flags,
+        &obligations_report.items,
+        &deadlines_clocks_report.items,
+        &drift.proposals,
+        &t8_fold.plot_review.assessments,
+    );
     let ctx = TickContext {
         pass_id: pass_id.to_string(),
         day_before,
@@ -885,14 +1061,32 @@ pub async fn run_day_tick(
         player_agreed_events: protected,
         t7,
         t8,
+        t9: T9SeamInputs {
+            events: schedule.events,
+            owned_items: schedule.owned_items,
+            catalog: schedule.catalog,
+            protected: schedule.protected,
+            pc_attended,
+            routed,
+        },
     };
     let mut dolt = DoltStoreExecutor::new(store);
     let mut executor = PipelineCommitExecutor::new(&mut dolt);
     match run(&tick_pass(), pass_id, ctx, &mut executor) {
         Outcome::Success { .. } => {}
         Outcome::Failed(f) => return Err(PipelineError::StageFailed(f.error)),
-        // Unreachable in T2 (no RequestApproval emitted — §4.1); named
-        // rather than unwritten.
+        // T9b: REACHABLE since the reconcile stage can emit
+        // RequestApproval (player-facing items pending — §1e). The
+        // named Paused error terminates the invocation: pause = signal,
+        // not gate (§3b pinned — the checkpoint barrier below never
+        // runs: no versioning commit, no checkpoint ref, no calendar
+        // advance; re-invocation is idempotent and apply is
+        // caller-driven). NB: pre-pause chronicle rows remain visible
+        // WHEN the wiring upsert path autocommits them — i.e. when no
+        // open absorbing txn exists (wiring.rs; §3b correction in the
+        // T9b findings); in a day-fold world that emits domain inserts
+        // the rows stay working-set-only until the txn resolves. Both
+        // behaviors are pinned in the t7/t8 seam tests.
         Outcome::Paused { resume_step, .. } => {
             return Err(driver_error(format!("pass paused at step {resume_step}")));
         }

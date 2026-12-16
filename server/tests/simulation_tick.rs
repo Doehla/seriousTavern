@@ -21,10 +21,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
+use serious_tavern::arcs::{ArcStatus, LinkedEventRef, create_arc};
 use serious_tavern::calendar::{Date, get_current_day, init_play_state};
 use serious_tavern::characters::{Provenance as CharacterProvenance, create_character};
 use serious_tavern::chronicle::{self, ChronicleRecord, Provenance, RecordFilter, Visibility};
-use serious_tavern::flow::{Journal, JournalRecord};
+use serious_tavern::flow::{FlowError, Journal, JournalRecord};
 use serious_tavern::ids::EntityId;
 use serious_tavern::llm::{
     EnvFn, FakeTransport, LlmClient, LlmConfig, Profile, Registry, Role, WireFormat,
@@ -35,8 +36,8 @@ use serious_tavern::prompt_config::resolve;
 use serious_tavern::simulation::{
     Disposition, LodTier, TickReport, day_checkpoint_ref, run_day_tick, tick_pass_id,
 };
-use serious_tavern::store::Store;
 use serious_tavern::store::refs::RefKind;
+use serious_tavern::store::{EventRecord, Store, create_event, get_event};
 use serious_tavern::threads::{
     ObjectiveCondition, ThreadDeadline, ThreadStatus, append_thread_progress, create_thread,
 };
@@ -1057,9 +1058,13 @@ async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
         "the §3.5 bookkeeping payload is deterministic",
     );
 
-    // The other three rows keep their T2/T5 shapes (row ids pinned;
-    // flag/summary payloads exact for this no-events world; the report's
-    // steps slot stays the T5 manifest shape).
+    // T9b: the flag row's payload is now the REAL T9 report (0010-T9b
+    // §1b — this placeholder pin is the §3.7 forced update); the other
+    // three rows keep their T2/T5 shapes, and the report's steps slot
+    // stays the T5 manifest shape. No-events world ⇒ empty
+    // flags/proposals; window/day pinned to the simulated day; routed
+    // stays the sorted merged A7 passthrough array (exact report JSON
+    // is pinned by the T9 seam tests below).
     assert_eq!(pass_row_ids(tmp.path(), &pass_id), expected_ids(&pass_id));
     let flag = rows
         .iter()
@@ -1068,9 +1073,24 @@ async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
     assert_eq!(flag.step_seq, 4);
     assert_eq!(flag.provenance, Provenance::Authored);
     assert_eq!(
-        flag.payload,
-        json!({ "horizon_days": 7, "inspected": [], "disposition": "deferred_to_t9" }),
-        "the reconcile shape is untouched"
+        flag.payload["window"],
+        json!([1, 1]),
+        "window = (day_after, day_after) — the pinned single-day window"
+    );
+    assert_eq!(flag.payload["day"], json!(1), "day = day_after");
+    assert_eq!(
+        flag.payload["flags"],
+        json!([]),
+        "no-events world ⇒ no schedule flags"
+    );
+    assert_eq!(
+        flag.payload["proposals"],
+        json!([]),
+        "no-events world ⇒ no schedule proposals"
+    );
+    assert!(
+        flag.payload["routed"].is_array(),
+        "routed stays the sorted merged passthrough array"
     );
     let summary = rows
         .iter()
@@ -1197,4 +1217,290 @@ fn thread_progress_window_pins_day_range_inclusivity() {
     // The rtype filter admits ONLY thread.progress rows (the day_range
     // itself is the pin — this store holds no other rtype).
     assert!(rows.iter().all(|r| r.rtype == "thread.progress"));
+}
+
+// --- test 8+: T9b reconcile seam — the report payload, the §1e notify
+// condition, and the §2c PC-attended binding -------------------------------
+
+/// Shared fixture for the T9b seam tests: play state + a live PC
+/// character (the arc-participation gate's liveness source) + one scope
+/// instance (the event anchor's liveness source).
+fn seed_schedule_world(store: &Store) {
+    init_play_state(store, 0).expect("init play state");
+    create_character(
+        store,
+        &pc(),
+        "pc",
+        CharacterProvenance::Campaign,
+        None,
+        "Hero",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed pc character");
+    store
+        .declare_scope_kind("region", None, "Continents and large lands")
+        .expect("declare region kind");
+    store
+        .declare_scope_instance("scope.region.theland", "region", None, "The Land")
+        .expect("declare theland");
+}
+
+/// One R1-violating event: scheduled day 5 with `window_start` day 10 ⇒
+/// before-start window violation ⇒ the planner flags it and proposes a
+/// move to the nearest bound (day 10). Outside the tick's day window
+/// ([0, 1]) — the day-events preload never sees it.
+fn seed_r1_event(store: &Store, raw: &str) {
+    create_event(
+        store,
+        &EventRecord {
+            event_id: EntityId::parse(raw).expect("valid event id"),
+            scope_anchor: EntityId::parse("scope.region.theland").expect("anchor"),
+            scheduled_date: Date::try_from_day_number(5).expect("day 5"),
+            window_start: Some(Date::try_from_day_number(10).expect("day 10")),
+            window_end: None,
+            player_agreed: false,
+            undecided: false,
+            world_event: false,
+            visibility: Visibility::Player,
+            prereqs: vec![],
+            resource_reqs: vec![],
+        },
+    )
+    .expect("seed r1 event");
+}
+
+/// 0010-T9b §1e + §3 (pinned accept): a player-facing schedule flag
+/// (§2c binding: an ACTIVE arc the PC participates in links the event)
+/// ⇒ `RequestApproval` rides the reconcile step's effects LAST ⇒ the
+/// runner pauses ⇒ the driver terminates the invocation with the NAMED
+/// Paused error (pause = signal, not gate). The checkpoint barrier
+/// never runs: zero committed rows; A1: zero domain writes either way.
+/// The simulate call (step 3 < 4) ran before the pause.
+#[tokio::test]
+async fn reconcile_pauses_the_pass_on_player_facing_flags() {
+    let tmp = TempStore::new("t9b-pause");
+    let store = tmp.create();
+    let jroot = TempRoot::new("t9b-pause");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new(vec![response(1)]));
+    let client = client(transport.clone());
+    let registry = registry();
+    seed_schedule_world(&store);
+    seed_r1_event(&store, "event.main.r1-pause");
+    create_arc(
+        &store,
+        &EntityId::parse("arc.main.kindling").expect("valid arc id"),
+        &ArcStatus::Active,
+        &[pc()],
+        &[pc()],
+        &[LinkedEventRef::Event(
+            EntityId::parse("event.main.r1-pause").expect("valid event id"),
+        )],
+        None,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed active pc arc");
+
+    let pass_id = tick_pass_id(1).expect("tick pass id");
+    let result = run_day_tick(
+        &store,
+        &client,
+        &journal,
+        &registry,
+        &pass_id,
+        CONFIG_NAME,
+        &pc(),
+        RULES,
+        PC_STATE,
+    )
+    .await;
+    let PipelineError::StageFailed(FlowError::StageFailed { step, message }) =
+        result.expect_err("the player-facing flag pauses the pass")
+    else {
+        panic!("the Paused outcome rides the named day_tick stage failure");
+    };
+    assert_eq!(step, "day_tick");
+    assert_eq!(
+        message, "pass paused at step 4",
+        "resume_step = RECONCILE_STEP (the tick's 0-based step index)"
+    );
+    // The checkpoint barrier NEVER ran (§3b): no checkpoint ref for the
+    // pass and no calendar advance. The named error above IS the signal
+    // (pause = signal, not gate); apply/re-invocation is caller-driven.
+    let refs = store
+        .list_refs(Some(RefKind::Checkpoint))
+        .expect("list refs");
+    assert!(refs.is_empty(), "the barrier never ran: no checkpoint ref");
+    assert_eq!(
+        get_current_day(&store).expect("current day"),
+        Some(0),
+        "the barrier never ran: no calendar advance"
+    );
+    // A1: notify, not gate — the domain is untouched either way.
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM events"), 1);
+    // The simulate step (3) ran BEFORE the pause (4): one live call.
+    assert_eq!(transport.requests().len(), 1);
+    // Characterization pin (CORRECTS §3b's mechanism claim): the
+    // pre-pause chronicle rows (#2 collect, #4 reconcile) REMAIN
+    // VISIBLE. The PipelineCommitExecutor upsert path
+    // (pipeline/wiring.rs:243-312) writes via a bare `store().query()`
+    // BEFORE DoltStoreExecutor sees the effect, so no pass txn is ever
+    // opened and each upsert autocommits at the SQL level. What the
+    // never-run barrier withholds is the dolt versioning commit, the
+    // checkpoint ref, and the calendar advance — pre-existing wiring
+    // behavior, NOT introduced by T9b (fixing it is out of scope).
+    assert_eq!(
+        pass_row_ids(tmp.path(), &pass_id),
+        vec![format!("{pass_id}#2"), format!("{pass_id}#4")],
+        "the pre-pause rows survive as unversioned working-set state"
+    );
+}
+
+/// 0010-T9b §1b/§1c (item 8 payload + item 11): the reconcile row
+/// carries the REAL `ScheduleAdjustmentReport` (window/day pinned, the
+/// R1 flag + day-10 move proposal over the seeded violation), and the
+/// pass is FLAG/PROPOSE-ONLY — the event row is byte-identical after
+/// the tick (zero domain writes). NO arc ⇒ the flag is NOT
+/// player-facing ⇒ NO RequestApproval ⇒ the pass completes (§1e
+/// iff-condition, negative arm).
+#[tokio::test]
+async fn reconcile_report_payload_and_zero_domain_writes() {
+    let tmp = TempStore::new("t9b-report");
+    let store = tmp.create();
+    let jroot = TempRoot::new("t9b-report");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new(vec![response(1)]));
+    let client = client(transport.clone());
+    let registry = registry();
+    seed_schedule_world(&store);
+    seed_r1_event(&store, "event.main.r1-report");
+    let event_id = EntityId::parse("event.main.r1-report").expect("valid event id");
+    let event_before = get_event(&store, &event_id)
+        .expect("read")
+        .expect("seeded event");
+
+    let pass_id = tick_pass_id(1).expect("tick pass id");
+    let report = tick(&store, &client, &journal, &registry, &pass_id).await;
+    assert_eq!(report.day_after, 1, "no pause ⇒ the pass completes");
+
+    let rows = all_rows(&store);
+    let flag = rows
+        .iter()
+        .find(|r| r.rtype == "sim.flag")
+        .expect("flag row");
+    assert_eq!(flag.step_seq, 4);
+    assert_eq!(flag.provenance, Provenance::Authored);
+    assert_eq!(flag.payload["window"], json!([1, 1]));
+    assert_eq!(flag.payload["day"], json!(1));
+    let flags = flag.payload["flags"].as_array().expect("flags array");
+    assert_eq!(flags.len(), 1, "the R1 violation is flagged");
+    assert_eq!(flags[0]["target"], json!("event.main.r1-report"));
+    assert_eq!(
+        flags[0]["player_facing"],
+        json!(false),
+        "no arc ⇒ no marking"
+    );
+    assert!(
+        flags[0]["evidence"][0]
+            .as_str()
+            .expect("evidence token")
+            .starts_with("r1_window_violation"),
+        "the rule token pins the detection"
+    );
+    let proposals = flag.payload["proposals"]
+        .as_array()
+        .expect("proposals array");
+    assert_eq!(proposals.len(), 1);
+    assert_eq!(proposals[0]["target"], json!("event.main.r1-report"));
+    assert_eq!(
+        proposals[0]["change"]["new_scheduled_date"],
+        json!(10),
+        "the move targets the nearest bound"
+    );
+    assert_eq!(proposals[0]["player_facing"], json!(false));
+    assert!(flag.payload["routed"].is_array(), "routed stays an array");
+
+    // Item 11: ZERO domain writes — the event row is byte-identical
+    // (flag/propose-only, A1), and the pass committed normally (no
+    // pause ⇒ the checkpoint barrier ran).
+    assert_eq!(raw_count(tmp.path(), "SELECT COUNT(*) FROM events"), 1);
+    let event_after = get_event(&store, &event_id).expect("read").expect("event");
+    assert_eq!(event_before, event_after, "the domain row is untouched");
+    assert!(raw_count(tmp.path(), "SELECT COUNT(*) FROM chronicle") > 0);
+}
+
+/// 0010-T9b §2c (recorded binding): `pc_attended` = events linked to
+/// ACTIVE arcs the PC participates in. The status filter (Active only —
+/// Proposed is not yet live) and the participation filter BOTH exclude
+/// here: a PROPOSED arc with the PC as participant and an ACTIVE arc
+/// WITHOUT the PC ⇒ NEITHER event is pc_attended ⇒ both R1 flags stay
+/// `player_facing: false` ⇒ no RequestApproval ⇒ the pass completes
+/// (the positive arm — the pause — is the test above).
+#[tokio::test]
+async fn pc_attended_binding_requires_active_arc_and_pc_participation() {
+    let tmp = TempStore::new("t9b-binding");
+    let store = tmp.create();
+    let jroot = TempRoot::new("t9b-binding");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new(vec![response(1)]));
+    let client = client(transport.clone());
+    let registry = registry();
+    seed_schedule_world(&store);
+    seed_r1_event(&store, "event.main.r1-proposed");
+    seed_r1_event(&store, "event.main.r1-nopc");
+    let baker = seed_baker(&store);
+    // Arc 1: PROPOSED + PC participant — the STATUS filter excludes it.
+    create_arc(
+        &store,
+        &EntityId::parse("arc.main.proposed").expect("valid arc id"),
+        &ArcStatus::Proposed,
+        &[pc()],
+        &[pc()],
+        &[LinkedEventRef::Event(
+            EntityId::parse("event.main.r1-proposed").expect("valid event id"),
+        )],
+        None,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed proposed arc");
+    // Arc 2: ACTIVE but the participant is the BAKER — the
+    // PARTICIPATION filter excludes it.
+    create_arc(
+        &store,
+        &EntityId::parse("arc.main.nopc").expect("valid arc id"),
+        &ArcStatus::Active,
+        std::slice::from_ref(&baker),
+        std::slice::from_ref(&baker),
+        &[LinkedEventRef::Event(
+            EntityId::parse("event.main.r1-nopc").expect("valid event id"),
+        )],
+        None,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed active non-pc arc");
+
+    let pass_id = tick_pass_id(1).expect("tick pass id");
+    let report = tick(&store, &client, &journal, &registry, &pass_id).await;
+    assert_eq!(report.day_after, 1, "no pause ⇒ the pass completes");
+    let rows = all_rows(&store);
+    let flag = rows
+        .iter()
+        .find(|r| r.rtype == "sim.flag")
+        .expect("flag row");
+    let flags = flag.payload["flags"].as_array().expect("flags array");
+    assert_eq!(flags.len(), 2, "both R1 violations are flagged");
+    for entry in flags {
+        assert_eq!(
+            entry["player_facing"],
+            json!(false),
+            "the §2c binding excludes both arcs"
+        );
+    }
 }

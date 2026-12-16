@@ -9,7 +9,7 @@
 //!   tables are byte-identical across a run whose reports are
 //!   non-trivial), and
 //! * the sweep re-run guard — a committed window re-runs as a no-op
-//!   success (the 7-row completeness set, T8 extension).
+//!   success (the 8-row completeness set, T8 extension).
 //!
 //! The B2 byte-identity claim is pinned END-TO-END here: for a
 //! single-day window the fold and the sweep stages 5/6/7 plan the
@@ -17,8 +17,17 @@
 //! identical (the shared-`plan_t8_fold` rationale, verified through
 //! the real drivers rather than at the planner level).
 //!
-//! Observation surface: the t7_seam template (raw engine reads of
-//! COMMITTED state — `pass_row_ids` / `raw_table_dump`).
+//! Observation surface: the t7_seam template — raw engine reads of
+//! COMMITTED state (`pass_row_ids` / `raw_table_dump`) PLUS the
+//! store-handle working-set witness (`all_rows`). T9b PAUSE SEMANTICS
+//! DIVERGE BY WORLD (flagged in the seam report): THIS t8 world's day
+//! fold emits ZERO domain writes, so no SQL transaction is left open
+//! on the connection and the wiring upsert path AUTOCOMMITS the
+//! sweep's eight rows into the shared working set — a raw fresh-
+//! connection read SEES them (pinned below). The t7 world's day fold
+//! emits belief/drift inserts that leave an open transaction absorbing
+//! the pre-pause rows (invisible to raw reads — t7_seam pins that
+//! case). See batch.rs's Paused-arm comment (T9b §3b correction).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,7 +40,7 @@ use serious_tavern::arcs::{ArcStatus, LinkedEventRef, create_arc};
 use serious_tavern::calendar::{Date, init_play_state};
 use serious_tavern::characters::{Provenance as CharacterProvenance, create_character};
 use serious_tavern::chronicle::{self, ChronicleRecord, Provenance, RecordFilter, Visibility};
-use serious_tavern::flow::Journal;
+use serious_tavern::flow::{FlowError, Journal};
 use serious_tavern::ids::EntityId;
 use serious_tavern::items::{Provenance as ItemProvenance, create_catalog_item, create_owned_item};
 use serious_tavern::llm::{
@@ -40,6 +49,7 @@ use serious_tavern::llm::{
 use serious_tavern::orgs::{
     CohesionInputs, OrgStructure, Provenance as OrgProvenance, StockItem, create_org,
 };
+use serious_tavern::pipeline::PipelineError;
 use serious_tavern::simulation::{run_skip_window, tick_pass_id};
 use serious_tavern::store::{EventRecord, Store, create_event};
 
@@ -204,6 +214,52 @@ async fn skip(
     )
     .await
     .expect("run_skip_window")
+}
+
+/// The T9b pause variant of [`skip`]: a player-facing schedule item
+/// (§1e) makes the sweep's step 8 ride `RequestApproval` LAST ⇒ the
+/// runner pauses ⇒ the invocation terminates with the NAMED Paused
+/// error (pause = signal, not gate — simulation_tick.rs's
+/// reconcile-pause precedent). The error is pinned HERE so every call
+/// site stays a one-liner. The 8 sweep rows RIDE THE WORKING SET and
+/// the pause skips the commit barrier (batch.rs :1696-1707). Unlike
+/// the t7 world, THIS world's day fold emits zero domain writes, so
+/// no transaction is open on the connection and the wiring upsert
+/// path AUTOCOMMITS them into the shared working set: they are
+/// visible BOTH via the store handle (`all_rows`) AND to a raw
+/// fresh-connection read (`pass_row_ids`) — pinned at each call site.
+/// `resume_step` is the RUNNER index (7); the schedule row is step 8.
+async fn skip_paused(
+    store: &Store,
+    client: &LlmClient,
+    journal: &Journal,
+    registry: &Registry,
+    start: i64,
+    end: i64,
+) {
+    let result = run_skip_window(
+        store,
+        client,
+        journal,
+        registry,
+        start,
+        end,
+        CONFIG_NAME,
+        &pc(),
+        RULES,
+        PC_STATE,
+    )
+    .await;
+    let PipelineError::StageFailed(FlowError::StageFailed { step, message }) =
+        result.expect_err("the player-facing schedule item pauses the sweep")
+    else {
+        panic!("the Paused outcome rides the named window_sweep stage failure");
+    };
+    assert_eq!(step, "window_sweep");
+    assert_eq!(
+        message, "sweep paused at step 7",
+        "resume_step = the RUNNER index (7); the schedule row is step 8"
+    );
 }
 
 // --- observation helpers (t7_seam templates) ---------------------------------
@@ -588,7 +644,12 @@ async fn fold_and_sweep_materialize_t8_reports() {
 
     let transport = Arc::new(FakeTransport::new(vec![response(1)]));
     let client = client(transport);
-    skip(&store, &client, &journal, &registry, 1, 1).await;
+    // T9b: the t8 world yields player-facing pending items ⇒ the
+    // sweep's step 8 rides RequestApproval LAST ⇒ the run PAUSES (the
+    // named error is pinned by the helper); the day fold committed
+    // normally BEFORE the pause, so the day-row pins below read the
+    // committed state while the sweep-row pins read the WORKING SET.
+    skip_paused(&store, &client, &journal, &registry, 1, 1).await;
 
     // The day fold (step-2 row): the EXISTING `bookkeeping` key grows
     // the three T8 keys (additive — the T6/T7 keys survive alongside).
@@ -623,16 +684,40 @@ async fn fold_and_sweep_materialize_t8_reports() {
         "the fold's consistency report"
     );
 
-    // The sweep window [1,1]: SEVEN rows under the window-scoped pass
-    // id (T6 steps 1/2 + T7 steps 3/4 + T8 steps 5/6/7 — the guard's
-    // completeness set).
+    // The sweep window [1,1]: EIGHT rows under the window-scoped pass
+    // id (T6 steps 1/2 + T7 steps 3/4 + T8 steps 5/6/7 + T9 step 8 —
+    // the guard's completeness set). T9b PAUSE SEMANTICS, t8 WORLD:
+    // the trailing RequestApproval pauses the sweep BEFORE the commit
+    // barrier, and the eight rows ride the WORKING SET — BUT unlike
+    // the t7 world they are ALSO visible to the raw fresh-connection
+    // read: this world's day fold emits zero domain writes (no seed
+    // chronicle records ⇒ no propagation appends; no edges ⇒ no
+    // drift appends), so no SQL transaction is left open on the
+    // connection and the wiring upsert path AUTOCOMMITS each row
+    // into the shared working set (batch.rs Paused-arm comment,
+    // T9b §3b). The t7 world's day-fold inserts leave an open
+    // transaction that absorbs the pre-pause rows (t7_seam pins that
+    // case) — the divergence is world-data dependent (flagged).
     let sweep_pass = "sim_sweep_d1_d1";
+    let expected_sweep_rows = (1..=8)
+        .map(|step| format!("{sweep_pass}#{step}"))
+        .collect::<Vec<_>>();
     assert_eq!(
         pass_row_ids(tmp.path(), sweep_pass),
-        (1..=7i64)
-            .map(|i| format!("{sweep_pass}#{i}"))
-            .collect::<Vec<_>>(),
-        "the sweep commits all seven rows"
+        expected_sweep_rows,
+        "the pre-pause upserts autocommit into the shared working set: \
+         a raw read SEES all eight rows (no absorbing txn in this world)"
+    );
+    let mut sweep_steps: Vec<usize> = rows
+        .iter()
+        .filter(|r| r.pass_id == sweep_pass)
+        .map(|r| r.step_seq)
+        .collect();
+    sweep_steps.sort_unstable();
+    assert_eq!(
+        sweep_steps,
+        (1..=8usize).collect::<Vec<_>>(),
+        "the working set materializes the full eight-row completeness set"
     );
     let t8_rows = [
         (
@@ -737,7 +822,13 @@ async fn t8_stages_write_zero_domain_rows() {
 
     let transport = Arc::new(FakeTransport::new(vec![response(1)]));
     let client = client(transport);
-    skip(&store, &client, &journal, &registry, 1, 1).await;
+    // T9b: the run PAUSES at the sweep's trailing RequestApproval (the
+    // named error is pinned by the helper) — the pause skips the commit
+    // barrier, so the RAW dumps below witness the committed surface
+    // (the day fold's writes, if any landed in these tables, plus the
+    // untouched seed). The helper's pinned pause ALSO witnesses the
+    // run happened: the sweep reached its step 8 on the working set.
+    skip_paused(&store, &client, &journal, &registry, 1, 1).await;
 
     // The run's reports are NON-TRIVIAL (seed_t8_world pins drift,
     // plot, and consistency content) — yet every domain table is
@@ -765,20 +856,38 @@ async fn committed_window_reruns_as_noop() {
 
     let transport = Arc::new(FakeTransport::new(vec![response(1)]));
     let client = client(transport);
-    skip(&store, &client, &journal, &registry, 1, 1).await;
+    // T9b: the first run PAUSES (player-facing pending items ⇒
+    // RequestApproval rides step 8 LAST — the named error is pinned by
+    // the helper). The day unit committed normally BEFORE the sweep
+    // (per-day barrier), but the sweep's eight rows ride the WORKING
+    // SET (the pause skipped the commit barrier).
+    skip_paused(&store, &client, &journal, &registry, 1, 1).await;
 
-    // Pin the committed state: the full chronicle (every table column
-    // serialized) and the sweep pass's row ids.
+    // Pin the RAW state after the pause: the chronicle dump holds the
+    // committed day rows PLUS the eight sweep rows — this world's day
+    // fold emits zero domain writes, so no transaction is open on the
+    // connection and the wiring upsert path AUTOCOMMITS the pre-pause
+    // rows into the shared working set (a raw read sees them; the t7
+    // world's open transaction absorbs them — t7_seam pins that case).
+    // The barrier still never ran: no dolt versioning commit.
     let chronicle_before = raw_table_dump(tmp.path(), "chronicle");
     let sweep_rows = pass_row_ids(tmp.path(), "sim_sweep_d1_d1");
-    assert_eq!(sweep_rows.len(), 7, "the first run commits all seven rows");
+    assert_eq!(
+        sweep_rows,
+        (1..=8)
+            .map(|step| format!("sim_sweep_d1_d1#{step}"))
+            .collect::<Vec<_>>(),
+        "the pre-pause upserts autocommit into the shared working set"
+    );
 
     // Re-run the SAME window: the resume anchor sees the committed
     // day ⇒ zero day units (no LLM calls — the transport is spent),
-    // and the sweep's 7-row completeness guard (T8 extension) sees
-    // the committed steps ⇒ a no-op SUCCESS, not an error and not a
+    // and the re-run guard (sweep_rows_committed, T8 extension) reads
+    // via the STORE HANDLE ⇒ it sees the WORKING SET's complete
+    // eight-row set ⇒ a no-op SUCCESS, not an error and not a
     // duplicate write.
-    skip(&store, &client, &journal, &registry, 1, 1).await;
+    let rerun = skip(&store, &client, &journal, &registry, 1, 1).await;
+    assert!(rerun.days.is_empty(), "day 1 is committed: no day units");
 
     assert_eq!(
         raw_table_dump(tmp.path(), "chronicle"),

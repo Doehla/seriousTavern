@@ -40,7 +40,17 @@ mod checkpoint;
 mod lod;
 mod pass_id;
 mod protected;
+mod schedule;
 mod tick;
+
+pub use schedule::{
+    ApplyDecision, ApplyOutcome, ApplyRequest, Confirmation, DependentAdjustment,
+    DispositionRecord, RoutedItem, ScheduleAdjustmentReport, ScheduleApplyError, ScheduleChange,
+    ScheduleFlag, ScheduleFlagKind, ScheduleInspectInput, SchedulePreloadError, SchedulePreloads,
+    ScheduleProposal, ScheduleValidationError, apply_schedule_adjustment,
+    ensure_disposition_tables, get_disposition, merge_routed_items, plan_schedule_adjustments,
+    schedule_preloads, validate_proposal,
+};
 
 pub use batch::{BatchContext, BatchReport, run_skip_window};
 pub use bookkeeping::{
