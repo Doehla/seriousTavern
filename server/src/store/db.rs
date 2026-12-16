@@ -126,6 +126,7 @@ impl Store {
         crate::prompt_config::ensure_tables(&store)?;
         crate::memory::ensure_tables(&store)?;
         crate::simulation::ensure_disposition_tables(&store)?;
+        crate::chapters::ensure_tables(&store)?;
         Ok(store)
     }
 
@@ -162,6 +163,7 @@ impl Store {
         crate::prompt_config::ensure_tables(&store)?;
         crate::memory::ensure_tables(&store)?;
         crate::simulation::ensure_disposition_tables(&store)?;
+        crate::chapters::ensure_tables(&store)?;
         Ok(store)
     }
 

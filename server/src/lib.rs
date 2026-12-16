@@ -8,6 +8,7 @@ pub mod assembly;
 pub mod beliefs;
 pub mod calendar;
 pub mod campaign;
+pub mod chapters;
 pub mod characters;
 pub mod chronicle;
 pub mod cli;
