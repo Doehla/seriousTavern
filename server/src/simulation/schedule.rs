@@ -78,11 +78,14 @@ use doltlite::Value;
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::Date;
+use crate::characters::get_character;
 use crate::chronicle::{
     ChronicleError, ChronicleRecord, Provenance, Visibility, append, provenance_to_text,
 };
+use crate::edges::get_edge;
 use crate::ids::EntityId;
 use crate::items::{CatalogItem, ItemError, OwnedItem, list_catalog_items, list_owned_items};
+use crate::orgs::get_org;
 use crate::simulation::SimulationError;
 use crate::simulation::bookkeeping::{
     ConsistencyFlag, ConsistencyKind, DeadlineClockItem, DeadlineClockItemKind, ObligationItem,
@@ -93,6 +96,7 @@ use crate::store::{
     EventError, EventRecord, ResourceReq, Store, StoreError, StoreWrite, WriteOp, get_event,
     list_events_scheduled_between, update_event,
 };
+use crate::threads::get_thread;
 
 // --- error vocabulary ------------------------------------------------------------
 
@@ -208,6 +212,11 @@ pub enum ScheduleApplyError {
     /// The disposition chronicle row failed (invalid record or duplicate
     /// `(pass_id, step_seq)` addressing).
     Chronicle(ChronicleError),
+    /// The routed-apply unit refused (0010-T13 P7): re-validation
+    /// against CURRENT state (the named validation variant passes
+    /// through — a dead routed subject is a stale refusal that rejects
+    /// the WHOLE unit; no partial write).
+    RoutedApply(ScheduleValidationError),
 }
 
 impl fmt::Display for ScheduleApplyError {
@@ -217,6 +226,7 @@ impl fmt::Display for ScheduleApplyError {
             Self::Event(e) => write!(f, "schedule apply: event store failed: {e}"),
             Self::Store(e) => write!(f, "schedule apply: store transaction failed: {e}"),
             Self::Chronicle(e) => write!(f, "schedule apply: disposition chronicle failed: {e}"),
+            Self::RoutedApply(e) => write!(f, "routed apply refused: {e}"),
         }
     }
 }
@@ -1744,6 +1754,249 @@ fn run_apply_unit(store: &Store, request: &ApplyRequest) -> Result<(), ScheduleA
     append(store, &disposition_record(request, decision, &reasoning))
         .map_err(ScheduleApplyError::Chronicle)?;
     Ok(())
+}
+
+// --- routed apply (0010-T13 F2: the database commit of routed material) --------------
+
+/// The routed-apply chronicle rtype (the relaxed rtype grammar admits
+/// it: two word segments — the `DISPOSITION_RTYPE` precedent, 0008-T2-R1).
+const ROUTED_APPLY_RTYPE: &str = "sim.routed_apply";
+
+/// The routed-apply chronicle step index (0010-T13 P7): step 7 — never
+/// collides with the tick's stage steps 0-6 (detect/pause/collect/
+/// simulate/reconcile/summarize/emit), so the apply row's id
+/// `{pass_id}#7` never collides with a stage row.
+pub const ROUTED_APPLY_STEP: usize = 7;
+
+/// The routed-apply chronicle scope (the tick's `TICK_SCOPE` — private
+/// in tick.rs; the value is pinned here with a cross-reference, the
+/// `SCHEDULE_EVENT_HORIZON_DAYS` precedent).
+const ROUTED_APPLY_SCOPE: &str = "simulation";
+
+/// The routed-apply request (0010-T13 F2/P7 — the ONE committed unit):
+/// owned inputs (the driver hands over the pass's merged routed items +
+/// the protected id set; the unit splits, revalidates, and commits).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RoutedApplyRequest {
+    /// The caller-provided chronicle pass id (addressing).
+    pub pass_id: String,
+    /// The caller-provided chronicle step index (addressing; the apply
+    /// row id is `{pass_id}#{step_seq}` — the tick driver passes
+    /// [`ROUTED_APPLY_STEP`], which never collides with a stage step).
+    pub step_seq: usize,
+    /// The caller-provided day number (the apply row's day).
+    pub day: i64,
+    /// The EXPLICIT provenance split (the [`ApplyRequest`] precedent:
+    /// Authored = player-confirmed, Simulated = AI-GM-applied).
+    pub provenance: Provenance,
+    /// The pass's merged routed items ([`merge_routed_items`] output —
+    /// A7 passthrough material; T13 owns their apply).
+    pub items: Vec<RoutedItem>,
+    /// The protected id set (`protected_event_ids`): an item whose
+    /// subject (comma-separated segments) touches a protected id
+    /// DEFERS to the approval surface — never a silent write (P7).
+    pub protected: BTreeSet<EntityId>,
+}
+
+/// The routed-apply outcome (deterministic — sorted lists, no wall
+/// clock, no commit hashes; the caller's addressing pins identity):
+/// `row_id` is the committed apply row's id (`None` when nothing was
+/// committable — the unit skips the txn entirely, no row), `applied`/
+/// `deferred` are the sorted, deduplicated subject strings.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RoutedApplyOutcome {
+    /// The committed apply row's id `{pass_id}#{step_seq}`, or `None`
+    /// when no item was committable (no row, no txn).
+    pub row_id: Option<String>,
+    /// The applied subjects (sorted — byte-identical outcomes).
+    pub applied: Vec<String>,
+    /// The deferred subjects (protected-target hits — the approval
+    /// surface; sorted).
+    pub deferred: Vec<String>,
+}
+
+/// Apply the pass's routed items (0010-T13 F2 user ruling: "the apply
+/// should be the database committing"). ONE transaction per unit (the
+/// [`apply_schedule_adjustment`] precedent):
+///
+/// 1. **split** — an item whose subject (comma-separated segments)
+///    touches a PROTECTED id is DEFERRED (the approval surface —
+///    never a silent write, P7); the rest are committable.
+/// 2. **revalidate** — every parseable committable subject in a
+///    mutable domain (thread/edge/character/org — the routed
+///    material's live-record domains) must resolve to a live record;
+///    a dead subject is a named stale refusal that REFUSES THE WHOLE
+///    unit (no partial write). `t8_consistency` items skip the
+///    liveness check (recorded disposition — see
+///    [`revalidate_routed_item`]).
+/// 3. **commit** — begin ⇒ ONE `sim.routed_apply` chronicle row
+///    (`{pass_id}#{step_seq}`, GM, explicit provenance, carrying the
+///    applied/deferred subject sets) ⇒ commit. Any mid-unit failure
+///    aborts (ROLLBACK). An empty committable set SKIPS the txn
+///    entirely (no row).
+pub fn apply_routed_items(
+    store: &Store,
+    request: &RoutedApplyRequest,
+) -> Result<RoutedApplyOutcome, ScheduleApplyError> {
+    // 1. split + 2. revalidate (a flag-time subject may be stale —
+    //    the `apply_schedule_adjustment` re-validate-first precedent).
+    let mut applied: Vec<String> = Vec::new();
+    let mut deferred: Vec<String> = Vec::new();
+    for item in &request.items {
+        let protected_hit = item.subject.split(',').any(|segment| {
+            EntityId::parse(segment.trim())
+                .ok()
+                .is_some_and(|id| request.protected.contains(&id))
+        });
+        if protected_hit {
+            deferred.push(item.subject.clone());
+            continue;
+        }
+        revalidate_routed_item(store, item)?;
+        applied.push(item.subject.clone());
+    }
+    // Deterministic outcomes: sorted, deduplicated (two routed items
+    // may share a subject — the row records DISTINCT subjects).
+    applied.sort();
+    applied.dedup();
+    deferred.sort();
+    deferred.dedup();
+
+    // Nothing committable ⇒ skip the txn entirely (no row).
+    if applied.is_empty() {
+        return Ok(RoutedApplyOutcome {
+            row_id: None,
+            applied,
+            deferred,
+        });
+    }
+
+    // 3. ONE transaction: the apply row + the durable commit.
+    let row_id = format!("{}#{}", request.pass_id, request.step_seq);
+    // Replay guard (0010-T13): the tick path re-runs a COMMITTED pass
+    // (replay without rewind — the bookkeeping "rows replace byte-identically"
+    // determinism contract). If the disposition row is already present, the
+    // pass was already applied: succeed WITHOUT re-opening the txn — no
+    // `DuplicateId` refusal (which [`append`] raises on the derived id) and
+    // no empty dolt commit. The routed material is deterministic, so the
+    // existing row IS the would-be row (byte-identical). This is the
+    // routed-apply twin of the pipeline executor's chronicle upsert for the
+    // stage rows (wiring.rs `INSERT OR REPLACE`).
+    let present = store
+        .query(
+            "SELECT id FROM chronicle WHERE id = ?",
+            &[Value::Text(row_id.clone())],
+        )
+        .map_err(ScheduleApplyError::Store)?;
+    if !present.is_empty() {
+        return Ok(RoutedApplyOutcome {
+            row_id: Some(row_id),
+            applied,
+            deferred,
+        });
+    }
+    store.begin().map_err(ScheduleApplyError::Store)?;
+    let result = append(store, &routed_apply_record(request, &applied, &deferred))
+        .map_err(ScheduleApplyError::Chronicle);
+    if result.is_err() {
+        let _ = store.abort();
+    }
+    result?;
+    store
+        .commit(&routed_commit_message(request))
+        .map_err(ScheduleApplyError::Store)?;
+
+    Ok(RoutedApplyOutcome {
+        row_id: Some(row_id),
+        applied,
+        deferred,
+    })
+}
+
+/// Revalidate ONE committable routed item against CURRENT state (P7:
+/// revalidate before apply). Parseable subjects in a MUTABLE domain
+/// (thread/edge/character/org) must resolve to a live record; a dead
+/// subject is a named stale refusal
+/// ([`ScheduleValidationError::UnknownTarget`] — the pinned
+/// "dangling ⇒ stale" vocabulary; the subject id rides the field) that
+/// REFUSES THE WHOLE unit. Non-mutable domains and unparseable segments
+/// pass (the unit revalidates only what it can check).
+///
+/// `t8_consistency` items SKIP the liveness check entirely (recorded
+/// disposition): their subjects ride T8's flag-time validation, and
+/// the DanglingRef gate is dead by construction on the tick path
+/// (`simulate_stage` emits zero chronicle rows — the gate fires only on
+/// simulated chronicle INSERTs carrying `asserted_facts`).
+fn revalidate_routed_item(store: &Store, item: &RoutedItem) -> Result<(), ScheduleApplyError> {
+    if item.source == "t8_consistency" {
+        return Ok(());
+    }
+    for segment in item.subject.split(',') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let Ok(id) = EntityId::parse(segment) else {
+            continue; // not a mutable-domain entity ref
+        };
+        let live = match (id.domain(), id.kind()) {
+            ("thread", _) => get_thread(store, &id, None).map_err(read_error)?.is_some(),
+            ("rel", "edge") => get_edge(store, &id, None).map_err(read_error)?.is_some(),
+            ("char", _) => get_character(store, &id, None)
+                .map_err(read_error)?
+                .is_some(),
+            ("org", _) => get_org(store, &id, None).map_err(read_error)?.is_some(),
+            _ => true, // non-mutable domain — nothing to revalidate
+        };
+        if !live {
+            return Err(ScheduleApplyError::RoutedApply(
+                ScheduleValidationError::UnknownTarget {
+                    event_id: segment.to_string(),
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Map a liveness read failure onto the routed-apply error surface
+/// (the four domain errors all convert into [`StoreError`]).
+fn read_error(e: impl Into<StoreError>) -> ScheduleApplyError {
+    ScheduleApplyError::RoutedApply(ScheduleValidationError::Store(e.into()))
+}
+
+/// Build the ONE routed-apply chronicle record (history — the
+/// [`disposition_record`] precedent): caller addressing, tick scope,
+/// GM-visible, carrying the explicit provenance + the applied/deferred
+/// subject sets (the disposition of the routed material).
+fn routed_apply_record(
+    request: &RoutedApplyRequest,
+    applied: &[String],
+    deferred: &[String],
+) -> ChronicleRecord {
+    ChronicleRecord {
+        pass_id: request.pass_id.clone(),
+        step_seq: request.step_seq,
+        day: request.day,
+        scope: ROUTED_APPLY_SCOPE.to_string(),
+        rtype: ROUTED_APPLY_RTYPE.to_string(),
+        payload: serde_json::json!({
+            "applied": applied,
+            "deferred": deferred,
+            "provenance": provenance_to_text(request.provenance),
+        }),
+        visibility: Visibility::Gm,
+        provenance: request.provenance,
+    }
+}
+
+/// The deterministic commit message (the [`commit_message`] precedent:
+/// derived from the caller's addressing alone — no wall clock).
+fn routed_commit_message(request: &RoutedApplyRequest) -> String {
+    format!(
+        "{} {}#{} day={}",
+        ROUTED_APPLY_RTYPE, request.pass_id, request.step_seq, request.day
+    )
 }
 
 // --- preloads (§3.2: the driver does ALL store reads; planners stay pure) -----------

@@ -490,10 +490,14 @@ fn summarize_stage<'a>(
 
 /// Assemble the two-stage per-day pass (§2.1): `[collect, summarize]` —
 /// NOT the 7-stage `tick_pass` (the tick's step-4/6 rows `sim.flag` /
-/// `sim.report` are per-tick artifacts, not day facts; the window-level
-/// flag/report belongs to T9 / later digest tickets). Later tickets
-/// split/insert stage bodies without reworking this builder (T5 LOD,
-/// T6-T8 bookkeeping — the tick.rs:345-349 precedent).
+/// `sim.report` are per-tick artifacts, not day facts). Window-level
+/// flags are T9's; the WINDOW-LEVEL report (the multi-day sweep's
+/// report artifact — the window analogue of the tick report) is
+/// DEFERRED to Phase 7 UI per the 0010-T13 F1 ruling: T13 filled the
+/// TICK-level report's data layer only (awareness digest collected,
+/// recorded, visibility-tagged; surfacing/formatting comes with the
+/// UI). Later tickets split/insert stage bodies without reworking this
+/// builder (T5 LOD, T6-T8 bookkeeping — the tick.rs:345-349 precedent).
 pub fn batch_day_pass<'a>() -> Pass<BatchContext<'a>> {
     Pass {
         name: DAY_PASS_NAME,

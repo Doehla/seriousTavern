@@ -40,6 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::arcs::{ArcError, ArcStatus, LinkedEventRef, list_arcs};
 use crate::assembly::{AssembledPrompt, AssemblyInputs};
+use crate::beliefs::{Belief, beliefs_held_by_holder};
 use crate::calendar::{Date, advance_day, get_current_day};
 use crate::campaign::sha256_hex;
 use crate::characters::list_characters;
@@ -71,10 +72,12 @@ use super::bookkeeping::{
     bookkeeping_t8_preloads, bookkeeping_window_preloads, drift_insert_effects, plan_t8_fold,
     propagation_insert_effects,
 };
+use super::report::build_awareness_digest;
 use super::{
     ArcSummary, BookkeepingInput, DriftInput, LodInputs, LodManifest, LodPlan, PropagationInput,
-    RoutedItem, ScheduleAdjustmentReport, ScheduleInspectInput, SimulationError, ThreadState,
-    ThreadSummary, ValidationGate, ValidationGateExecutor, WindowIncrement, anchored_entities,
+    ROUTED_APPLY_STEP, RoutedApplyRequest, RoutedItem, ScheduleAdjustmentReport,
+    ScheduleInspectInput, SimulationError, ThreadState, ThreadSummary, ValidationGate,
+    ValidationGateExecutor, WindowIncrement, anchored_entities, apply_routed_items,
     fidelity_directives, merge_routed_items, parse_tick_pass_id, plan_deadlines_clocks, plan_drift,
     plan_lod, plan_obligations, plan_propagation, plan_schedule_adjustments, protected_event_ids,
     schedule_preloads,
@@ -146,6 +149,30 @@ pub struct T9SeamInputs {
     /// The merged routed passthrough items, sorted by
     /// (source, source_ref, subject) — [`merge_routed_items`].
     pub routed: Vec<RoutedItem>,
+}
+
+/// The T13 seam inputs (0010-T13 §0): the driver-preloaded awareness
+/// inputs the emit stage folds into its digest — the same option-(a)
+/// pattern as [`T9SeamInputs`] (stage purity: every store read happens
+/// driver-side; [`emit_stage`] stays PURE over the context).
+#[derive(Clone)]
+pub struct T13SeamInputs {
+    /// The PC's belief set, driver-preloaded via
+    /// `beliefs_held_by_holder(store, pc, None)` — UNFILTERED audience:
+    /// the GM report row carries EVERY item tagged (§1.1 present-and-
+    /// tagged, never absent); player readers filter at read time
+    /// (`digest_items_for_audience`). An empty set is FINE (a PC with
+    /// no beliefs ⇒ an empty digest, never an error — T-b).
+    pub pc_beliefs: Vec<Belief>,
+    /// Cited anchoring-conflict trace refs (`{pass_id}#{step_seq}` or
+    /// the `#anchoring`-suffixed conflict-row ids). Production passes
+    /// EMPTY: the tick path cannot MINT anchoring conflicts —
+    /// `simulate_stage` emits ZERO chronicle rows and the validation
+    /// gate fires only on simulated chronicle INSERTs whose payload
+    /// carries `asserted_facts` (produced in-tree by tests only). Tests
+    /// inject refs through this seam (T-h); the digest CITES them
+    /// (GM-tagged, F9-lite), never duplicates them.
+    pub conflict_refs: Vec<String>,
 }
 
 // --- context & report (§2/§4) ----------------------------------------------------
@@ -221,6 +248,11 @@ pub struct TickContext<'a> {
     /// runs the PURE planner over them and serializes the report into
     /// its ONE row (§1b/§1c: flag/propose-only, zero domain writes).
     pub t9: T9SeamInputs,
+    /// T13 awareness seam inputs (0010-T13 §0): the driver-preloaded PC
+    /// belief set + cited anchoring-conflict refs — `emit_stage` folds
+    /// them into the `sim.report` row's `digest_items`/`awareness` keys
+    /// (additive: the phase-1-5 APIs stay untouched, AC11).
+    pub t13: T13SeamInputs,
 }
 
 /// The phase-7 report as a RETURN value alongside the `sim.report` row
@@ -248,6 +280,14 @@ pub struct TickReport {
     /// in salience order — the same manifest that rides the EMIT row's
     /// `steps` slot (the manifest replaces the static stage-name list).
     pub manifest: LodManifest,
+    /// The routed items DEFERRED by the post-pass routed apply
+    /// (0010-T13 F2): subjects whose routed id touched a PROTECTED
+    /// entity — never silently written (AC10's approval surface: the
+    /// mid-pass `approval_reason` covers player-adjacent routed items;
+    /// the deferral rides the report as DATA per the F1 disposition —
+    /// window-level UI surfacing is Phase 7). Empty when nothing was
+    /// routed or nothing was protected.
+    pub routed_deferred: Vec<String>,
 }
 
 // --- error helpers (§9.1 named failures) -----------------------------------------
@@ -606,14 +646,20 @@ fn summarize_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Ef
 /// 6 — emit: the GM-side report. ONE row — rtype `sim.report`, payload
 /// `{steps, digest_items, awareness}`, visibility Gm (§3), provenance
 /// Simulated. `steps` is the T5 manifest-items slot (the manifest
-/// replaces the static stage-name list); `digest_items` is empty in T2
-/// (player-facing awareness + visibility-filtered digest are later
-/// tickets — zero invention).
+/// replaces the static stage-name list). `digest_items`/`awareness` are
+/// the T13 awareness digest ([`build_awareness_digest`]): the
+/// driver-preloaded PC beliefs + cited anchoring-conflict refs folded
+/// into visibility-tagged chronicle-trace citations. The row carries
+/// the FULL (GM-audience) item set — player readers filter at read time
+/// via `digest_items_for_audience` (§1.1 present-and-tagged, never
+/// absent; AC9).
 fn emit_stage<'a>(ctx: &TickContext<'a>) -> Result<(TickContext<'a>, Vec<Effect>), FlowError> {
+    let digest =
+        build_awareness_digest(&ctx.t13.pc_beliefs, &ctx.t13.conflict_refs, Visibility::Gm);
     let payload = serde_json::json!({
         "steps": ctx.lod_plan.manifest,
-        "digest_items": [],
-        "awareness": "deferred",
+        "digest_items": digest.items,
+        "awareness": digest.awareness,
     });
     let effect = tick_row_effect(
         ctx,
@@ -1053,6 +1099,19 @@ pub async fn run_day_tick(
         &drift.proposals,
         &t8_fold.plot_review.assessments,
     );
+    // T13 awareness preload (0010-T13 §0): the PC's belief set —
+    // UNFILTERED audience (the GM report row carries every item tagged,
+    // §1.1 present-and-tagged; player readers filter at read time). A
+    // non `char`/`org` PC domain fails HERE, named (BadHolder
+    // passthrough — T-b); an empty belief set is fine (empty digest).
+    let pc_beliefs = beliefs_held_by_holder(store, pc, None)
+        .map_err(|e| driver_error(format!("pc-belief pre-read: {e}")))?;
+    // T13 F2: capture the routed items + the protected id set for the
+    // post-pass routed apply — the context moves into `run`, and the
+    // apply is driver-owned post-pass work that runs ONLY on Success
+    // (the Paused/Failed arms return above — §9.2 item 2).
+    let routed_for_apply = routed.clone();
+    let protected_for_apply = protected.clone();
     let ctx = TickContext {
         pass_id: pass_id.to_string(),
         day_before,
@@ -1077,6 +1136,15 @@ pub async fn run_day_tick(
             pc_attended,
             routed,
         },
+        // T13: production passes NO conflict refs — the tick path cannot
+        // mint anchoring conflicts (the validation gate fires only on
+        // simulated chronicle INSERTs carrying `asserted_facts`, and
+        // `simulate_stage` emits zero chronicle rows); tests inject
+        // refs through this seam (T-h).
+        t13: T13SeamInputs {
+            pc_beliefs,
+            conflict_refs: Vec::new(),
+        },
     };
     // T12 S2: the validation gate wraps the commit executor (F2a:
     // gated writes never reach the pipeline's state commit).
@@ -1085,8 +1153,27 @@ pub async fn run_day_tick(
     let mut dolt = DoltStoreExecutor::new(store);
     let commit = PipelineCommitExecutor::new(&mut dolt);
     let mut executor = ValidationGateExecutor::new(commit, gate);
-    match run(&tick_pass(), pass_id, ctx, &mut executor) {
-        Outcome::Success { .. } => {}
+    // The pass runs; the Success arm additionally performs the T13 F2
+    // post-pass routed apply — the match yields the deferred subjects
+    // (the Failed/Paused arms return before any apply, §9.2 item 2).
+    let routed_deferred = match run(&tick_pass(), pass_id, ctx, &mut executor) {
+        Outcome::Success { .. } => {
+            // T13 F2 post-pass routed apply (BEFORE the tier-1
+            // promotion): the merged routed items commit as ONE unit —
+            // revalidated against live state, protected targets DEFER
+            // to the approval surface (never a silent write, AC10).
+            let request = RoutedApplyRequest {
+                pass_id: pass_id.to_string(),
+                step_seq: ROUTED_APPLY_STEP,
+                day: day_after,
+                provenance: Provenance::Authored,
+                items: routed_for_apply,
+                protected: protected_for_apply,
+            };
+            let outcome = apply_routed_items(store, &request)
+                .map_err(|e| driver_error(format!("routed apply: {e}")))?;
+            outcome.deferred
+        }
         Outcome::Failed(f) => return Err(PipelineError::StageFailed(f.error)),
         // T9b: REACHABLE since the reconcile stage can emit
         // RequestApproval (player-facing items pending — §1e). The
@@ -1103,7 +1190,7 @@ pub async fn run_day_tick(
         Outcome::Paused { resume_step, .. } => {
             return Err(driver_error(format!("pass paused at step {resume_step}")));
         }
-    }
+    };
 
     // 7. Tier-1 promotion (driver-owned, AFTER the pass). The summary text
     //    is the simulation output verbatim; the sources are this tick's
@@ -1141,5 +1228,6 @@ pub async fn run_day_tick(
         simulated_output,
         promoted: compaction.promoted > 0,
         manifest,
+        routed_deferred,
     })
 }

@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 
 use serious_tavern::arcs::{ArcStatus, LinkedEventRef, create_arc};
+use serious_tavern::beliefs::{BeliefStance, BeliefSubject, create_belief};
 use serious_tavern::calendar::{Date, get_current_day, init_play_state};
 use serious_tavern::characters::{Provenance as CharacterProvenance, create_character};
 use serious_tavern::chronicle::{self, ChronicleRecord, Provenance, RecordFilter, Visibility};
@@ -34,7 +35,9 @@ use serious_tavern::memory::list_summaries;
 use serious_tavern::pipeline::PipelineError;
 use serious_tavern::prompt_config::resolve;
 use serious_tavern::simulation::{
-    Disposition, LodTier, TickReport, day_checkpoint_ref, run_day_tick, tick_pass_id,
+    DigestItem, Disposition, LodTier, ROUTED_APPLY_STEP, RoutedApplyRequest, RoutedItem,
+    ScheduleApplyError, ScheduleValidationError, TickReport, apply_routed_items,
+    day_checkpoint_ref, digest_items_for_audience, run_day_tick, tick_pass_id,
 };
 use serious_tavern::store::refs::RefKind;
 use serious_tavern::store::{EventRecord, Store, create_event, get_event};
@@ -671,9 +674,15 @@ async fn lod_manifest_rides_emit_steps_slot_and_reinjects() {
         emit.payload["steps"],
         serde_json::to_value(&report.manifest).expect("manifest serializes")
     );
-    // The rest of the emit payload is the untouched T2 contract.
+    // The T2 contract holds: no PC beliefs seeded ⇒ the T13 digest is
+    // empty (`digest_items` stays `[]`), and `awareness` now carries the
+    // deterministic empty-digest summary instead of the T2 "deferred"
+    // placeholder (T13 P1 — value fill, not a key change).
     assert_eq!(emit.payload["digest_items"], json!([]));
-    assert_eq!(emit.payload["awareness"], "deferred");
+    assert_eq!(
+        emit.payload["awareness"],
+        "awareness digest: 0 item(s), audience gm (0 belief, 0 anchoring-conflict)"
+    );
 
     // Re-run the SAME pass id: the journaled call Reinjects — zero
     // extra transport, IDENTICAL manifest (pure planner, unchanged
@@ -1064,8 +1073,12 @@ async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
     // stays the T5 manifest shape. No-events world ⇒ empty
     // flags/proposals; window/day pinned to the simulated day; routed
     // stays the sorted merged A7 passthrough array (exact report JSON
-    // is pinned by the T9 seam tests below).
-    assert_eq!(pass_row_ids(tmp.path(), &pass_id), expected_ids(&pass_id));
+    // is pinned by the T9 seam tests below). T13: this world seeds
+    // threads with deadlines/progress ⇒ routed items exist ⇒ the F2
+    // routed-apply unit commits ONE extra row at step 7 (#7).
+    let mut routed_expected = expected_ids(&pass_id);
+    routed_expected.push(format!("{pass_id}#{ROUTED_APPLY_STEP}"));
+    assert_eq!(pass_row_ids(tmp.path(), &pass_id), routed_expected);
     let flag = rows
         .iter()
         .find(|r| r.rtype == "sim.flag")
@@ -1106,7 +1119,10 @@ async fn bookkeeping_reports_ride_day_start_and_reinject_identically() {
     assert_eq!(emit.step_seq, 6);
     assert_eq!(emit.provenance, Provenance::Simulated);
     assert_eq!(emit.payload["digest_items"], json!([]));
-    assert_eq!(emit.payload["awareness"], "deferred");
+    assert_eq!(
+        emit.payload["awareness"],
+        "awareness digest: 0 item(s), audience gm (0 belief, 0 anchoring-conflict)"
+    );
     assert!(
         emit.payload["steps"]["items"].is_array(),
         "the steps slot stays the T5 manifest shape"
@@ -1503,4 +1519,619 @@ async fn pc_attended_binding_requires_active_arc_and_pc_participation() {
             "the §2c binding excludes both arcs"
         );
     }
+}
+
+// --- test 9+: T13 awareness digest — the sim.report payload fill ---------
+
+/// T-c (0010-T13): with PC beliefs present, the driver's `sim.report`
+/// payload FILLS: `digest_items` non-empty with the exact pinned item
+/// shape, `awareness` the exact deterministic string (never "deferred"),
+/// and `steps` byte-identical to the manifest (P1); a re-run of the
+/// same pass id Reinjects at zero transport and reproduces the IDENTICAL
+/// payload (P6).
+#[tokio::test]
+async fn awareness_digest_fills_from_pc_beliefs_and_replay_is_identical() {
+    let tmp = TempStore::new("t13-digest");
+    let store = tmp.create();
+    let jroot = TempRoot::new("t13-digest");
+    let journal = journal_at(jroot.path());
+    // ONE transport response per day tick; the replay consumes zero.
+    let transport = Arc::new(FakeTransport::new(vec![response(1), response(2)]));
+    let client = client(transport.clone());
+    let registry = registry();
+    init_play_state(&store, 0).expect("init play state");
+
+    // The holder gate needs a live PC character (char.pc.hero).
+    create_character(
+        &store,
+        &pc(),
+        "pc",
+        CharacterProvenance::Campaign,
+        None,
+        "Hero",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed pc character");
+
+    // Day 1: no beliefs seeded yet — the tick's rows become the digest
+    // trace targets.
+    let pass1 = tick_pass_id(1).expect("tick pass id");
+    tick(&store, &client, &journal, &registry, &pass1).await;
+
+    // One PC belief citing a LIVE day-1 chronicle row (the gate_subject
+    // liveness source). No evidence ⇒ the digest trace is the
+    // chronicle-subject fallback: {pass_id}#{step_seq}, provenance
+    // Authored (the P6 weighting).
+    create_belief(
+        &store,
+        &EntityId::parse("belief.t13.seed").expect("valid belief id"),
+        &BeliefSubject::Chronicle {
+            pass_id: pass1.clone(),
+            step_seq: 4,
+        },
+        &pc(),
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed pc belief");
+
+    // Day 2: the driver preloads the belief (unfiltered audience) and
+    // the emit stage FILLS the digest.
+    let pass2 = tick_pass_id(2).expect("tick pass id");
+    let report2 = tick(&store, &client, &journal, &registry, &pass2).await;
+
+    let rows = all_rows(&store);
+    let emit = rows
+        .iter()
+        .find(|r| r.rtype == "sim.report" && r.pass_id == pass2)
+        .expect("day-2 emit row");
+    assert_eq!(emit.step_seq, 6, "the emit row is step 6");
+
+    // P1: the steps slot stays byte-identical to the manifest.
+    assert_eq!(
+        emit.payload["steps"],
+        serde_json::to_value(&report2.manifest).expect("manifest serializes")
+    );
+
+    // The digest FILLS: exactly one item citing the day-1 row, in the
+    // pinned shape.
+    let items = emit.payload["digest_items"]
+        .as_array()
+        .expect("digest_items array");
+    assert_eq!(items.len(), 1, "the seeded belief yields one digest item");
+    assert_eq!(items[0]["trace_ref"], json!(format!("{pass1}#4")));
+    assert_eq!(items[0]["kind"], json!("belief"));
+    assert_eq!(items[0]["visibility"], json!("player"));
+    assert_eq!(items[0]["provenance"], json!("authored"));
+
+    // The awareness string is the exact deterministic form — NOT the
+    // deferred placeholder.
+    assert_eq!(
+        emit.payload["awareness"]
+            .as_str()
+            .expect("awareness string"),
+        "awareness digest: 1 item(s), audience gm (1 belief, 0 anchoring-conflict)"
+    );
+
+    // P6: the re-run of the SAME pass id Reinjects at zero transport
+    // and reproduces the IDENTICAL payload.
+    let requests_before = transport.requests().len();
+    let replay = tick(&store, &client, &journal, &registry, &pass2).await;
+    assert_eq!(
+        transport.requests().len(),
+        requests_before,
+        "the replay consumes zero transport"
+    );
+    assert_eq!(replay.day_after, report2.day_after, "the replay converges");
+    let rows_after = all_rows(&store);
+    let emit_after = rows_after
+        .iter()
+        .find(|r| r.rtype == "sim.report" && r.pass_id == pass2)
+        .expect("replayed emit row");
+    assert_eq!(
+        emit_after.payload, emit.payload,
+        "the replayed payload is byte-identical"
+    );
+}
+
+// --- test 10: T13 audience read — the stored set is full, the player
+// filter drops the GM-tagged item (AC9) -----------------------------------
+
+/// T-d (0010-T13): the stored `sim.report` row carries EVERY digest item
+/// tagged (F5/P3 — the full GM-audience set, present-and-tagged, never
+/// absent); the reader-side filter `digest_items_for_audience` with a
+/// Player audience EXCLUDES the GM-tagged item and keeps the
+/// player-visible one, and every shown item carries a chronicle trace
+/// (AC9). The driver path mints the GM-tagged item from a Gm-visibility
+/// belief — the tick path cannot mint anchoring conflicts, so the
+/// visibility split rides the belief tags instead.
+#[tokio::test]
+async fn stored_digest_carries_full_set_and_player_filter_excludes_gm() {
+    let tmp = TempStore::new("t13-audience");
+    let store = tmp.create();
+    let jroot = TempRoot::new("t13-audience");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new(vec![response(1), response(2)]));
+    let client = client(transport.clone());
+    let registry = registry();
+    init_play_state(&store, 0).expect("init play state");
+
+    // The holder gate needs a live PC character (char.pc.hero).
+    create_character(
+        &store,
+        &pc(),
+        "pc",
+        CharacterProvenance::Campaign,
+        None,
+        "Hero",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed pc character");
+
+    // Day 1: create live chronicle rows to anchor the belief subjects.
+    let pass1 = tick_pass_id(1).expect("tick pass id");
+    tick(&store, &client, &journal, &registry, &pass1).await;
+
+    // Two PC beliefs citing live day-1 rows: one Player-tagged, one
+    // Gm-tagged. Both are chronicle-subject (no evidence) ⇒ the digest
+    // trace is the chronicle-subject fallback for each.
+    create_belief(
+        &store,
+        &EntityId::parse("belief.t13.player").expect("valid belief id"),
+        &BeliefSubject::Chronicle {
+            pass_id: pass1.clone(),
+            step_seq: 4,
+        },
+        &pc(),
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed player belief");
+    create_belief(
+        &store,
+        &EntityId::parse("belief.t13.gm").expect("valid belief id"),
+        &BeliefSubject::Chronicle {
+            pass_id: pass1.clone(),
+            step_seq: 5,
+        },
+        &pc(),
+        BeliefStance::Held,
+        None,
+        Visibility::Gm,
+    )
+    .expect("seed gm belief");
+
+    // Day 2: the driver preloads BOTH beliefs (unfiltered) and stores
+    // the FULL GM-audience digest.
+    let pass2 = tick_pass_id(2).expect("tick pass id");
+    tick(&store, &client, &journal, &registry, &pass2).await;
+
+    let rows = all_rows(&store);
+    let emit = rows
+        .iter()
+        .find(|r| r.rtype == "sim.report" && r.pass_id == pass2)
+        .expect("day-2 emit row");
+
+    // F5/P3: the stored row carries EVERY item, tagged — both the
+    // player-visible and the GM-tagged one (present-and-tagged, never
+    // absent).
+    let stored: Vec<DigestItem> = serde_json::from_value(emit.payload["digest_items"].clone())
+        .expect("stored digest_items deserialize");
+    assert_eq!(stored.len(), 2, "the stored row carries the FULL item set");
+    let refs: Vec<String> = stored.iter().map(|i| i.trace_ref.clone()).collect();
+    assert!(refs.contains(&format!("{pass1}#4")), "player item stored");
+    assert!(refs.contains(&format!("{pass1}#5")), "GM item stored");
+    let vis: Vec<Visibility> = stored.iter().map(|i| i.visibility).collect();
+    assert!(
+        vis.contains(&Visibility::Player),
+        "a player-tagged item is stored"
+    );
+    assert!(vis.contains(&Visibility::Gm), "a GM-tagged item is stored");
+
+    // AC9/T-d: the Player-audience read EXCLUDES the GM-tagged item and
+    // keeps the player-visible one; the unfiltered (GM) view keeps all.
+    let player_view = digest_items_for_audience(&stored, Some(Visibility::Player));
+    assert_eq!(player_view.len(), 1, "the player read drops the GM item");
+    assert_eq!(player_view[0].trace_ref, format!("{pass1}#4"));
+    assert_eq!(player_view[0].visibility, Visibility::Player);
+    assert_eq!(
+        digest_items_for_audience(&stored, None).len(),
+        2,
+        "the unfiltered view keeps the full set"
+    );
+
+    // AC9 literal: every shown item carries a chronicle trace — the
+    // {pass_id}#{step_seq} grammar, resolving to a LIVE day-1 row.
+    let live = pass_row_ids(tmp.path(), &pass1);
+    for item in &player_view {
+        assert!(!item.trace_ref.is_empty(), "the trace ref is non-empty");
+        let (pass, step) = item.trace_ref.split_once('#').expect("trace grammar");
+        assert!(!pass.is_empty(), "the pass segment is non-empty");
+        let step: i64 = step.parse().expect("the step segment is numeric");
+        assert!(step > 0, "the step segment is positive");
+        assert!(
+            live.contains(&item.trace_ref),
+            "the trace resolves to a live chronicle row"
+        );
+    }
+}
+
+// --- T-i routed-apply pins (0010-T13 F2/P7): the ONE committed unit -------
+
+/// Raw snapshot of one table (the caller pins ORDER BY in the SQL):
+/// each row renders as `col=value` cells joined by `|` — the
+/// deterministic byte-level no-mutation proof (raw engine read of
+/// COMMITTED state, the raw_count/pass_row_ids precedent).
+fn raw_table_dump(path: &Path, sql: &str) -> Vec<String> {
+    use doltlite::Connection;
+    let conn = Connection::open(path).expect("raw open");
+    conn.query(sql, &[])
+        .expect("raw dump")
+        .iter()
+        .map(|row| {
+            row.columns()
+                .iter()
+                .zip(row.values())
+                .map(|(col, value)| format!("{col}={value:?}"))
+                .collect::<Vec<_>>()
+                .join("|")
+        })
+        .collect()
+}
+
+/// T-i pin (a) — the HAPPY apply: a `t8_consistency` item (the
+/// liveness-check skip — the subject parses into the thread domain but
+/// resolves to NO record) commits ONE `sim.routed_apply` row carrying
+/// the caller's explicit addressing + provenance (GM visibility), and
+/// the outcome pins the applied/deferred sets literally.
+#[test]
+fn routed_apply_t8_subject_commits_one_row_with_explicit_provenance() {
+    let tmp = TempStore::new("t13-routed-apply");
+    let store = tmp.create();
+
+    let subject = "thread.note.t8-dead-subject";
+    let request = RoutedApplyRequest {
+        pass_id: "t13-routed-apply-pass".to_string(),
+        step_seq: ROUTED_APPLY_STEP,
+        day: 42,
+        provenance: Provenance::Authored,
+        items: vec![RoutedItem {
+            source: "t8_consistency".to_string(),
+            source_ref: "flag.t8-note".to_string(),
+            subject: subject.to_string(),
+            player_adjacent: false,
+            message: "a consistency note whose subject has no live record".to_string(),
+        }],
+        protected: BTreeSet::new(),
+    };
+
+    let outcome = apply_routed_items(&store, &request).expect("the t8 skip applies");
+    assert_eq!(outcome.row_id.as_deref(), Some("t13-routed-apply-pass#7"));
+    assert_eq!(outcome.applied, vec![subject.to_string()]);
+    assert!(outcome.deferred.is_empty(), "nothing deferred");
+
+    // The committed row: raw read (committed state, not staged).
+    assert_eq!(
+        pass_row_ids(tmp.path(), "t13-routed-apply-pass"),
+        vec!["t13-routed-apply-pass#7"]
+    );
+    let rows = all_rows(&store);
+    assert_eq!(rows.len(), 1, "exactly ONE chronicle row: {rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.pass_id, "t13-routed-apply-pass");
+    assert_eq!(row.step_seq, 7, "ROUTED_APPLY_STEP, literal");
+    assert_eq!(row.day, 42);
+    assert_eq!(row.scope, "simulation");
+    assert_eq!(row.rtype, "sim.routed_apply");
+    assert_eq!(row.visibility, Visibility::Gm);
+    assert_eq!(row.provenance, Provenance::Authored);
+    assert_eq!(row.payload["applied"], json!([subject]));
+    assert_eq!(row.payload["deferred"], json!([]));
+    assert_eq!(row.payload["provenance"], json!("authored"));
+}
+
+/// T-i pins (b) + (c) — the TWO no-write paths, each with its own
+/// store: (b) the STALE refusal — a live-domain subject
+/// (`t6_obligation`, thread domain) resolving to NO record refuses the
+/// WHOLE unit with the NAMED error: zero chronicle rows for the pass,
+/// raw table dumps byte-identical. (c) the PROTECTED deferral — the
+/// subject rides the protected set ⇒ deferred, empty committable set
+/// ⇒ NO txn/row, and the subject's live record is byte-identical (the
+/// AC-literal "protected mutation surfaces ... never a silent write"
+/// at the apply-unit level).
+#[test]
+fn routed_apply_stale_refusal_and_protected_deferral_commit_nothing() {
+    // (b) stale refusal: live-domain source + dead subject.
+    let tmp = TempStore::new("t13-routed-stale");
+    let store = tmp.create();
+    seed_schedule_world(&store);
+    seed_r1_event(&store, "event.main.stale-world");
+    let events_before = raw_table_dump(tmp.path(), "SELECT * FROM events ORDER BY event_id");
+    let chronicle_before = raw_table_dump(tmp.path(), "SELECT * FROM chronicle ORDER BY id");
+    let request = RoutedApplyRequest {
+        pass_id: "t13-routed-stale-pass".to_string(),
+        step_seq: ROUTED_APPLY_STEP,
+        day: 43,
+        provenance: Provenance::Authored,
+        items: vec![RoutedItem {
+            source: "t6_obligation".to_string(),
+            source_ref: "thread.quest.dead".to_string(),
+            subject: "thread.quest.stale-dead".to_string(),
+            player_adjacent: false,
+            message: "the obligation's target died".to_string(),
+        }],
+        protected: BTreeSet::new(),
+    };
+    let error = apply_routed_items(&store, &request)
+        .expect_err("the dead routed subject refuses the whole unit");
+    assert!(
+        matches!(
+            error,
+            ScheduleApplyError::RoutedApply(ScheduleValidationError::UnknownTarget { .. })
+        ),
+        "the named stale-refusal variant: {error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "routed apply refused: schedule target `thread.quest.stale-dead` \
+         does not resolve to a live event",
+        "the named stale-refusal message"
+    );
+    assert!(
+        pass_row_ids(tmp.path(), "t13-routed-stale-pass").is_empty(),
+        "zero committed rows for the refused pass"
+    );
+    assert_eq!(
+        raw_table_dump(tmp.path(), "SELECT * FROM chronicle ORDER BY id"),
+        chronicle_before,
+        "chronicle byte-unchanged after the refusal"
+    );
+    assert_eq!(
+        raw_table_dump(tmp.path(), "SELECT * FROM events ORDER BY event_id"),
+        events_before,
+        "events byte-unchanged after the refusal"
+    );
+
+    // (c) protected deferral: the subject rides the protected set.
+    let tmp_c = TempStore::new("t13-routed-protected");
+    let store_c = tmp_c.create();
+    seed_schedule_world(&store_c);
+    seed_r1_event(&store_c, "event.main.protected-pin");
+    let events_before = raw_table_dump(tmp_c.path(), "SELECT * FROM events ORDER BY event_id");
+    let chronicle_before = raw_table_dump(tmp_c.path(), "SELECT * FROM chronicle ORDER BY id");
+    let subject = "event.main.protected-pin";
+    let request = RoutedApplyRequest {
+        pass_id: "t13-routed-protected-pass".to_string(),
+        step_seq: ROUTED_APPLY_STEP,
+        day: 44,
+        provenance: Provenance::Authored,
+        items: vec![RoutedItem {
+            source: "t6_obligation".to_string(),
+            source_ref: subject.to_string(),
+            subject: subject.to_string(),
+            player_adjacent: true,
+            message: "the protected event rides a routed obligation".to_string(),
+        }],
+        protected: BTreeSet::from([EntityId::parse(subject).expect("valid id")]),
+    };
+    let outcome = apply_routed_items(&store_c, &request).expect("deferral is never an error");
+    assert_eq!(
+        outcome.row_id, None,
+        "an empty committable set commits NO row"
+    );
+    assert!(
+        outcome.applied.is_empty(),
+        "nothing applied: {:?}",
+        outcome.applied
+    );
+    assert_eq!(outcome.deferred, vec![subject.to_string()]);
+    assert!(
+        pass_row_ids(tmp_c.path(), "t13-routed-protected-pass").is_empty(),
+        "zero committed rows for the deferred pass"
+    );
+    assert_eq!(
+        raw_table_dump(tmp_c.path(), "SELECT * FROM events ORDER BY event_id"),
+        events_before,
+        "the protected subject's live record is byte-identical — never a silent write"
+    );
+    assert_eq!(
+        raw_table_dump(tmp_c.path(), "SELECT * FROM chronicle ORDER BY id"),
+        chronicle_before,
+        "chronicle byte-unchanged after the deferral"
+    );
+}
+
+// --- T-e (0010-T13): protected mutation ⇒ approval, never silent write ----
+
+/// One date-scope-conflict seed event: NO window (⇒ no R1 flag — the
+/// schedule report stays empty ⇒ NO player-facing item ⇒ no
+/// RequestApproval ⇒ the pass completes), NO prereqs (⇒ no R2), NO
+/// resource reqs (⇒ no R3), anchored to the DECLARED scope (⇒ no
+/// dangling entry). TWO events sharing `(scheduled_date, scope_anchor)`
+/// form ONE `DateScopeConflict` group ⇒ ONE consistency flag whose
+/// subjects are the group's event ids ⇒ the routed material the T-e
+/// worlds feed to the post-pass apply (the `seed_r1_event` precedent:
+/// the smallest seed that yields the surface under test).
+fn seed_conflict_event(store: &Store, raw: &str, day: i64, player_agreed: bool) {
+    create_event(
+        store,
+        &EventRecord {
+            event_id: EntityId::parse(raw).expect("valid event id"),
+            scope_anchor: EntityId::parse("scope.region.theland").expect("anchor"),
+            scheduled_date: Date::try_from_day_number(day).expect("seed day"),
+            window_start: None,
+            window_end: None,
+            player_agreed,
+            undecided: false,
+            world_event: false,
+            visibility: Visibility::Player,
+            prereqs: vec![],
+            resource_reqs: vec![],
+        },
+    )
+    .expect("seed conflict event");
+}
+
+/// T-e primary pin (driver-level, mixed committable+protected world):
+/// a tick whose routed material includes a PROTECTED target defers it
+/// POST-PASS — (a) every pass row IS committed, including the
+/// `sim.report` row (the report precedes the approval surface: the
+/// deferral runs after the pass, so it can never eat the committed
+/// report row — the trailing-effect drop contract's ordering
+/// guarantee made observable), (b) `TickReport.routed_deferred`
+/// carries the protected subject, (c) the protected record is
+/// byte-identical (never a silent write), (d) the `sim.routed_apply`
+/// disposition row's payload splits the sets literally: deferred =
+/// the protected subject, applied = the rest (excludes it).
+#[tokio::test]
+async fn protected_routed_mutation_defers_and_committed_report_row_survives() {
+    let tmp = TempStore::new("t13-protected-mutation");
+    let store = tmp.create();
+    let jroot = TempRoot::new("t13-protected-mutation");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new(vec![response(1)]));
+    let client = client(transport.clone());
+    let registry = registry();
+    seed_schedule_world(&store);
+    // TWO DateScopeConflict groups: the protected pair (b is
+    // player_agreed ⇒ rides `protected_event_ids`) and the plain pair
+    // (committable — `t8_consistency` skips the liveness check).
+    seed_conflict_event(&store, "event.t13.confa", 2, false);
+    seed_conflict_event(&store, "event.t13.confb", 2, true);
+    seed_conflict_event(&store, "event.t13.plainc", 3, false);
+    seed_conflict_event(&store, "event.t13.plaind", 3, false);
+    let events_before = raw_table_dump(tmp.path(), "SELECT * FROM events ORDER BY event_id");
+
+    let pass_id = tick_pass_id(1).expect("tick pass id");
+    let report = tick(&store, &client, &journal, &registry, &pass_id).await;
+
+    let protected_subject = "event.t13.confa,event.t13.confb";
+    let plain_subject = "event.t13.plainc,event.t13.plaind";
+
+    // (b) the approval surface: the protected subject defers — the
+    // tick report names it (the F1 disposition: deferral rides as DATA).
+    assert_eq!(
+        report.routed_deferred,
+        vec![protected_subject.to_string()],
+        "the protected routed subject defers to the approval surface"
+    );
+
+    // (a) ordering: the deferral is POST-PASS — all four stage rows
+    // (collect/reconcile/summarize/EMIT) commit alongside the
+    // routed-apply disposition row (#7). The `sim.report` row (step 6)
+    // IS committed: the approval surface never eats the report.
+    assert_eq!(
+        pass_row_ids(tmp.path(), &pass_id),
+        vec![
+            format!("{pass_id}#2"),
+            format!("{pass_id}#4"),
+            format!("{pass_id}#5"),
+            format!("{pass_id}#6"),
+            format!("{pass_id}#7"),
+        ],
+        "the report row survives the approval surface"
+    );
+    let rows = all_rows(&store);
+    let report_row = rows
+        .iter()
+        .find(|r| r.rtype == "sim.report")
+        .expect("the sim.report row is committed");
+    assert_eq!(report_row.step_seq, 6, "the EMIT stage row");
+
+    // (d) the disposition row carries the split literally: deferred =
+    // the protected subject, applied = the rest — the protected
+    // subject is EXCLUDED from applied (never a silent write).
+    let apply_row = rows
+        .iter()
+        .find(|r| r.rtype == "sim.routed_apply")
+        .expect("the routed-apply disposition row");
+    assert_eq!(apply_row.step_seq, ROUTED_APPLY_STEP);
+    assert_eq!(apply_row.payload["deferred"], json!([protected_subject]));
+    assert_eq!(apply_row.payload["applied"], json!([plain_subject]));
+    assert!(
+        !apply_row.payload["applied"]
+            .as_array()
+            .expect("applied array")
+            .iter()
+            .any(|v| v.as_str() == Some(protected_subject)),
+        "the protected subject never rides the applied set"
+    );
+
+    // (c) never a silent write: the events table — protected record
+    // included — is byte-identical after the tick.
+    assert_eq!(
+        raw_table_dump(tmp.path(), "SELECT * FROM events ORDER BY event_id"),
+        events_before,
+        "the protected record is byte-identical — never silently written"
+    );
+}
+
+/// T-e secondary driver pin (all-protected world): when EVERY routed
+/// item touches the protected set, the committable set is EMPTY ⇒ the
+/// apply unit SKIPS the txn entirely (NO `sim.routed_apply` row — the
+/// driver-level twin of B1's unit pin (c)), yet the approval surface
+/// still fires: `routed_deferred` names the subject, the four stage
+/// rows (report row included) still commit, and the events table —
+/// protected record included — is byte-identical (never a silent
+/// write). NO overlap with B1: this pins the DRIVER's routing of the
+/// skip path, not the apply unit's.
+#[tokio::test]
+async fn all_protected_routed_items_skip_the_apply_row_and_still_defer() {
+    let tmp = TempStore::new("t13-protected-solo");
+    let store = tmp.create();
+    let jroot = TempRoot::new("t13-protected-solo");
+    let journal = journal_at(jroot.path());
+    let transport = Arc::new(FakeTransport::new(vec![response(1)]));
+    let client = client(transport.clone());
+    let registry = registry();
+    seed_schedule_world(&store);
+    // ONE DateScopeConflict group, protected member ⇒ the pass's ONLY
+    // routed item defers ⇒ nothing committable ⇒ no apply row.
+    seed_conflict_event(&store, "event.t13.soloa", 2, false);
+    seed_conflict_event(&store, "event.t13.solob", 2, true);
+    let events_before = raw_table_dump(tmp.path(), "SELECT * FROM events ORDER BY event_id");
+
+    let pass_id = tick_pass_id(1).expect("tick pass id");
+    let report = tick(&store, &client, &journal, &registry, &pass_id).await;
+
+    let subject = "event.t13.soloa,event.t13.solob";
+    assert_eq!(
+        report.routed_deferred,
+        vec![subject.to_string()],
+        "the deferral surfaces even when nothing commits"
+    );
+    // The apply unit skipped the txn: NO #7 row — the four stage rows
+    // (report row included) are the pass's complete committed set.
+    assert_eq!(
+        pass_row_ids(tmp.path(), &pass_id),
+        vec![
+            format!("{pass_id}#2"),
+            format!("{pass_id}#4"),
+            format!("{pass_id}#5"),
+            format!("{pass_id}#6"),
+        ],
+        "an empty committable set commits no disposition row"
+    );
+    assert!(
+        all_rows(&store)
+            .iter()
+            .all(|r| r.rtype != "sim.routed_apply"),
+        "zero sim.routed_apply rows"
+    );
+    // Never a silent write: byte-identical events table.
+    assert_eq!(
+        raw_table_dump(tmp.path(), "SELECT * FROM events ORDER BY event_id"),
+        events_before,
+        "the protected record is byte-identical — never silently written"
+    );
 }

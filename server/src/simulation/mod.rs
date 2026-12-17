@@ -25,6 +25,10 @@
 //!   PURE deadlines/clocks + obligations planners over driver-injected
 //!   plain data (stage purity; event-only status changes, OQ-2). T7/T8
 //!   append their own named stages to the same module.
+//! * [`report`] — the 0010-T13 post-tick awareness digest: PURE
+//!   visibility-tagged digest builder + reader-side audience filter
+//!   (stage purity: the driver preloads the PC belief set; no store
+//!   access inside the tick stages).
 //!
 //! No new ID domains (§7.8: all reused — `save`, `event`, ...); no
 //! wall-clock dependence anywhere (day is pass-injected from the
@@ -42,6 +46,7 @@ mod checkpoint;
 mod lod;
 mod pass_id;
 mod protected;
+mod report;
 mod schedule;
 mod tick;
 mod validation;
@@ -50,9 +55,10 @@ pub use anchoring::anchored_entities;
 pub use audit::{AuditError, AuditTrail, EvidenceRef, resolve_audit};
 pub use schedule::{
     ApplyDecision, ApplyOutcome, ApplyRequest, Confirmation, DependentAdjustment,
-    DispositionRecord, RoutedItem, ScheduleAdjustmentReport, ScheduleApplyError, ScheduleChange,
-    ScheduleFlag, ScheduleFlagKind, ScheduleInspectInput, SchedulePreloadError, SchedulePreloads,
-    ScheduleProposal, ScheduleValidationError, apply_schedule_adjustment,
+    DispositionRecord, ROUTED_APPLY_STEP, RoutedApplyOutcome, RoutedApplyRequest, RoutedItem,
+    ScheduleAdjustmentReport, ScheduleApplyError, ScheduleChange, ScheduleFlag, ScheduleFlagKind,
+    ScheduleInspectInput, SchedulePreloadError, SchedulePreloads, ScheduleProposal,
+    ScheduleValidationError, apply_routed_items, apply_schedule_adjustment,
     ensure_disposition_tables, get_disposition, merge_routed_items, plan_schedule_adjustments,
     schedule_preloads, validate_proposal,
 };
@@ -85,7 +91,11 @@ pub use protected::{
     CanonAnchors, PcOwnedProtected, ProtectedCategory, protected_canon_anchors,
     protected_event_ids, protected_pc_owned,
 };
-pub use tick::{TickContext, TickReport, run_day_tick};
+pub use report::{
+    AwarenessDigest, DigestItem, KIND_ANCHORING_CONFLICT, KIND_BELIEF, build_awareness_digest,
+    digest_items_for_audience,
+};
+pub use tick::{T9SeamInputs, T13SeamInputs, TickContext, TickReport, run_day_tick, tick_pass};
 pub use validation::{AnchoringFact, Conflict, RowVerdict, ValidationGate, ValidationGateExecutor};
 
 // --- errors (hand-rolled; minimal-deps house rule) ---------------------------
