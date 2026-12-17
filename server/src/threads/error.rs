@@ -72,6 +72,15 @@ pub enum ThreadError {
     /// A write/update/retire/clock/status operation targeted a thread
     /// row that does not exist (named-unknown-row refusal).
     UnknownThread { id: String },
+    /// A thread status transition is illegal (§5.2 closed lifecycle,
+    /// T11 §2.1 — D1: thread mutator): ONLY Open threads may move to
+    /// Complete/Failed/Abandoned — nothing leaves a terminal status.
+    /// `id` is the thread, `from`/`to` the status tokens verbatim.
+    IllegalTransition {
+        id: String,
+        from: String,
+        to: String,
+    },
     /// A `thread.progress` increment payload is malformed: not a JSON
     /// object, missing/wrong-typed keys, or a zero `segments` count
     /// (zero explains nothing; 0008-D4 fail-loud).
@@ -150,6 +159,11 @@ impl fmt::Display for ThreadError {
                 write!(f, "thread `{id}` links unknown deadline event `{raw}`")
             }
             Self::UnknownThread { id } => write!(f, "unknown thread `{id}`"),
+            Self::IllegalTransition { id, from, to } => write!(
+                f,
+                "illegal thread status transition `{id}`: `{from}` -> `{to}` \
+                 (only open threads may complete, fail, or abandon)"
+            ),
             Self::BadProgressPayload { raw } => write!(
                 f,
                 "invalid thread-progress payload `{raw}`: expected \

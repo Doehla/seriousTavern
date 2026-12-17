@@ -19,15 +19,17 @@
 //! derived against an INJECTED current day (tension T5/AC7 — no wall
 //! clock in T2).
 //!
-//! Status and `clock_size` are FROZEN at creation (0008-D1/D2): the
-//! §9 W-tool mutator pipeline is deferred, so the typed columns plus
-//! the closed [`ThreadStatus`] enum are the typed seam for the future
-//! §9 chronicle-event status changes — note this whenever the freeze
-//! is revisited. Retirement is a hard delete plus a tombstone (same
-//! pattern as characters/orgs/arcs).
+//! Status and `clock_size` are FROZEN at creation (0008-D1/D2); the
+//! T11 status mutator ([`mutator`]) is the first writer — Open →
+//! Complete/Failed/Abandoned as ONE txn + chronicle event (the §9
+//! W-tool request/journal pipeline itself stays deferred, so the
+//! typed columns plus the closed [`ThreadStatus`] enum remain the
+//! seam — note this whenever the freeze is revisited). Retirement is
+//! a hard delete plus a tombstone (same pattern as characters/orgs/arcs).
 
 pub mod dal;
 pub mod error;
+pub mod mutator;
 pub mod progress;
 pub mod types;
 
@@ -36,6 +38,7 @@ pub use dal::{
     retire_thread, update_thread,
 };
 pub use error::ThreadError;
+pub use mutator::{apply_thread_status, validate_thread_status};
 pub use progress::{append_thread_progress, thread_clock};
 pub use types::{
     ClockSegment, ClockView, DeadlineStatus, ObjectiveCondition, ProgressIncrement, Thread,

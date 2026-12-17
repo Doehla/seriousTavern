@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use crate::compaction::CompactionError;
 use crate::ids::IdError;
 use crate::store::StoreError;
 
@@ -44,6 +45,11 @@ pub enum ChapterError {
     /// (`chapter_range`); declared with the module so the named set
     /// is pinned.
     ChapterStillOpen { id: String },
+    /// The chapter-distill plan/stage step of the close pipeline
+    /// (T11, A7/R3) refused — model failure, invalid window, or
+    /// summaries-table failure. The pipeline's PRE-BARRIER failure
+    /// channel: the staged txn aborts, nothing commits (R3).
+    Distill(CompactionError),
 }
 
 impl fmt::Display for ChapterError {
@@ -70,6 +76,7 @@ impl fmt::Display for ChapterError {
                 f,
                 "chapter `{id}` is still open: its range is fixed only at close"
             ),
+            Self::Distill(e) => write!(f, "chapter distill: {e}"),
         }
     }
 }
@@ -85,5 +92,11 @@ impl From<StoreError> for ChapterError {
 impl From<IdError> for ChapterError {
     fn from(e: IdError) -> Self {
         ChapterError::Id(e)
+    }
+}
+
+impl From<CompactionError> for ChapterError {
+    fn from(e: CompactionError) -> Self {
+        ChapterError::Distill(e)
     }
 }

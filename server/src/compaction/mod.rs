@@ -11,11 +11,16 @@
 //! T5's noop hook with [`compression_check_tiers`] — callers swap it
 //! in at pass assembly (`ctx.compression_check = compression_check_tiers`).
 
+mod chapter_distill;
 mod check;
 mod error;
 mod transitions;
 mod types;
 
+pub use chapter_distill::{
+    CHAPTER_DISTILL_KIND, ChapterDistillPlan, chapter_material, plan_chapter_distill,
+    stage_chapter_distill,
+};
 pub use check::{
     ARC_TOPIC_WEIGHT_THRESHOLD, DISTILL_VOLUME_THRESHOLD, compression_check_tiers,
     derive_watermark, uncaptured_tier1,

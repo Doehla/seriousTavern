@@ -89,14 +89,17 @@ pub fn tier2_source_ids(tier1: &[SummaryRecord]) -> Vec<String> {
 
 /// The stored row carrying `summary_id`, if any (idempotency-gate lookup
 /// over a prior scan; deterministic).
-fn find_row<'a>(rows: &'a [SummaryRecord], summary_id: &str) -> Option<&'a SummaryRecord> {
+pub(super) fn find_row<'a>(
+    rows: &'a [SummaryRecord],
+    summary_id: &str,
+) -> Option<&'a SummaryRecord> {
     rows.iter().find(|r| r.summary_id == summary_id)
 }
 
 /// Advance the driver-owned watermark to `day` after a committing 1→2/2→3
 /// run (A3: the watermark tracks the last compaction day; 0→1 never moves
 /// it — tier-1 rows are the material, not the compaction).
-fn advance_watermark(ctx: &mut CompactionContext<'_>) {
+pub(super) fn advance_watermark(ctx: &mut CompactionContext<'_>) {
     let day = ctx.day;
     ctx.watermark_day = Some(ctx.watermark_day.map_or(day, |w| w.max(day)));
 }
@@ -109,7 +112,7 @@ fn watermark_after(rows: &[SummaryRecord]) -> Option<i64> {
 }
 
 /// Refuse a malformed derived summary id by name (D-4 grammar).
-fn ensure_valid_id(id: &str) -> Result<(), CompactionError> {
+pub(super) fn ensure_valid_id(id: &str) -> Result<(), CompactionError> {
     if valid_summary_id(id) {
         Ok(())
     } else {
@@ -179,7 +182,7 @@ pub async fn promote_turn_summary(
 /// assembly (`[summary_id] content` lines) so a fixed FakeTransport in
 /// tests yields fixed digests (D4 determinism — no wall clock, no
 /// randomness anywhere in the driver).
-fn transition_prompt(kind: &str, material: &[(String, String)]) -> String {
+pub(super) fn transition_prompt(kind: &str, material: &[(String, String)]) -> String {
     let mut out = format!(
         "You are the §6.5 compaction summarizer. Produce one {kind} \
          from the material below. Preserve names, facts, and provenance \
@@ -194,7 +197,7 @@ fn transition_prompt(kind: &str, material: &[(String, String)]) -> String {
 /// The one model call a tier transition makes ([`Role::Summarization`],
 /// §6.7): FIRST step of every 1→2/2→3 run — failure here means nothing
 /// was written (atomicity, §6.5:1283-86; pin 6).
-async fn call_summarizer(
+pub(super) async fn call_summarizer(
     client: &LlmClient,
     kind: &str,
     material: &[(String, String)],

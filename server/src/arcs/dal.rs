@@ -802,3 +802,23 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, ArcE
     })?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }
+
+// --- status mutator write (T11 §2.1) ---------------------------------------------
+
+/// Update ONLY the `status` column (the T11 mutator's write path —
+/// the first status writer since the 0008-D1/D2 freeze). Legality +
+/// the chronicle event are owned by [`super::mutator`]; this is the
+/// raw column write inside the mutator's transaction (update_arc's
+/// raw-UPDATE precedent — no row-count guard: the mutator's validate
+/// gate fetched the row first, and the store's single-writer contract
+/// makes a concurrent delete unrepresentable).
+pub(super) fn set_status(store: &Store, id: &EntityId, status: &ArcStatus) -> Result<(), ArcError> {
+    store.query(
+        "UPDATE arcs SET status = ? WHERE arc_id = ?",
+        &[
+            Value::Text(status.as_str().to_string()),
+            Value::Text(id.as_str().to_string()),
+        ],
+    )?;
+    Ok(())
+}

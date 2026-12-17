@@ -67,6 +67,16 @@ pub enum ArcError {
     /// (named-unknown-row refusal; every retire/update precedent has
     /// one — D3's list omitted it, D7 requires it).
     UnknownArc { id: String },
+    /// An arc status transition is illegal (§5.1 closed lifecycle,
+    /// T11 §2.1): ONLY Proposed/Active arcs may move to
+    /// Resolved/Abandoned — nothing leaves Resolved/Abandoned (no
+    /// re-resolve). `id` is the arc, `from`/`to` the status tokens
+    /// verbatim.
+    IllegalTransition {
+        id: String,
+        from: String,
+        to: String,
+    },
     /// A stored `visibility` TEXT is not `gm`/`player` (corrupt-row
     /// refusal on read; [`crate::visibility::Visibility::parse`] —
     /// characters `BadVisibility` precedent).
@@ -140,6 +150,11 @@ impl fmt::Display for ArcError {
                 )
             }
             Self::UnknownArc { id } => write!(f, "unknown arc `{id}`"),
+            Self::IllegalTransition { id, from, to } => write!(
+                f,
+                "illegal arc status transition `{id}`: `{from}` -> `{to}` \
+                 (only proposed/active arcs may resolve or abandon)"
+            ),
             Self::BadVisibility { raw } => write!(
                 f,
                 "invalid arc visibility `{raw}`: expected `gm` or `player`"

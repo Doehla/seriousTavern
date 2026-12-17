@@ -48,7 +48,7 @@ const CHAPTER_SCOPE: &str = "chapter";
 /// The lifecycle rtypes (A5 — grammar valid per record.rs
 /// `valid_rtype`: exactly one dot separating two word segments).
 const OPEN_RTYPE: &str = "chapter.open";
-const CLOSE_RTYPE: &str = "chapter.close";
+pub(crate) const CLOSE_RTYPE: &str = "chapter.close";
 
 /// Ensure the `chapters` table exists (store lifecycle convergence).
 /// `Result<(), StoreError>` — the T9 `ensure_disposition_tables`
@@ -244,12 +244,48 @@ fn run_open_unit(
 /// chronicle event (day = `close_day`, payload
 /// `{chapter_id, range: {from, to}}`) ⇒ commit. Any mid-unit failure
 /// aborts (no partial lifecycle) and returns the named error.
+///
+/// T11 split (A7): the guard half ([`guard_close`]) and the staged
+/// write half ([`stage_close_row`] + [`stage_close_event`]) are
+/// exposed crate-internally so the close pipeline (close.rs) can
+/// drive them inside its OWN transaction; this public fn keeps the
+/// identical one-txn self-committing semantics (all 11 T10 tests
+/// stay green verbatim).
 pub fn close_chapter(
     store: &Store,
     id: &EntityId,
     close_day: i64,
     pass_id: &str,
     step_seq: usize,
+) -> Result<Chapter, ChapterError> {
+    let current = guard_close(store, id, close_day)?;
+    store.begin()?;
+    let result = stage_close_row(store, id, close_day).and_then(|()| {
+        stage_close_event(store, id, current.open_day, close_day, pass_id, step_seq)
+    });
+    if result.is_err() {
+        let _ = store.abort();
+    }
+    result?;
+    store.commit(&commit_message(CLOSE_RTYPE, id, pass_id, step_seq))?;
+    Ok(Chapter {
+        chapter_id: id.clone(),
+        open_day: current.open_day,
+        close_day: Some(close_day),
+    })
+}
+
+/// The close guards (T11 pipeline step (a) — READ-ONLY, zero writes):
+/// the domain gate, the unknown-row refusal (A4-iii), the
+/// already-closed refusal (A4-i), and the range check (A2:
+/// `close_day >= open_day`; equality pins a single-day chapter — the
+/// T10 guard semantics, unchanged). Returns the stored row on
+/// success — the pipeline needs `open_day` for the distill window and
+/// the close-event payload.
+pub(crate) fn guard_close(
+    store: &Store,
+    id: &EntityId,
+    close_day: i64,
 ) -> Result<Chapter, ChapterError> {
     if id.domain() != "chapter" {
         return Err(ChapterError::BadChapterId {
@@ -259,45 +295,29 @@ pub fn close_chapter(
     let current = get_chapter(store, id)?.ok_or_else(|| ChapterError::UnknownChapter {
         id: id.as_str().to_string(),
     })?;
-    let open_day = match current.close_day {
-        Some(_) => {
-            return Err(ChapterError::ChapterAlreadyClosed {
-                id: id.as_str().to_string(),
-            });
-        }
-        None => current.open_day,
-    };
-    if close_day < open_day {
+    if current.close_day.is_some() {
+        return Err(ChapterError::ChapterAlreadyClosed {
+            id: id.as_str().to_string(),
+        });
+    }
+    if close_day < current.open_day {
         return Err(ChapterError::InvalidChapterRange {
-            from: open_day,
+            from: current.open_day,
             to: close_day,
         });
     }
-    store.begin()?;
-    let result = run_close_unit(store, id, open_day, close_day, pass_id, step_seq);
-    if result.is_err() {
-        let _ = store.abort();
-    }
-    result?;
-    store.commit(&commit_message(CLOSE_RTYPE, id, pass_id, step_seq))?;
-    Ok(Chapter {
-        chapter_id: id.clone(),
-        open_day,
-        close_day: Some(close_day),
-    })
+    Ok(current)
 }
 
-/// The transaction body (close): the chapters row UPDATE + the ONE
-/// chronicle event (A6). Any failure rolls the whole unit back — the
-/// row stays open (the atomicity test drives this via the REAL
-/// chronicle duplicate-id channel).
-fn run_close_unit(
+/// Stage the chapters row UPDATE (`close_day` fixed) inside the
+/// caller's OPEN staged txn (T11 pipeline step (c); the T10
+/// `run_close_unit` first half — identical SQL). The caller owns the
+/// transaction: [`crate::store::Store::begin`] before, barrier or
+/// abort after.
+pub(crate) fn stage_close_row(
     store: &Store,
     id: &EntityId,
-    open_day: i64,
     close_day: i64,
-    pass_id: &str,
-    step_seq: usize,
 ) -> Result<(), ChapterError> {
     store.query(
         "UPDATE chapters SET close_day = ? WHERE chapter_id = ?",
@@ -306,6 +326,21 @@ fn run_close_unit(
             Value::Text(id.as_str().to_string()),
         ],
     )?;
+    Ok(())
+}
+
+/// Stage the ONE `chapter.close` chronicle event (A6) inside the
+/// caller's OPEN staged txn (T11 pipeline step (c); the T10
+/// `run_close_unit` second half — identical record shape: day =
+/// `close_day`, payload `{chapter_id, range: {from, to}}`).
+pub(crate) fn stage_close_event(
+    store: &Store,
+    id: &EntityId,
+    open_day: i64,
+    close_day: i64,
+    pass_id: &str,
+    step_seq: usize,
+) -> Result<(), ChapterError> {
     append_chapter_record(
         store,
         CLOSE_RTYPE,
@@ -361,8 +396,11 @@ fn append_chapter_record(
 
 /// The commit message (A6): derives from addressing + chapter id
 /// ALONE — deterministic, no wall clock (T9 `commit_message`
-/// precedent).
-fn commit_message(rtype: &str, id: &EntityId, pass_id: &str, step_seq: usize) -> String {
+/// precedent). Crate-internal reuse: the close pipeline (close.rs)
+/// anchors its barrier message on the SAME format, so the T10
+/// lifecycle commit and the T11 checkpoint barrier stay
+/// indistinguishable to any consumer that reads commit messages.
+pub(crate) fn commit_message(rtype: &str, id: &EntityId, pass_id: &str, step_seq: usize) -> String {
     format!("{rtype} {} {}#{}", id.as_str(), pass_id, step_seq)
 }
 
