@@ -34,6 +34,8 @@ use std::fmt;
 
 use crate::store::StoreError;
 
+mod anchoring;
+mod audit;
 mod batch;
 mod bookkeeping;
 mod checkpoint;
@@ -42,7 +44,10 @@ mod pass_id;
 mod protected;
 mod schedule;
 mod tick;
+mod validation;
 
+pub use anchoring::anchored_entities;
+pub use audit::{AuditError, AuditTrail, EvidenceRef, resolve_audit};
 pub use schedule::{
     ApplyDecision, ApplyOutcome, ApplyRequest, Confirmation, DependentAdjustment,
     DispositionRecord, RoutedItem, ScheduleAdjustmentReport, ScheduleApplyError, ScheduleChange,
@@ -81,6 +86,7 @@ pub use protected::{
     protected_event_ids, protected_pc_owned,
 };
 pub use tick::{TickContext, TickReport, run_day_tick};
+pub use validation::{AnchoringFact, Conflict, RowVerdict, ValidationGate, ValidationGateExecutor};
 
 // --- errors (hand-rolled; minimal-deps house rule) ---------------------------
 

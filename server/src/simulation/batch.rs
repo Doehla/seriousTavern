@@ -79,9 +79,10 @@ use super::{
     BOOKKEEPING_PROPAGATION_STAGE, BOOKKEEPING_RESOURCE_DRIFT_STAGE, BookkeepingInput,
     BookkeepingT8Preloads, BookkeepingWindowPreloads, ConsistencyInput, DriftInput, LodInputs,
     LodManifest, PlotReviewInput, PropagationInput, ResourceDriftInput, ScheduleInspectInput,
-    SimulationError, ThreadState, ThreadSummary, WindowIncrement, day_checkpoint_ref,
-    fidelity_directives, merge_routed_items, plan_consistency, plan_deadlines_clocks, plan_drift,
-    plan_lod, plan_obligations, plan_plot_review, plan_propagation, plan_resource_drift,
+    SimulationError, ThreadState, ThreadSummary, ValidationGate, ValidationGateExecutor,
+    WindowIncrement, anchored_entities, day_checkpoint_ref, fidelity_directives,
+    merge_routed_items, plan_consistency, plan_deadlines_clocks, plan_drift, plan_lod,
+    plan_obligations, plan_plot_review, plan_propagation, plan_resource_drift,
     plan_schedule_adjustments, protected_event_ids, schedule_preloads, tick_pass_id,
 };
 
@@ -1117,6 +1118,10 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
     // the read point is immaterial).
     let protected = protected_event_ids(run.store)
         .map_err(|e| driver_error("day_unit", format!("protected-event pre-read: {e}")))?;
+    // T12 anchoring (P5: one resolver, two consumers — the LOD planner
+    // and the validation gate share ONE anchored_entities output).
+    let anchored_set = anchored_entities(run.store, run.pc, day)
+        .map_err(|e| driver_error("day_unit", format!("anchoring pre-read: {e}")))?;
     let lod_inputs = LodInputs {
         pc: run.pc.clone(),
         day,
@@ -1125,9 +1130,12 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
         orgs,
         threads,
         arcs,
-        // The anchoring resolver does not exist yet (T12 owns it); the
-        // seam stays empty in T5 (lod.rs LodInputs.anchored).
-        anchored: Vec::new(),
+        // T12 anchoring (lod.rs LodInputs.anchored): the §7.6:1687-1689
+        // anchored set, derived per the §8.1 ruling from existing
+        // PC-incident data + the day's scene-tracker presence (P5: one
+        // resolver, two consumers — the validation gate consumes the
+        // same fn's output).
+        anchored: anchored_set.iter().cloned().collect(),
         player_agreed: protected.iter().cloned().collect(),
     };
     let lod_plan = plan_lod(&lod_inputs, &template.simulation_budget);
@@ -1328,8 +1336,13 @@ async fn run_day_unit(run: &WindowRun<'_>, day: i64) -> Result<BatchDayReport, P
             routed: Vec::new(),
         },
     };
+    // T12 S2: the validation gate wraps the commit executor (F2a:
+    // gated writes never reach the pipeline's state commit).
+    let gate = ValidationGate::preload(run.store, anchored_set.clone(), day)
+        .map_err(|e| driver_error("day_unit", format!("anchoring gate preload: {e}")))?;
     let mut dolt = DoltStoreExecutor::new(run.store);
-    let mut executor = PipelineCommitExecutor::new(&mut dolt);
+    let commit = PipelineCommitExecutor::new(&mut dolt);
+    let mut executor = ValidationGateExecutor::new(commit, gate);
     // Fully-qualified: the local `run` binding shadows the imported flow
     // spine within this function.
     match crate::flow::run(&batch_day_pass(), &pass_id, ctx, &mut executor) {
@@ -1670,8 +1683,17 @@ fn run_window_sweep(
     // A fresh executor pair per pass run (the day-unit precedent): the
     // chronicle upserts ride the connection; the barrier below versions
     // them into dolt history.
+    // T12 S2: the validation gate wraps the commit executor (F2a). The
+    // sweep gate preloads the window-END day with a fresh
+    // anchored_entities read (documented coarseness: interior days are
+    // out of scope; P5: the same resolver the LOD planner would use).
+    let anchored_set = anchored_entities(store, pc, end)
+        .map_err(|e| driver_error("window_sweep", format!("anchoring pre-read: {e}")))?;
+    let gate = ValidationGate::preload(store, anchored_set, end)
+        .map_err(|e| driver_error("window_sweep", format!("anchoring gate preload: {e}")))?;
     let mut dolt = DoltStoreExecutor::new(store);
-    let mut executor = PipelineCommitExecutor::new(&mut dolt);
+    let commit = PipelineCommitExecutor::new(&mut dolt);
+    let mut executor = ValidationGateExecutor::new(commit, gate);
     match run(&window_sweep_pass(), &pass_id, ctx, &mut executor) {
         Outcome::Success { .. } => {}
         Outcome::Failed(f) => return Err(PipelineError::StageFailed(f.error)),

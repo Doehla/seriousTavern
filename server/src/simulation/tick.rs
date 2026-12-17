@@ -74,9 +74,10 @@ use super::bookkeeping::{
 use super::{
     ArcSummary, BookkeepingInput, DriftInput, LodInputs, LodManifest, LodPlan, PropagationInput,
     RoutedItem, ScheduleAdjustmentReport, ScheduleInspectInput, SimulationError, ThreadState,
-    ThreadSummary, WindowIncrement, fidelity_directives, merge_routed_items, parse_tick_pass_id,
-    plan_deadlines_clocks, plan_drift, plan_lod, plan_obligations, plan_propagation,
-    plan_schedule_adjustments, protected_event_ids, schedule_preloads,
+    ThreadSummary, ValidationGate, ValidationGateExecutor, WindowIncrement, anchored_entities,
+    fidelity_directives, merge_routed_items, parse_tick_pass_id, plan_deadlines_clocks, plan_drift,
+    plan_lod, plan_obligations, plan_propagation, plan_schedule_adjustments, protected_event_ids,
+    schedule_preloads,
 };
 
 /// The future-window horizon (§2): the `future_events` preload spans
@@ -784,6 +785,10 @@ pub async fn run_day_tick(
             status: arc.status,
         })
         .collect();
+    // T12 anchoring (P5: one resolver, two consumers — the LOD planner
+    // and the validation gate share ONE anchored_entities output).
+    let anchored_set = anchored_entities(store, pc, day_after)
+        .map_err(|e| driver_error(format!("anchoring pre-read: {e}")))?;
     let lod_inputs = LodInputs {
         pc: pc.clone(),
         day: day_after,
@@ -792,9 +797,12 @@ pub async fn run_day_tick(
         orgs,
         threads,
         arcs,
-        // The anchoring resolver does not exist yet (T12 owns it); the
-        // seam stays empty in T5 (lod.rs LodInputs.anchored).
-        anchored: Vec::new(),
+        // T12 anchoring (lod.rs LodInputs.anchored): the §7.6:1687-1689
+        // anchored set, derived per the §8.1 ruling from existing
+        // PC-incident data + the day's scene-tracker presence (P5: one
+        // resolver, two consumers — the validation gate consumes the
+        // same fn's output).
+        anchored: anchored_set.iter().cloned().collect(),
         player_agreed: protected_event_ids(store)
             .map_err(|e| driver_error(format!("protected-event pre-read: {e}")))?
             .into_iter()
@@ -1070,8 +1078,13 @@ pub async fn run_day_tick(
             routed,
         },
     };
+    // T12 S2: the validation gate wraps the commit executor (F2a:
+    // gated writes never reach the pipeline's state commit).
+    let gate = ValidationGate::preload(store, anchored_set.clone(), day_after)
+        .map_err(|e| driver_error(format!("anchoring gate preload: {e}")))?;
     let mut dolt = DoltStoreExecutor::new(store);
-    let mut executor = PipelineCommitExecutor::new(&mut dolt);
+    let commit = PipelineCommitExecutor::new(&mut dolt);
+    let mut executor = ValidationGateExecutor::new(commit, gate);
     match run(&tick_pass(), pass_id, ctx, &mut executor) {
         Outcome::Success { .. } => {}
         Outcome::Failed(f) => return Err(PipelineError::StageFailed(f.error)),
