@@ -77,6 +77,24 @@ process, see [workflow.md](workflow.md).
   `flow/journal.rs` NDJSON sidecar journal + `pipeline/wiring.rs`
   journaled-call exec + chronicle upsert commit path) — T1–T8
   shipped, no new deps, no HTTP surface yet.
+  Task 0010 (2026-12-14/17, shipped) lands Phase 6 §7/§9 — Simulation
+  loop & chapters: the `simulation` module (`server/src/simulation/`:
+  `pass_id`/`checkpoint`/`protected` foundations, `tick` day-rollover
+  spine w/ 7-phase ordering + per-day checkpoints + idempotent replay,
+  `batch` multi-day catch-up (one pass per window, mid-window failure
+  recovers from the last good day checkpoint), `bookkeeping` pure
+  stages, `lod` config-driven detail budgeting, `schedule`
+  flag→propose→validate→apply, `anchoring` + `validation` + `audit`
+  observed-event gates, `report` awareness digest) and the `chapters`
+  module (`chapters/`: dal/close/suggest — tier-3 distillates w/
+  drillable source provenance). Pass lifecycle (running/paused/
+  failed/recovering/done) is first-class on the shared §9 flow spine —
+  pause/approvals/close are not special cases — and BOTH `flow::recover`
+  arms converge a failed pass to its clean twin (store-level
+  Fingerprint equality, commit hashes excluded). Library-first: zero
+  new HTTP routes, zero new deps, no wall-clock/network in tests;
+  integration suite grew 573→760 exclusively via deterministic tests
+  (T1–T13, commits 34625ef..ac83794).
 
 ## Decisions
 
@@ -409,7 +427,12 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   registry's explicit design — registration is future work. Chronicle
   rtype grammar relaxed to bare word segment | exactly one dot
   (`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$`, private `valid_rtype` in
-  chronicle/record.rs) to admit `thread.progress`/`rep.standing`.
+  chronicle/record.rs) to admit `thread.progress`/`rep.standing`; the
+  record `scope` field grammar was then ADDITIVELY relaxed (task
+  0010-T7 A12, 2026-12-15) from bare word segment to word segment |
+  `EntityId::parse` (§1.2 dotted entity id) so §1.5/§3.3 `scope.*`
+  scope-instance ids validate — additive-only (BATCH_SCOPE-style
+  constants stay valid), single grammar authority, honest pins.
   Edges `belief_ref` seam FLIPPED (0008-D5): create-only existence
   gate (`EdgeError::UnknownBeliefRef`) + dangling exclusion removed,
   so belief refs join the dangling report; the mutable `believed_by`
@@ -507,6 +530,56 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   from the 0009 pre-ship audit (finding 1, ship blocker); resolves
   the former Open question of the same name.
 
+
+- **2026-12-17 — Phase 6 simulation spine: shared §9 recovery, one id
+  grammar, provenance on every sim write** (task 0010). Tick, batch
+  catch-up, and chapter-close all run on the §9 flow spine (named pure
+  stages over a typed pass context; the shared runner executes effects)
+  — pass lifecycle states (running/paused-for-approval/failed/
+  recovering/done) are first-class, so pause/approvals/close are not
+  special cases. Per-day checkpoints + day-scoped pass ids make replay
+  idempotent and mid-window failure recover from the last good day
+  checkpoint; both `flow::recover` arms converge a failed pass to its
+  clean twin (store-level Fingerprint equality, commit hashes
+  excluded — salted hashes, see Open questions). Every sim write
+  carries provenance (Simulated/Observed/Authored); the single id
+  authority `{pass_id}#{step_seq}` (0009-T8 upsert precedent) is
+  extended only with namespaced suffixes (e.g. `#anchoring` T12
+  conflict rows, `#7` routed-apply disposition) — zero new id domains.
+- **2026-12-17 — Schedule adjustments: AI-GM notifies, players do not
+  hard-gate** (task 0010-T9 A1 adjudication; records OQ-T9-4, a
+  deliberate deviation from §7.2/AC5 "protected targets need player
+  confirmation"). The AI-GM adjudicates and applies MOST schedule
+  adjustments autonomously; the player-facing set = player-agreed
+  (protected) events PLUS PC-attended events, and those are NOTIFY-ed
+  (post-tick report / notification channel), not gated. The
+  `ConfirmationRequired` hard refusal is removed as a default blocker;
+  confirmation may remain an OPTIONAL API affordance. T9 is
+  library-first: detect→propose→validate→apply/reject→notify-mark
+  machinery, adjudication driven by the caller (Phase 7 transport).
+- **2026-12-17 — Schedule dependent sets follow the FULL transitive
+  chain** (task 0010-T9 A3; resolves OQ-T9-2). The dependent set of a
+  proposed date change = the full transitive dependency chain (not
+  1-level), each node's change recomputed against its predecessor's
+  proposed date, applied as ONE atomic bundle (§3.6 prereqs are acyclic
+  by design). Disposition carrier: the `event_dispositions` table
+  (§8.2 carrier; UPSERT per bundle + one disposition chronicle row,
+  mid-unit failure ⇒ rollback) is the current source of truth for
+  adjudication dispositions, tied to the subject and OFF the edge graph
+  (resolves OQ-T9-5); T13 relationship-dispositions ride `edges`.
+- **2026-12-17 — Post-tick report: one Gm row + reader-side visibility
+  filter; routed apply: one txn, whole-unit named refusal** (task
+  0010-T13). The pass report is a SINGLE Gm-visible `sim.report` row
+  whose payload carries a visibility-tagged, chronicle-traced awareness
+  digest (trace refs `{pass_id}#{step_seq}` cite EXISTING rows);
+  audiences filter reader-side (`digest_items_for_audience`), not by
+  per-audience rows. Routed schedule application is a ONE-txn unit:
+  a dead/stale target refuses the WHOLE unit with a named error (never
+  per-item silent skip), `t8_consistency` skips liveness revalidate,
+  protected subjects DEFER (surface as approval data on
+  `TickReport.routed_deferred` — never a silent write), and the unit
+  records ONE `sim.routed_apply` disposition row w/ explicit provenance
+  carrying the applied/deferred split.
 ## Open questions
 
 - DoltLite commit hashes are **salted, not content-deterministic**: two
@@ -577,3 +650,51 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   field is inert in the wired turn (V1 disposition, `pipeline/wiring.rs`)
   — audience-scoped rendering lands when a tagged input source does
   (no Phase 5 D-item defines it).
+- Post-pass/pre-barrier failure leaves the staged txn open without
+  `store.abort()` (0010-T3 M1, joint T2/T3 follow-up): a failure after
+  the two-stage pass opens a staged txn but before the commit barrier
+  mirrors the T2 precedent (tick driver) — faithfully replicated, both
+  owe an abort-on-failure path.
+- Event status column is event-only: the §9 mutators never write it
+  (0010-T6 OQ-2; the 0008-D1/D2 freeze stands — the §9 mutator owes
+  the column when a consumer needs it).
+- Deadline derivation is triplicated (DAL + tick helper + batch helper
+  — parity verified; dedup candidate, 0010-T6 MINOR-1) and pre-reads
+  duplicate (list_threads ×2 per driver, LOD vs open-only; batch
+  re-runs thread_clock/deadline_status — MINOR-2).
+- Bookkeeping residuals (0010-T6 review): unused input carriers
+  `window_increments`/`event_ids` (documented+pinned; a corrupt
+  thread.progress row in-window would fail the driver for unconsumed
+  data — revisit with a real consumer); `sweep_ran` flag unconditional
+  (guard no-op indistinguishable); fulfillment evidence = condition
+  tokens, not a cross-ref to the completion item (record-only).
+- Edge-drift residuals (0010-T7): DRIFT_NOTE mirrored as SQL literal
+  (acknowledged in code, seam-covered); PRE-EXISTING
+  valid_segment/identity word-segment duplication (future cleanup
+  ticket); drift strength floor not enforced (T7a review N3 — decide
+  floor-vs-none when drift becomes player-visible).
+- Stage-6 T6 recomputation wording differs from the T8 brief (coder-
+  pinned, verified byte-identical behavior; 0010-T8 NIT-2 — wording
+  alignment only).
+- Schedule pred/scope state predicates are NOT evaluated: `pred.*`
+  prereqs and scope conditions route through as GM-visible flags
+  (0010-T9 OQ-T9-1). A baseline-registered state store would let T9+
+  evaluate them; resource-substitution proposals are flag-only for the
+  same determinism reason (OQ-T9-3 — deterministic code cannot choose
+  substitutes; baseline-registered substitution rules would enable
+  proposals).
+- Pause durability open (0010-T9 reviewer residual): abort-on-pause vs
+  commit-on-pause is an unresolved follow-up ticket; the PC-attended
+  Active-arc proxy is coarse (T12 refinement candidate); the §3b
+  wiring txn-aware upsert fix is out of scope there.
+- Chapter two-phase ref orphan window (0010-T11 N-3): a failure
+  between the two ref-writing phases can orphan the first ref until
+  the next pass.
+- Simulation test/purity residuals (0010-T13 reviewer observations):
+  `approval_reason`'s routed branch (player_adjacent ⇒ pause) has no
+  direct pin anywhere in the suite (T9b-era gap; future-ticket
+  candidate if routed player_adjacent pauses become product-relevant);
+  pre-existing `#[allow(clippy::too_many_arguments)]` cluster
+  (simulation/batch.rs, schedule.rs ×2, tick.rs — tick.rs carries the
+  required explanatory comment) predates Phase 6; zero new `#[allow]`s
+  were introduced.
