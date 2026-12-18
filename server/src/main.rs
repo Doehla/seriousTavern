@@ -6,7 +6,7 @@ use serious_tavern::cli;
 use serious_tavern::config::Settings;
 use serious_tavern::create_app;
 use serious_tavern::llm::{LlmConfig, LlmConfigError};
-use serious_tavern::mcp::{McpConfigError, McpServersConfig};
+use serious_tavern::mcp::{McpConfigError, McpServerManager, McpServersConfig};
 
 const HELP: &str = "\
 serious-tavern
@@ -87,22 +87,60 @@ async fn main() {
     // config; an invalid file is fatal (fail fast, exit code matches bad
     // CLI input — mirrors the models config block above).
     let mcp_path = McpServersConfig::locate(&cli, &|name| std::env::var(name));
-    match McpServersConfig::load(&mcp_path) {
-        Ok(mcp) => println!(
-            "mcp config: {} ({} servers configured)",
-            mcp_path.display(),
-            mcp.servers.len()
-        ),
+    let mcp_config = match McpServersConfig::load(&mcp_path) {
+        Ok(mcp) => {
+            println!(
+                "mcp config: {} ({} servers configured)",
+                mcp_path.display(),
+                mcp.servers.len()
+            );
+            Some(mcp)
+        }
         // True absence is fine; other IO failures (permissions, is-a-
         // directory) are fatal like any invalid config.
         Err(McpConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             println!("mcp config: {} (not found)", mcp_path.display());
+            None
         }
         Err(err) => {
             eprintln!("mcp config {}: {err}", mcp_path.display());
             std::process::exit(2);
         }
-    }
+    };
+
+    // MCP spawn (task 0011 T6): opt-in — configured servers spawn only
+    // when a store path is present (T5: absent => no spawn, zero
+    // behavior change). Best effort: per-server spawn failures are
+    // logged, never fatal (exit codes unchanged); healthy children keep
+    // running. The manager is held for the process lifetime (no HTTP
+    // route yet); dropping it at shutdown tears the children down
+    // through rmcp's Drop chain.
+    let _mcp_manager: Option<McpServerManager> = match (&mcp_config, settings.store_path.as_deref())
+    {
+        (Some(mcp), Some(store)) => {
+            let (manager, errors) = McpServerManager::start(&mcp.servers, Some(store)).await;
+            for err in &errors {
+                eprintln!("mcp spawn: {err}");
+            }
+            println!(
+                "mcp: spawned {} of {} configured server(s)",
+                manager.child_count(),
+                mcp.servers.len()
+            );
+            Some(manager)
+        }
+        (Some(mcp), None) => {
+            // Enabled entries + no store => log, do not spawn. Count
+            // only enabled entries: disabled ones would never spawn
+            // even with a store path.
+            let enabled = mcp.servers.values().filter(|entry| entry.enabled).count();
+            if enabled > 0 {
+                println!("mcp: {enabled} server(s) configured but no store path — not spawning");
+            }
+            None
+        }
+        (None, _) => None,
+    };
 
     let app = create_app(settings.clone());
 

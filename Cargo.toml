@@ -19,6 +19,8 @@ resolver = "3"
 doltlite = "=0.51.19"
 # Exact pin (task 0011-T3): rmcp 3.16.0 (published 2026-12-17) — the
 # child-process shutdown fix (#1653) the T6 harness host needs; edition
-# 2024 / MSRV 1.88. Minimal features: server + transport-io only (no
-# macros, no client-side transports).
-rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io"] }
+# 2024 / MSRV 1.88. Minimal features: server + transport-io for the MCP
+# server crates, plus client + transport-child-process for the T6
+# harness host (spawns the servers as child processes); no macros, no
+# HTTP transports.
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io", "client", "transport-child-process"] }

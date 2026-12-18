@@ -646,6 +646,22 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   unconfigured (mirrors the LLM config philosophy). The host seam is
   library-first: spawn manager + aggregated tool listing + call-dispatch
   passthrough, no HTTP route, no runtime consumer yet.
+- **2026-12-18 — rmcp pin feature expansion: harness client role +
+  child-process transport** (task 0011-T6). The workspace rmcp pin keeps
+  `=3.16.0` + `default-features = false` and gains the `"client"` +
+  `"transport-child-process"` features: every client-side API (the
+  harness embeds the MCP client role — spawn, initialize, list, invoke)
+  is feature-gated behind "client", and the child-process transport is
+  gated behind its own feature (itself client + async-rw transport +
+  tokio `process` + process-wrap). The lockfile delta is semantically
+  additive: 19 packages added (process-wrap, nix, signal-hook-registry,
+  errno, tokio-stream, a second syn version, windows ×13
+  target-gated/inert on Linux), none removed — recorded per the
+  dependency-surface rule; the server's tokio dep declares the `process`
+  feature explicitly rather than relying on transitive unification.
+  Teardown stays the #1653 Drop-chain graceful shutdown, with kernel
+  stdin-EOF propagation as the signal-death backstop (children exit
+  when the harness dies by any signal, Drop or not).
 
 ## Open questions
 
