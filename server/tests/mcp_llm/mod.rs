@@ -27,6 +27,13 @@
 //!    label unique and removed on drop, so the suite passes
 //!    repeatedly under cargo's parallel test threads.
 //!
+//! T2 (0012) extends this module with the per-domain fixture seeders
+//! (`seed_rules` … `seed_narrative`, design D4 — same seed→drop→
+//! spawn contract as [`seed_calendar`]) and the generalized binary
+//! locator / manager builders (`bin_for`, `manager_for`,
+//! `manager_for_domains`, design D3 — the `ST_MCP_<KEY>_BIN` env
+//! overrides keep the T1 `ST_MCP_CALENDAR_BIN` name exactly).
+//!
 //! Dead-code hygiene: every helper here is exercised by the T1 test
 //! binary (`mcp_llm_tool_loop.rs`) — each test file is its own binary,
 //! so an unused helper would fail the clippy `-D warnings` gate. No
@@ -40,7 +47,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use serious_tavern::llm::transport::BoxFuture;
@@ -433,54 +440,414 @@ pub fn open_ro(path: &Path) -> mcp_common::ReadOnlyStore {
     mcp_common::ReadOnlyStore::open(path).expect("ReadOnlyStore::open")
 }
 
+fn ent_id(raw: &str) -> serious_tavern::ids::EntityId {
+    serious_tavern::ids::EntityId::parse(raw).expect("valid fixture id")
+}
+
+/// Seed a rules fixture through the server crate's DALs (the
+/// `ruleset_fixture` port, mcp_rules.rs:75-129): a baseline module
+/// (`rule.module.combat`) with four entries (two checks — the second
+/// referencing the first — one campaign tracker, one procedure), plus a
+/// second campaign module (`rule.module.fieldwork`) OUT of the
+/// selection, and the manifest ruleset selection `rule_fetch_applicable`
+/// resolves. Same seed→drop→spawn contract as [`seed_calendar`].
+pub fn seed_rules(label: &str) -> (TempStore, PathBuf) {
+    use serious_tavern::campaign::set_manifest;
+    use serious_tavern::rules::{Provenance, create_entry, create_module};
+
+    let tmp = TempStore::new(label);
+    let store = tmp.create();
+    create_module(
+        &store,
+        &ent_id("rule.module.combat"),
+        "Combat",
+        &json!({ "version": 1 }),
+        Provenance::Baseline,
+    )
+    .expect("create combat module");
+    create_module(
+        &store,
+        &ent_id("rule.module.fieldwork"),
+        "Fieldwork",
+        &json!({}),
+        Provenance::Campaign,
+    )
+    .expect("create fieldwork module");
+    create_entry(
+        &store,
+        &ent_id("rule.check.attack-roll"),
+        &ent_id("rule.module.combat"),
+        &json!({ "formula": "2d6" }),
+        &[],
+        Provenance::Baseline,
+    )
+    .expect("create attack-roll");
+    create_entry(
+        &store,
+        &ent_id("rule.check.opposed-strength"),
+        &ent_id("rule.module.combat"),
+        &json!({ "formula": "opposed" }),
+        &[ent_id("rule.check.attack-roll")],
+        Provenance::Baseline,
+    )
+    .expect("create opposed-strength");
+    create_entry(
+        &store,
+        &ent_id("rule.tracker.strength"),
+        &ent_id("rule.module.combat"),
+        &json!({ "min": 1 }),
+        &[],
+        Provenance::Campaign,
+    )
+    .expect("create strength tracker");
+    create_entry(
+        &store,
+        &ent_id("rule.procedure.stance-change"),
+        &ent_id("rule.module.combat"),
+        &json!({ "step": "declare" }),
+        &[],
+        Provenance::Baseline,
+    )
+    .expect("create stance-change procedure");
+    set_manifest(&store, "selections.ruleset", "rule.module.combat").expect("select ruleset");
+    drop(store); // writer gone BEFORE the child opens RO
+    let path = tmp.path().to_path_buf();
+    (tmp, path)
+}
+
+/// Seed two campaign characters (the `seed_char` port,
+/// mcp_characters.rs:69-86) with non-trivial bodies (stats ride
+/// empty — the inline note explains) so a `char_query` get returns
+/// real §4.1 state. Same seed→drop→spawn contract as [`seed_calendar`].
+pub fn seed_characters(label: &str) -> (TempStore, PathBuf) {
+    use serious_tavern::characters::{Provenance as CharProvenance, create_character};
+
+    let tmp = TempStore::new(label);
+    let store = tmp.create();
+    for (raw, name) in [("char.npc.ada", "Ada"), ("char.npc.brann", "Brann")] {
+        create_character(
+            &store,
+            &ent_id(raw),
+            "npc",
+            CharProvenance::Campaign,
+            None,
+            name,
+            &json!({ "basics": { "name": name } }),
+            // Stats ride as `rule.tracker.*`-keyed values in
+            // production; the source fixture seeds `{}` and stat keys
+            // are validated against the rule catalog (validate_stats,
+            // server/src/characters/dal.rs:225-245), so the fixture
+            // shape stays empty here.
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .expect("seed character");
+    }
+    drop(store);
+    let path = tmp.path().to_path_buf();
+    (tmp, path)
+}
+
+/// Seed two characters + one undirected edge between them (the
+/// `seed_char`/`seed_edge` ports, mcp_edges.rs:68-105 — endpoints gate
+/// to live character rows at write, so the characters come first).
+/// Gives `edge_query`'s list mode a non-empty "touching" result. Same
+/// seed→drop→spawn contract as [`seed_calendar`].
+pub fn seed_edges(label: &str) -> (TempStore, PathBuf) {
+    use serious_tavern::characters::{Provenance as CharProvenance, create_character};
+    use serious_tavern::edges::create_edge;
+
+    let tmp = TempStore::new(label);
+    let store = tmp.create();
+    for (raw, name) in [("char.npc.a", "A"), ("char.npc.b", "B")] {
+        create_character(
+            &store,
+            &ent_id(raw),
+            "npc",
+            CharProvenance::Campaign,
+            None,
+            name,
+            &json!({ "basics": { "name": name } }),
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .expect("seed character");
+    }
+    create_edge(
+        &store,
+        &ent_id("rel.edge.a-b"),
+        "label-rel.edge.a-b",
+        &ent_id("char.npc.a"),
+        &ent_id("char.npc.b"),
+        false,
+        "parent",
+        None,
+        "player",
+        None,
+        None,
+        &[],
+    )
+    .expect("seed edge");
+    drop(store);
+    let path = tmp.path().to_path_buf();
+    (tmp, path)
+}
+
+/// Seed an org fixture (the `scope_fixture` + `seed_catalog_item` +
+/// `create_org` ports, mcp_orgs.rs:90-162): one scope kind/instance,
+/// one catalog item, two characters, and one org whose membership is
+/// seeded OUT of alphabetical order (stored order must ride verbatim)
+/// with cohesion inputs. Same seed→drop→spawn contract as
+/// [`seed_calendar`].
+pub fn seed_orgs(label: &str) -> (TempStore, PathBuf) {
+    use serious_tavern::characters::{Provenance as CharProvenance, create_character};
+    use serious_tavern::orgs::{
+        CohesionInputs, OrgStructure, Provenance as OrgProvenance, StockItem, create_org,
+    };
+
+    let tmp = TempStore::new(label);
+    let store = tmp.create();
+    store
+        .declare_scope_kind("region", None, "Continents and large lands")
+        .expect("scope kind");
+    store
+        .declare_scope_instance("scope.region.theland", "region", None, "The Land")
+        .expect("scope instance");
+    serious_tavern::items::create_catalog_item(
+        &store,
+        &ent_id("item.catalog.ingot"),
+        serious_tavern::items::Provenance::Campaign,
+        "Iron ingot",
+        "Standard worked iron.",
+        "materials",
+        None,
+        &json!({}),
+    )
+    .expect("seed catalog item");
+    for (raw, name) in [("char.npc.a", "A"), ("char.npc.b", "B")] {
+        create_character(
+            &store,
+            &ent_id(raw),
+            "npc",
+            CharProvenance::Campaign,
+            None,
+            name,
+            &json!({ "basics": { "name": name } }),
+            &json!({}),
+            None,
+            None,
+            None,
+        )
+        .expect("seed character");
+    }
+    // Membership seeded OUT of alphabetical order (the source fixture's
+    // stored order): the surface must return it verbatim.
+    let a = ent_id("char.npc.a");
+    let b = ent_id("char.npc.b");
+    let structure = OrgStructure {
+        leadership: vec![a.clone()],
+        offices: BTreeMap::new(),
+    };
+    let mut cohesion_inputs = CohesionInputs::default();
+    cohesion_inputs.stock.push(StockItem {
+        item_ref: ent_id("item.catalog.ingot"),
+        qty: 2,
+    });
+    create_org(
+        &store,
+        &ent_id("org.guild.smiths"),
+        "guild",
+        OrgProvenance::Campaign,
+        None,
+        "Smiths",
+        "Works iron for the garrison.",
+        Some(&ent_id("scope.region.theland")),
+        "player",
+        &structure,
+        &[b, a],
+        &cohesion_inputs,
+        "steady",
+    )
+    .expect("create org");
+    drop(store);
+    let path = tmp.path().to_path_buf();
+    (tmp, path)
+}
+
+/// Seed an inventory fixture (the `seed_inventory` port,
+/// mcp_items.rs:100-130): one scope kind/instance, one owner character,
+/// one catalog entry, and two owned items for the owner (one
+/// scope-anchored, one not). Same seed→drop→spawn contract as
+/// [`seed_calendar`].
+pub fn seed_items(label: &str) -> (TempStore, PathBuf) {
+    use serious_tavern::characters::{Provenance as CharProvenance, create_character};
+    use serious_tavern::items::{create_catalog_item, create_owned_item};
+
+    let tmp = TempStore::new(label);
+    let store = tmp.create();
+    store
+        .declare_scope_kind("region", None, "Continents and large lands")
+        .expect("scope kind");
+    store
+        .declare_scope_instance("scope.region.theland", "region", None, "The Land")
+        .expect("scope instance");
+    create_character(
+        &store,
+        &ent_id("char.npc.carrier"),
+        "npc",
+        CharProvenance::Campaign,
+        None,
+        "Carrier",
+        &json!({ "basics": { "name": "Carrier" } }),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed character");
+    create_catalog_item(
+        &store,
+        &ent_id("item.catalog.ration"),
+        serious_tavern::items::Provenance::Campaign,
+        "Ration",
+        "A day's food.",
+        "consumables",
+        None,
+        &json!({ "weight": 0.5 }),
+    )
+    .expect("seed catalog item");
+    create_owned_item(
+        &store,
+        &ent_id("item.owned.ration"),
+        &ent_id("item.catalog.ration"),
+        3,
+        &ent_id("char.npc.carrier"),
+        Some(&ent_id("scope.region.theland")),
+    )
+    .expect("seed owned ration");
+    create_owned_item(
+        &store,
+        &ent_id("item.owned.lamp"),
+        &ent_id("item.catalog.ration"),
+        1,
+        &ent_id("char.npc.carrier"),
+        None,
+    )
+    .expect("seed owned lamp");
+    drop(store);
+    let path = tmp.path().to_path_buf();
+    (tmp, path)
+}
+
+/// Seed a narrative fixture (the `create_arc` usage,
+/// mcp_narrative.rs:200-213): one stake character and one active
+/// player-visible arc. Same seed→drop→spawn contract as
+/// [`seed_calendar`].
+pub fn seed_narrative(label: &str) -> (TempStore, PathBuf) {
+    use serious_tavern::arcs::{ArcStatus, create_arc};
+    use serious_tavern::characters::{Provenance as CharProvenance, create_character};
+    use serious_tavern::visibility::Visibility;
+
+    let tmp = TempStore::new(label);
+    let store = tmp.create();
+    create_character(
+        &store,
+        &ent_id("char.npc.alpha"),
+        "npc",
+        CharProvenance::Campaign,
+        None,
+        "Alpha",
+        &json!({ "basics": { "name": "Alpha" } }),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed character");
+    let stake = [ent_id("char.npc.alpha")];
+    create_arc(
+        &store,
+        &ent_id("arc.main.alpha"),
+        &ArcStatus::Active,
+        &stake,
+        &stake,
+        &[],
+        None,
+        None,
+        Visibility::Player,
+    )
+    .expect("create arc");
+    drop(store);
+    let path = tmp.path().to_path_buf();
+    (tmp, path)
+}
+
 // --- MCP manager builder (design 7) -------------------------------------------
 
-/// Locate the real `mcp-calendar` binary: the `ST_MCP_CALENDAR_BIN`
-/// override, else an UPWARD search from the test executable for the
-/// workspace target dir (layout-independent). A MISSING bin FAILS the
-/// test — no silent skip (a vacuous pass would defeat the acceptance
-/// criterion; verbatim from mcp_spawn.rs:112-143).
-pub fn calendar_bin() -> PathBuf {
-    if let Ok(path) = std::env::var("ST_MCP_CALENDAR_BIN") {
+/// Locate the real `mcp-<domain>` binary: the `ST_MCP_<KEY>_BIN`
+/// override (KEY = the domain's uppercase handle — calendar keeps the
+/// T1 name `ST_MCP_CALENDAR_BIN` exactly), else an UPWARD search from
+/// the test executable for the workspace target dir (layout-
+/// independent). A MISSING bin FAILS the test — no silent skip (a
+/// vacuous pass would defeat the acceptance criterion; generalized
+/// from mcp_spawn.rs:112-143, design D3).
+pub fn bin_for(domain: McpDomain) -> PathBuf {
+    let key = domain.key();
+    let override_name = format!("ST_MCP_{}_BIN", key.to_uppercase());
+    if let Ok(path) = std::env::var(&override_name) {
         let bin = PathBuf::from(path);
         assert!(
             bin.is_file(),
-            "ST_MCP_CALENDAR_BIN points nowhere: {}",
+            "{override_name} points nowhere: {}",
             bin.display()
         );
         return bin;
     }
+    let bin_name = format!("mcp-{key}");
     let exe = std::env::current_exe().expect("current_exe");
     let mut dir = exe.parent().map(Path::to_path_buf);
     while let Some(d) = dir {
-        let candidate = d.join("mcp-calendar");
+        let candidate = d.join(&bin_name);
         if candidate.is_file() {
             return candidate;
         }
         dir = d.parent().map(Path::to_path_buf);
     }
     panic!(
-        "mcp-calendar binary not found above {} — run `cargo build --workspace`",
+        "{bin_name} binary not found above {} — run `cargo build --workspace`",
         exe.display()
     );
 }
 
-/// Spawn ONLY the calendar child against `store_path` (per-test
+/// Spawn ONE child for `domain` against `store_path` (per-test
 /// manager, no shared state; teardown is pure Drop — the child dies
 /// with the manager). Panics loudly on spawn errors or a missing
 /// binary.
-pub async fn calendar_manager(store_path: &Path) -> McpServerManager {
+pub async fn manager_for(domain: McpDomain, store_path: &Path) -> McpServerManager {
+    manager_for_domains(std::slice::from_ref(&domain), store_path).await
+}
+
+/// Spawn one child per domain in `domains`, ALL against the SAME
+/// `store_path` (the catalog-bridge test's shared-store shape, design
+/// D6). Panics loudly on spawn errors or a missing binary.
+pub async fn manager_for_domains(domains: &[McpDomain], store_path: &Path) -> McpServerManager {
     let mut entries = BTreeMap::new();
-    entries.insert(
-        McpDomain::Calendar,
-        McpServerEntry {
-            enabled: true,
-            path: Some(calendar_bin()),
-        },
-    );
+    for &domain in domains {
+        entries.insert(
+            domain,
+            McpServerEntry {
+                enabled: true,
+                path: Some(bin_for(domain)),
+            },
+        );
+    }
     let (manager, errors) = McpServerManager::start(&entries, Some(store_path)).await;
     assert!(errors.is_empty(), "MCP spawn errors: {errors:?}");
-    assert_eq!(manager.child_count(), 1);
+    assert_eq!(manager.child_count(), domains.len());
     manager
 }
 
