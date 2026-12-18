@@ -330,9 +330,10 @@ fn stdio_server_serves_the_calendar_catalog() {
         is_error,
         "invalid args must be an is_error result: {result}"
     );
-    assert!(
-        text.starts_with("invalid args for MCP tool event_list_for_day"),
-        "verbatim McpError prefix expected, got: {text:?}"
+    assert_eq!(
+        text,
+        "invalid args for MCP tool event_list_for_day: missing or non-integer 'day'",
+        "verbatim McpError text"
     );
 
     // Teardown: kill the child, do NOT assert its exit status (the
