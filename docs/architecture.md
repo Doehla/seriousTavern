@@ -661,7 +661,11 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   feature explicitly rather than relying on transitive unification.
   Teardown stays the #1653 Drop-chain graceful shutdown, with kernel
   stdin-EOF propagation as the signal-death backstop (children exit
-  when the harness dies by any signal, Drop or not).
+  when the harness dies by any signal, Drop or not). The initialize
+  handshake is bounded by a 5-second timeout that surfaces a named
+  `InitTimeout` spawn error — a fourth named error beyond the design
+  triple, deliberately untested (exercising it needs a non-responsive
+  child, which the deterministic suite avoids).
 
 ## Open questions
 
