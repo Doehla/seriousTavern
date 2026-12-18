@@ -666,6 +666,21 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   `InitTimeout` spawn error — a fourth named error beyond the design
   triple, deliberately untested (exercising it needs a non-responsive
   child, which the deterministic suite avoids).
+- **2026-12-18 — MCP × LLM integration tests (task 0012).** Tool-calling
+  for the integration suite is test-only: the OpenAI-style wire types and
+  the scenario loop driver live in `server/tests/` (shared helper), not in
+  the `llm` module, until a real agent-loop ticket lands — zero `src/`
+  changes. Two tiers: deterministic scripted-model tests (canned
+  `tool_calls` turns; always run; zero network) and an opt-in live tier
+  against a local OpenAI-compatible endpoint (llama.cpp `llama-server`
+  assumed) configured via `ST_LLM_TEST_BASE_URL` (optional
+  `ST_LLM_TEST_MODEL`). The live tier probes the endpoint at runtime:
+  unset or unreachable → visible warning + skip, so `make check` stays
+  deterministic and green; reachable → run. Assertions are structural
+  only — correct tool, well-formed args, results matching store truth
+  (pinned against direct `mcp_common` queries), termination within a turn
+  budget — never prose quality; no LLM-as-judge in v1. Coverage: one
+  unambiguous scenario per each of the 8 MCP domains.
 
 ## Open questions
 

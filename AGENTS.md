@@ -101,7 +101,10 @@ Detailed conventions live in the living docs — follow them:
   crate's DALs. Each `mcp/<domain>` crate carries a
   stdio e2e test that spawns the real binary via `CARGO_BIN_EXE`.
 - Frontend: `client/src/**/*.test.ts`, run with `npm test` (vitest).
-- Tests must be deterministic — no network, no wall-clock dependence.
+- Tests must be deterministic — no network, no wall-clock dependence. The
+  sole exception is the opt-in live-LLM suite, which probes its endpoint
+  (`ST_LLM_TEST_BASE_URL`) and skips with a visible warning when it is
+  unavailable, keeping default runs deterministic.
 
 ## Living docs
 

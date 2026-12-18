@@ -128,6 +128,13 @@ Use the standard Cargo layout, each slot for its purpose:
 - **MCP stdio e2e tests** — each `mcp/<domain>` crate spawns its real
   binary (`CARGO_BIN_EXE_<name>`), runs `initialize`, lists tools, and
   completes at least one round-trip query; deterministic like the rest.
+- **Gated live-LLM integration tests** — the MCP × LLM suite in
+  `server/tests/` may touch the network only when explicitly enabled via
+  `ST_LLM_TEST_BASE_URL` (optional `ST_LLM_TEST_MODEL`): it probes the
+  endpoint at runtime and warns + skips when unavailable, so the default
+  deterministic, zero-network contract above is unchanged. Assertions are
+  structural (tool selection, args, store-truth results, termination),
+  never prose.
 - **Examples** — `server/examples/`, runnable via `cargo run -p
   serious-tavern --example <name>`: demonstrate how to use the modules
   from the outside. Keep them compiling (`cargo check -p serious-tavern
