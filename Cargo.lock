@@ -676,12 +676,56 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp-characters"
+version = "0.1.0"
+dependencies = [
+ "doltlite",
+ "mcp-common",
+ "rmcp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mcp-common"
 version = "0.1.0"
 dependencies = [
  "doltlite",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mcp-edges"
+version = "0.1.0"
+dependencies = [
+ "doltlite",
+ "mcp-common",
+ "rmcp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mcp-items"
+version = "0.1.0"
+dependencies = [
+ "doltlite",
+ "mcp-common",
+ "rmcp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mcp-orgs"
+version = "0.1.0"
+dependencies = [
+ "doltlite",
+ "mcp-common",
+ "rmcp",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
