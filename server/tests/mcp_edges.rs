@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
+use mcp_common::{McpError, edges};
 use serious_tavern::characters::{Provenance as CharProvenance, create_character};
 use serious_tavern::edges::create_edge;
 use serious_tavern::ids::EntityId;
-use serious_tavern::mcp::{McpError, edges};
 use serious_tavern::store::Store;
 
 /// Test-scoped temp store file: unique per test (pid + counter + label),
@@ -41,6 +41,13 @@ impl TempStore {
 
     fn create(&self) -> Store {
         Store::create(self.path()).expect("Store::create")
+    }
+
+    /// Open a second connection to the same file in READ-ONLY mode —
+    /// the surface the MCP query tools see (0011-T2: the query crate
+    /// never holds write access).
+    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
+        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
     }
 }
 
@@ -102,8 +109,9 @@ fn seed_edge(store: &Store, edge: &str, from: &EntityId, to: &EntityId, kind: &s
 #[test]
 fn edge_query_empty_store_returns_empty_list() {
     let tmp = TempStore::new("empty");
-    let store = tmp.create();
-    let out = edges::query("edge_query", &store, &json!({})).expect("list");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let out = edges::query("edge_query", &ro, &json!({})).expect("list");
     assert_eq!(out, json!([]));
 }
 
@@ -111,6 +119,7 @@ fn edge_query_empty_store_returns_empty_list() {
 fn edge_query_lists_and_filters() {
     let tmp = TempStore::new("list");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let a = seed_char(&store, "char.npc.a", "A");
     let b = seed_char(&store, "char.npc.b", "B");
     let c = seed_char(&store, "char.npc.c", "C");
@@ -119,7 +128,7 @@ fn edge_query_lists_and_filters() {
     seed_edge(&store, "rel.edge.c-a", &c, &a, "ally");
 
     // No filters: all edges, ordered by id.
-    let out = edges::query("edge_query", &store, &json!({})).expect("list");
+    let out = edges::query("edge_query", &ro, &json!({})).expect("list");
     let records = out.as_array().expect("array");
     assert_eq!(records.len(), 3);
     assert_eq!(records[0]["id"], json!("rel.edge.a-b"));
@@ -133,22 +142,22 @@ fn edge_query_lists_and_filters() {
     assert_eq!(records[0]["visibility"], json!("player"));
 
     // Kind filter.
-    let out = edges::query("edge_query", &store, &json!({ "kind": "parent" })).expect("list");
+    let out = edges::query("edge_query", &ro, &json!({ "kind": "parent" })).expect("list");
     let records = out.as_array().expect("array");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0]["id"], json!("rel.edge.a-b"));
 
     // Single endpoint: direction-agnostic "touching" semantics.
-    let out = edges::query("edge_query", &store, &json!({ "from": "char.npc.b" })).expect("list");
+    let out = edges::query("edge_query", &ro, &json!({ "from": "char.npc.b" })).expect("list");
     let touching_b = out.as_array().expect("array");
     assert_eq!(touching_b.len(), 2);
-    let out = edges::query("edge_query", &store, &json!({ "to": "char.npc.b" })).expect("list");
+    let out = edges::query("edge_query", &ro, &json!({ "to": "char.npc.b" })).expect("list");
     assert_eq!(out.as_array().unwrap().len(), 2);
 
     // Both endpoints: STRICT from→to (not merely touching both).
     let out = edges::query(
         "edge_query",
-        &store,
+        &ro,
         &json!({ "from": "char.npc.a", "to": "char.npc.b" }),
     )
     .expect("list");
@@ -158,7 +167,7 @@ fn edge_query_lists_and_filters() {
     // The reverse pair does not exist as a from→to edge.
     let out = edges::query(
         "edge_query",
-        &store,
+        &ro,
         &json!({ "from": "char.npc.b", "to": "char.npc.a" }),
     )
     .expect("list");
@@ -171,6 +180,7 @@ fn edge_query_lists_and_filters() {
 fn edge_query_derived_view_traverses_depth_ordered() {
     let tmp = TempStore::new("derived");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let a = seed_char(&store, "char.npc.a", "A");
     let b = seed_char(&store, "char.npc.b", "B");
     let c = seed_char(&store, "char.npc.c", "C");
@@ -179,7 +189,7 @@ fn edge_query_derived_view_traverses_depth_ordered() {
 
     // Full walk from `a`: edges-only output (the depth-0 root seed is
     // excluded by the DAL), depth-ordered.
-    let out = edges::query("edge_query", &store, &json!({ "root": "char.npc.a" })).expect("walk");
+    let out = edges::query("edge_query", &ro, &json!({ "root": "char.npc.a" })).expect("walk");
     let rows = out.as_array().expect("array");
     assert_eq!(rows.len(), 2, "expected 2 edge rows, got {rows:?}");
     // Depth-ordered (walk invariant).
@@ -200,7 +210,7 @@ fn edge_query_derived_view_traverses_depth_ordered() {
     // max_depth caps the walk.
     let out = edges::query(
         "edge_query",
-        &store,
+        &ro,
         &json!({ "root": "char.npc.a", "max_depth": 1 }),
     )
     .expect("walk");
@@ -221,7 +231,7 @@ fn edge_query_derived_view_traverses_depth_ordered() {
     // Kinds whitelist: from `b`, only the sibling edge survives.
     let out = edges::query(
         "edge_query",
-        &store,
+        &ro,
         &json!({ "root": "char.npc.b", "kinds": ["sibling"] }),
     )
     .expect("walk");
@@ -232,7 +242,7 @@ fn edge_query_derived_view_traverses_depth_ordered() {
     // Empty whitelist: deterministic empty result (DAL short-circuit).
     let out = edges::query(
         "edge_query",
-        &store,
+        &ro,
         &json!({ "root": "char.npc.a", "kinds": [] }),
     )
     .expect("walk");
@@ -244,9 +254,10 @@ fn edge_query_derived_view_traverses_depth_ordered() {
 #[test]
 fn edge_query_bad_args_are_named() {
     let tmp = TempStore::new("bad-args");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     let invalid = |args: Value| {
-        let err = edges::query("edge_query", &store, &args).expect_err("must error");
+        let err = edges::query("edge_query", &ro, &args).expect_err("must error");
         assert!(
             matches!(&err, McpError::InvalidArgs { tool, .. } if *tool == "edge_query"),
             "expected named InvalidArgs, got {err:?}"
@@ -269,8 +280,9 @@ fn edge_query_bad_args_are_named() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let store = tmp.create();
-    let err = edges::query("not_a_tool", &store, &json!({})).expect_err("must error");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let err = edges::query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::UnknownTool { name } if name == "not_a_tool"),
         "expected UnknownTool, got {err:?}"
@@ -284,11 +296,12 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn catalog_matches_dispatch_surface() {
     let tmp = TempStore::new("catalog");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     let names: Vec<&str> = edges::fetch_tools().iter().map(|t| t.name).collect();
     assert_eq!(names, vec!["edge_query"]);
     for name in names {
-        match edges::query(name, &store, &json!({})) {
+        match edges::query(name, &ro, &json!({})) {
             Ok(_) => {}
             Err(err) => assert!(
                 !matches!(err, McpError::UnknownTool { .. }),

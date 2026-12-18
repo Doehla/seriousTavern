@@ -22,3 +22,8 @@ tower-http = { version = "0.6", features = ["fs"] }
 
 [dev-dependencies]
 tower = "0.5"
+# MCP seam (0011-T2): the shared MCP library the mcp_* integration
+# suites query through. Dev-only — the server lib itself never depends
+# on it (the dependency runs the other way for the standalone MCP
+# server crates).
+mcp-common = { path = "../mcp/common" }

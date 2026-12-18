@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
+use mcp_common::{McpError, items};
 use serious_tavern::characters::{Provenance as CharProvenance, create_character};
 use serious_tavern::ids::EntityId;
 use serious_tavern::items::{create_catalog_item, create_owned_item};
-use serious_tavern::mcp::{McpError, items};
 use serious_tavern::store::Store;
 
 /// Test-scoped temp store file: unique per test (pid + counter + label),
@@ -41,6 +41,13 @@ impl TempStore {
 
     fn create(&self) -> Store {
         Store::create(self.path()).expect("Store::create")
+    }
+
+    /// Open a second connection to the same file in READ-ONLY mode —
+    /// the surface the MCP query tools see (0011-T2: the query crate
+    /// never holds write access).
+    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
+        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
     }
 }
 
@@ -128,6 +135,7 @@ fn seed_inventory(store: &Store, owner: &EntityId) {
 fn inventory_query_catalog_mode() {
     let tmp = TempStore::new("catalog");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     create_catalog_item(
         &store,
         &id("item.catalog.ration"),
@@ -142,7 +150,7 @@ fn inventory_query_catalog_mode() {
 
     let out = items::query(
         "inventory_query",
-        &store,
+        &ro,
         &json!({ "catalog_id": "item.catalog.ration" }),
     )
     .expect("get");
@@ -157,7 +165,7 @@ fn inventory_query_catalog_mode() {
     // Not-found is a NAMED Query error (schedule_inspect precedent).
     let err = items::query(
         "inventory_query",
-        &store,
+        &ro,
         &json!({ "catalog_id": "item.catalog.absent" }),
     )
     .expect_err("must error");
@@ -174,6 +182,7 @@ fn inventory_query_catalog_mode() {
 fn inventory_query_owned_by_owner_and_scope() {
     let tmp = TempStore::new("owned");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     scope_fixture(&store);
     let alice = seed_char(&store, "char.npc.alice", "Alice");
     seed_inventory(&store, &alice);
@@ -181,7 +190,7 @@ fn inventory_query_owned_by_owner_and_scope() {
     // By owner: both of alice's items, ordered by id.
     let out = items::query(
         "inventory_query",
-        &store,
+        &ro,
         &json!({ "owner_id": "char.npc.alice" }),
     )
     .expect("list");
@@ -199,7 +208,7 @@ fn inventory_query_owned_by_owner_and_scope() {
     // By scope: only the scope-anchored item.
     let out = items::query(
         "inventory_query",
-        &store,
+        &ro,
         &json!({ "scope_ref": "scope.region.theland" }),
     )
     .expect("list");
@@ -210,7 +219,7 @@ fn inventory_query_owned_by_owner_and_scope() {
     // Another owner/scope: empty, not an error.
     let out = items::query(
         "inventory_query",
-        &store,
+        &ro,
         &json!({ "owner_id": "char.npc.nobody" }),
     )
     .expect("list");
@@ -222,9 +231,10 @@ fn inventory_query_owned_by_owner_and_scope() {
 #[test]
 fn inventory_query_owned_mode_requires_exactly_one_anchor() {
     let tmp = TempStore::new("mode");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     // Zero anchors.
-    let err = items::query("inventory_query", &store, &json!({})).expect_err("must error");
+    let err = items::query("inventory_query", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::InvalidArgs { tool, message }
             if *tool == "inventory_query" && message.contains("exactly one")),
@@ -233,7 +243,7 @@ fn inventory_query_owned_mode_requires_exactly_one_anchor() {
     // Both anchors.
     let err = items::query(
         "inventory_query",
-        &store,
+        &ro,
         &json!({ "owner_id": "char.npc.alice", "scope_ref": "scope.region.theland" }),
     )
     .expect_err("must error");
@@ -247,9 +257,10 @@ fn inventory_query_owned_mode_requires_exactly_one_anchor() {
 #[test]
 fn inventory_query_bad_args_are_named() {
     let tmp = TempStore::new("bad-args");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     let invalid = |args: serde_json::Value| {
-        let err = items::query("inventory_query", &store, &args).expect_err("must error");
+        let err = items::query("inventory_query", &ro, &args).expect_err("must error");
         assert!(
             matches!(&err, McpError::InvalidArgs { tool, .. } if *tool == "inventory_query"),
             "expected named InvalidArgs, got {err:?}"
@@ -260,12 +271,8 @@ fn inventory_query_bad_args_are_named() {
     invalid(json!({ "owner_id": 42 }));
     invalid(json!({ "scope_ref": true }));
     // Malformed owner id: the DAL parses at the boundary — named Query.
-    let err = items::query(
-        "inventory_query",
-        &store,
-        &json!({ "owner_id": "not-an-id" }),
-    )
-    .expect_err("must error");
+    let err = items::query("inventory_query", &ro, &json!({ "owner_id": "not-an-id" }))
+        .expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { tool, .. } if *tool == "inventory_query"),
         "expected named Query, got {err:?}"
@@ -277,8 +284,9 @@ fn inventory_query_bad_args_are_named() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let store = tmp.create();
-    let err = items::query("not_a_tool", &store, &json!({})).expect_err("must error");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let err = items::query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::UnknownTool { name } if name == "not_a_tool"),
         "expected UnknownTool, got {err:?}"
@@ -293,11 +301,12 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn catalog_matches_dispatch_surface() {
     let tmp = TempStore::new("catalog-hygiene");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     let names: Vec<&str> = items::fetch_tools().iter().map(|t| t.name).collect();
     assert_eq!(names, vec!["inventory_query"]);
     for name in names {
-        let err = items::query(name, &store, &json!({})).expect_err("empty args must not succeed");
+        let err = items::query(name, &ro, &json!({})).expect_err("empty args must not succeed");
         assert!(
             !matches!(err, McpError::UnknownTool { .. }),
             "catalog name {name} must dispatch (got UnknownTool)"

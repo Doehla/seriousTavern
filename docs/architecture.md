@@ -595,7 +595,9 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
 - **2026-12-17 — Cargo workspace: root manifest, single lockfile,
   workspace-wide gates** (task 0011). The repo becomes a Cargo workspace:
   root `Cargo.toml` `[workspace]` (members: `server` + `mcp/common` +
-  `mcp/<domain>` ×8) and a single root `Cargo.lock` (replaces
+  `mcp/<domain>` ×8 — members land incrementally across 0011: the
+  workspace with `server` first, then `mcp/common`, then the domain
+  crates) and a single root `Cargo.lock` (replaces
   `server/Cargo.lock`); the `doltlite = "=0.51.19"` exact pin and its
   v12 format-guard rationale travel to `[workspace.dependencies]`. The
   Makefile lint/format/typecheck/test targets move to workspace-wide

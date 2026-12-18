@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
+use mcp_common::McpError;
+use mcp_common::rules::query;
 use serious_tavern::campaign::set_manifest;
 use serious_tavern::ids::EntityId;
-use serious_tavern::mcp::McpError;
-use serious_tavern::mcp::rules::query;
 use serious_tavern::rules::{Provenance, create_entry, create_module};
 use serious_tavern::store::Store;
 
@@ -44,6 +44,13 @@ impl TempStore {
 
     fn create(&self) -> Store {
         Store::create(self.path()).expect("Store::create")
+    }
+
+    /// Open a second connection to the same file in READ-ONLY mode —
+    /// the surface the MCP query tools see (0011-T2: the query crate
+    /// never holds write access).
+    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
+        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
     }
 }
 
@@ -135,9 +142,10 @@ fn entry<'a>(entries: &'a [serde_json::Value], entry_id: &str) -> &'a serde_json
 fn fetch_applicable_returns_selected_ruleset_grouped() {
     let tmp = TempStore::new("happy");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     ruleset_fixture(&store);
 
-    let out = query("rule_fetch_applicable", &store, &json!({})).expect("fetch");
+    let out = query("rule_fetch_applicable", &ro, &json!({})).expect("fetch");
 
     // The selection resolves; grouping is a one-element array (§3.2).
     assert_eq!(out["ruleset"], json!("rule.module.combat"));
@@ -188,7 +196,8 @@ fn fetch_applicable_error_paths_are_named() {
     // No selection at all.
     let tmp = TempStore::new("no-selection");
     let store = tmp.create();
-    let err = query("rule_fetch_applicable", &store, &json!({})).expect_err("must error");
+    let ro = tmp.open_ro();
+    let err = query("rule_fetch_applicable", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { tool, message }
             if *tool == "rule_fetch_applicable" && message.contains("no ruleset selected")),
@@ -197,7 +206,7 @@ fn fetch_applicable_error_paths_are_named() {
 
     // Selection points at an undeclared module.
     set_manifest(&store, "selections.ruleset", "rule.module.absent").expect("select");
-    let err = query("rule_fetch_applicable", &store, &json!({})).expect_err("must error");
+    let err = query("rule_fetch_applicable", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { message, .. } if message.contains("not declared")),
         "expected not-declared error, got {err:?}"
@@ -205,7 +214,7 @@ fn fetch_applicable_error_paths_are_named() {
 
     // Selection is present but not a valid rule id (stored-id parse path).
     set_manifest(&store, "selections.ruleset", "not-an-id").expect("select bad id");
-    let err = query("rule_fetch_applicable", &store, &json!({})).expect_err("must error");
+    let err = query("rule_fetch_applicable", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(
             &err,
@@ -227,8 +236,9 @@ fn fetch_applicable_error_paths_are_named() {
 #[test]
 fn tracker_read_dispatches_to_characters_implementation() {
     let tmp = TempStore::new("tracker");
-    let store = tmp.create();
-    let err = query("tracker_read", &store, &json!({})).expect_err("must error");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let err = query("tracker_read", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::InvalidArgs { tool, message }
             if *tool == "tracker_read" && message.contains("character_id")),
@@ -241,8 +251,9 @@ fn tracker_read_dispatches_to_characters_implementation() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let store = tmp.create();
-    let err = query("not_a_tool", &store, &json!({})).expect_err("must error");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let err = query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::UnknownTool { name } if name == "not_a_tool"),
         "expected UnknownTool, got {err:?}"
@@ -253,12 +264,13 @@ fn unknown_tool_is_a_named_error() {
 fn extra_args_are_ignored_forward_compatible() {
     let tmp = TempStore::new("extra-args");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     ruleset_fixture(&store);
     // Phase 2 has no scene/simulation context; future contexts arrive as
     // extra keys and must not break the current query.
     let out = query(
         "rule_fetch_applicable",
-        &store,
+        &ro,
         &json!({ "context": { "scene": "nowhere" } }),
     )
     .expect("fetch");
@@ -271,15 +283,16 @@ fn extra_args_are_ignored_forward_compatible() {
 #[test]
 fn catalog_matches_dispatch_surface() {
     let tmp = TempStore::new("catalog");
-    let store = tmp.create();
-    let names: Vec<&str> = serious_tavern::mcp::rules::fetch_tools()
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let names: Vec<&str> = mcp_common::rules::fetch_tools()
         .iter()
         .map(|t| t.name)
         .collect();
     assert_eq!(names, vec!["rule_fetch_applicable", "tracker_read"]);
     for name in names {
         let err =
-            query(name, &store, &json!({})).expect_err("empty-args call must not succeed silently");
+            query(name, &ro, &json!({})).expect_err("empty-args call must not succeed silently");
         assert!(
             !matches!(err, McpError::UnknownTool { .. }),
             "catalog name {name} must dispatch (got UnknownTool)"

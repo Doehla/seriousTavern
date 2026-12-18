@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
+use mcp_common::{McpError, characters, rules};
 use serious_tavern::characters::{Provenance as CharProvenance, create_character};
 use serious_tavern::ids::EntityId;
-use serious_tavern::mcp::{McpError, characters, rules};
 use serious_tavern::rules::{Provenance, create_entry, create_module};
 use serious_tavern::store::Store;
 
@@ -43,6 +43,13 @@ impl TempStore {
 
     fn create(&self) -> Store {
         Store::create(self.path()).expect("Store::create")
+    }
+
+    /// Open a second connection to the same file in READ-ONLY mode —
+    /// the surface the MCP query tools see (0011-T2: the query crate
+    /// never holds write access).
+    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
+        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
     }
 }
 
@@ -115,8 +122,9 @@ fn seed_rule_catalog(store: &Store) {
 #[test]
 fn char_query_empty_store_returns_empty_list() {
     let tmp = TempStore::new("empty");
-    let store = tmp.create();
-    let out = characters::query("char_query", &store, &json!({})).expect("list");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let out = characters::query("char_query", &ro, &json!({})).expect("list");
     assert_eq!(out, json!([]));
 }
 
@@ -124,10 +132,11 @@ fn char_query_empty_store_returns_empty_list() {
 fn char_query_lists_characters_in_id_order() {
     let tmp = TempStore::new("list");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     seed_char(&store, "char.npc.b", "Bran", json!({}), json!({}));
     seed_char(&store, "char.npc.a", "Aria", json!({}), json!({}));
 
-    let out = characters::query("char_query", &store, &json!({})).expect("list");
+    let out = characters::query("char_query", &ro, &json!({})).expect("list");
     let records = out.as_array().expect("array");
     assert_eq!(records.len(), 2);
     // DAL list surface orders by id (deterministic).
@@ -147,6 +156,7 @@ fn char_query_lists_characters_in_id_order() {
 fn char_query_get_by_id_and_not_found() {
     let tmp = TempStore::new("get");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     seed_char(
         &store,
         "char.npc.hero",
@@ -155,19 +165,15 @@ fn char_query_get_by_id_and_not_found() {
         json!({ "rule.tracker.strength": 15 }),
     );
 
-    let out = characters::query("char_query", &store, &json!({ "char_id": "char.npc.hero" }))
-        .expect("get");
+    let out =
+        characters::query("char_query", &ro, &json!({ "char_id": "char.npc.hero" })).expect("get");
     assert_eq!(out["id"], json!("char.npc.hero"));
     assert_eq!(out["label"], json!("Hero"));
     assert_eq!(out["stats"], json!({ "rule.tracker.strength": 15 }));
 
     // Not-found is a NAMED Query error (schedule_inspect precedent).
-    let err = characters::query(
-        "char_query",
-        &store,
-        &json!({ "char_id": "char.npc.absent" }),
-    )
-    .expect_err("must error");
+    let err = characters::query("char_query", &ro, &json!({ "char_id": "char.npc.absent" }))
+        .expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { tool, message }
             if *tool == "char_query" && message.contains("char.npc.absent not found")),
@@ -181,6 +187,7 @@ fn char_query_get_by_id_and_not_found() {
 fn char_query_audience_filters_secrets() {
     let tmp = TempStore::new("audience");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     seed_char(
         &store,
         "char.npc.smith",
@@ -197,7 +204,7 @@ fn char_query_audience_filters_secrets() {
     let secrets = |audience: Value| -> Value {
         characters::query(
             "char_query",
-            &store,
+            &ro,
             &json!({ "char_id": "char.npc.smith", "audience": audience }),
         )
         .expect("get")["body"]["secrets"]
@@ -206,12 +213,8 @@ fn char_query_audience_filters_secrets() {
 
     // GM view (no audience): everything.
     assert_eq!(secrets(json!(null)).as_array().unwrap().len(), 2);
-    let out = characters::query(
-        "char_query",
-        &store,
-        &json!({ "char_id": "char.npc.smith" }),
-    )
-    .expect("get");
+    let out =
+        characters::query("char_query", &ro, &json!({ "char_id": "char.npc.smith" })).expect("get");
     assert_eq!(out["body"]["secrets"].as_array().unwrap().len(), 2);
 
     // Player audience: player-facing secrets only (§1.6 restriction
@@ -226,7 +229,7 @@ fn char_query_audience_filters_secrets() {
     // Garbage audience is a NAMED InvalidArgs (calendar precedent).
     let err = characters::query(
         "char_query",
-        &store,
+        &ro,
         &json!({ "char_id": "char.npc.smith", "audience": "alien" }),
     )
     .expect_err("must error");
@@ -242,16 +245,17 @@ fn char_query_audience_filters_secrets() {
 #[test]
 fn char_query_bad_args_are_named() {
     let tmp = TempStore::new("bad-args");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     // Wrong-typed char_id must not silently fall through to the list.
     let err =
-        characters::query("char_query", &store, &json!({ "char_id": 42 })).expect_err("must error");
+        characters::query("char_query", &ro, &json!({ "char_id": 42 })).expect_err("must error");
     assert!(
         matches!(&err, McpError::InvalidArgs { tool, .. } if *tool == "char_query"),
         "expected named InvalidArgs, got {err:?}"
     );
     // Malformed id.
-    let err = characters::query("char_query", &store, &json!({ "char_id": "not-an-id" }))
+    let err = characters::query("char_query", &ro, &json!({ "char_id": "not-an-id" }))
         .expect_err("must error");
     assert!(
         matches!(&err, McpError::InvalidArgs { tool, .. } if *tool == "char_query"),
@@ -265,6 +269,7 @@ fn char_query_bad_args_are_named() {
 fn tracker_read_resolves_character_stat() {
     let tmp = TempStore::new("tracker-happy");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     seed_rule_catalog(&store);
     seed_char(
         &store,
@@ -279,7 +284,7 @@ fn tracker_read_resolves_character_stat() {
     // 2026-12-12).
     let out = rules::query(
         "tracker_read",
-        &store,
+        &ro,
         &json!({
             "character_id": "char.npc.hero",
             "tracker_id": "rule.tracker.strength",
@@ -299,6 +304,7 @@ fn tracker_read_resolves_character_stat() {
 fn tracker_read_error_paths_are_named() {
     let tmp = TempStore::new("tracker-errors");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     seed_rule_catalog(&store);
     seed_char(
         &store,
@@ -307,7 +313,7 @@ fn tracker_read_error_paths_are_named() {
         json!({}),
         json!({ "rule.tracker.strength": 15 }),
     );
-    let call = |args: Value| rules::query("tracker_read", &store, &args);
+    let call = |args: Value| rules::query("tracker_read", &ro, &args);
     let named = |err: McpError, variant: fn(&McpError) -> bool| {
         assert!(variant(&err), "unexpected error shape: {err:?}");
     };
@@ -387,8 +393,9 @@ fn tracker_read_error_paths_are_named() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let store = tmp.create();
-    let err = characters::query("not_a_tool", &store, &json!({})).expect_err("must error");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let err = characters::query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::UnknownTool { name } if name == "not_a_tool"),
         "expected UnknownTool, got {err:?}"
@@ -403,11 +410,12 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn catalog_matches_dispatch_surface() {
     let tmp = TempStore::new("catalog");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     let names: Vec<&str> = characters::fetch_tools().iter().map(|t| t.name).collect();
     assert_eq!(names, vec!["char_query"]);
     for name in names {
-        match characters::query(name, &store, &json!({})) {
+        match characters::query(name, &ro, &json!({})) {
             Ok(_) => {}
             Err(err) => assert!(
                 !matches!(err, McpError::UnknownTool { .. }),

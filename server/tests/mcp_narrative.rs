@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 
+use mcp_common::{McpError, narrative};
 use serious_tavern::arcs::{ArcStatus, LinkedEventRef, create_arc};
 use serious_tavern::beliefs::{BeliefStance, BeliefSubject, append_belief_evidence, create_belief};
 use serious_tavern::calendar::Date;
@@ -25,7 +26,6 @@ use serious_tavern::chronicle::{
     ChronicleRecord, Provenance as ChronicleProvenance, append as chronicle_append,
 };
 use serious_tavern::ids::EntityId;
-use serious_tavern::mcp::{McpError, narrative};
 use serious_tavern::orgs::{CohesionInputs, OrgStructure, Provenance as OrgProvenance, create_org};
 use serious_tavern::reputation::{create_rep, retire_rep};
 use serious_tavern::store::Store;
@@ -61,6 +61,13 @@ impl TempStore {
 
     fn create(&self) -> Store {
         Store::create(self.path()).expect("Store::create")
+    }
+
+    /// Open a second connection to the same file in READ-ONLY mode —
+    /// the surface the MCP query tools see (0011-T2: the query crate
+    /// never holds write access).
+    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
+        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
     }
 }
 
@@ -189,6 +196,7 @@ fn catalog_pins_the_four_r_tools_and_the_absence_of_w_tools() {
 fn arc_query_list_pins_gm_vs_player_visibility_and_audience_grammar() {
     let tmp = TempStore::new("arc-vis");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     let stake = std::slice::from_ref(&npc);
     create_arc(
@@ -217,24 +225,24 @@ fn arc_query_list_pins_gm_vs_player_visibility_and_audience_grammar() {
     .expect("create gm arc");
 
     // GM view (absent audience): every arc, ordered by arc_id.
-    let gm = narrative::query("arc_query", &store, &json!({})).expect("GM view");
+    let gm = narrative::query("arc_query", &ro, &json!({})).expect("GM view");
     assert_eq!(ids_of(&gm), vec!["arc.main.alpha", "arc.main.beta"]);
     // The GM ceiling explicitly: same unfiltered face.
     let gm_explicit =
-        narrative::query("arc_query", &store, &json!({ "audience": "gm" })).expect("gm audience");
+        narrative::query("arc_query", &ro, &json!({ "audience": "gm" })).expect("gm audience");
     assert_eq!(
         ids_of(&gm_explicit),
         vec!["arc.main.alpha", "arc.main.beta"]
     );
     // Player audience: the gm-tagged arc hides (the layer FILTERS).
     let player =
-        narrative::query("arc_query", &store, &json!({ "audience": "player" })).expect("player");
+        narrative::query("arc_query", &ro, &json!({ "audience": "player" })).expect("player");
     assert_eq!(ids_of(&player), vec!["arc.main.alpha"]);
 
     // Garbage audience token → named InvalidArgs (never silent None).
     let err = named_err(narrative::query(
         "arc_query",
-        &store,
+        &ro,
         &json!({ "audience": "nobody" }),
     ));
     match err {
@@ -259,6 +267,7 @@ fn arc_query_list_pins_gm_vs_player_visibility_and_audience_grammar() {
 fn arc_query_get_status_filter_and_not_found_are_named() {
     let tmp = TempStore::new("arc-get");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     // A live chronicle record for the linked-event pass-through fixture.
     chronicle_append(
@@ -296,7 +305,7 @@ fn arc_query_get_status_filter_and_not_found_are_named() {
 
     // Get mode: every §5.1 field lands verbatim.
     let got =
-        narrative::query("arc_query", &store, &json!({ "id": "arc.main.alpha" })).expect("get arc");
+        narrative::query("arc_query", &ro, &json!({ "id": "arc.main.alpha" })).expect("get arc");
     assert_eq!(got["id"], json!("arc.main.alpha"));
     assert_eq!(got["status"], json!("active"));
     assert_eq!(got["stakes"], json!(["char.npc.alpha"]));
@@ -309,17 +318,17 @@ fn arc_query_get_status_filter_and_not_found_are_named() {
     assert_eq!(got["visibility"], json!("player"));
 
     // Status filter (client-side over the list): exact subset, per face.
-    let active = narrative::query("arc_query", &store, &json!({ "status": "active" }))
-        .expect("status filter");
+    let active =
+        narrative::query("arc_query", &ro, &json!({ "status": "active" })).expect("status filter");
     assert_eq!(ids_of(&active), vec!["arc.main.alpha"]);
     let resolved =
-        narrative::query("arc_query", &store, &json!({ "status": "resolved" })).expect("filter");
+        narrative::query("arc_query", &ro, &json!({ "status": "resolved" })).expect("filter");
     assert_eq!(ids_of(&resolved), vec!["arc.main.beta"]);
 
     // Bad status token → named InvalidArgs.
     let err = named_err(narrative::query(
         "arc_query",
-        &store,
+        &ro,
         &json!({ "status": "bogus" }),
     ));
     match err {
@@ -333,7 +342,7 @@ fn arc_query_get_status_filter_and_not_found_are_named() {
     // Missing arc → named Query error carrying the raw id (never null).
     let err = named_err(narrative::query(
         "arc_query",
-        &store,
+        &ro,
         &json!({ "id": "arc.main.missing" }),
     ));
     match err {
@@ -353,9 +362,10 @@ fn arc_query_get_status_filter_and_not_found_are_named() {
 #[test]
 fn malformed_ids_refuse_as_invalid_args() {
     let tmp = TempStore::new("arc-ids");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     for bad in ["widget.x", "a.b.c.d"] {
-        let err = named_err(narrative::query("arc_query", &store, &json!({ "id": bad })));
+        let err = named_err(narrative::query("arc_query", &ro, &json!({ "id": bad })));
         match err {
             McpError::InvalidArgs { tool, message } => {
                 assert_eq!(tool, "arc_query");
@@ -368,7 +378,7 @@ fn malformed_ids_refuse_as_invalid_args() {
         }
     }
     // Wrong-typed id → named type refusal.
-    let err = named_err(narrative::query("arc_query", &store, &json!({ "id": 42 })));
+    let err = named_err(narrative::query("arc_query", &ro, &json!({ "id": 42 })));
     match err {
         McpError::InvalidArgs { tool, message } => {
             assert_eq!(tool, "arc_query");
@@ -390,6 +400,7 @@ fn malformed_ids_refuse_as_invalid_args() {
 fn thread_query_derives_clock_from_increments_and_filters_visibility() {
     let tmp = TempStore::new("thread-clock");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     let objective = [ObjectiveCondition::Pred(id("pred.state.alpha"))];
     create_thread(
@@ -435,7 +446,7 @@ fn thread_query_derives_clock_from_increments_and_filters_visibility() {
         .expect("append thread progress");
     }
 
-    let gm = narrative::query("thread_query", &store, &json!({})).expect("GM view");
+    let gm = narrative::query("thread_query", &ro, &json!({})).expect("GM view");
     assert_eq!(ids_of(&gm), vec!["thread.main.clock", "thread.main.hidden"]);
     let row = &gm[0];
     assert_eq!(row["clock"]["size"], json!(4), "size mirrors clock_size");
@@ -452,14 +463,14 @@ fn thread_query_derives_clock_from_increments_and_filters_visibility() {
     );
 
     // Player audience hides the gm-tagged thread.
-    let player = narrative::query("thread_query", &store, &json!({ "audience": "player" }))
+    let player = narrative::query("thread_query", &ro, &json!({ "audience": "player" }))
         .expect("player view");
     assert_eq!(ids_of(&player), vec!["thread.main.clock"]);
 
     // Bad status token → named InvalidArgs.
     let err = named_err(narrative::query(
         "thread_query",
-        &store,
+        &ro,
         &json!({ "status": "bogus" }),
     ));
     match err {
@@ -481,6 +492,7 @@ fn thread_query_derives_clock_from_increments_and_filters_visibility() {
 fn thread_query_deadline_face_uses_the_injected_day_only() {
     let tmp = TempStore::new("thread-deadline");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     let objective = [ObjectiveCondition::Pred(id("pred.state.alpha"))];
     create_thread(
@@ -502,7 +514,7 @@ fn thread_query_deadline_face_uses_the_injected_day_only() {
 
     let before = narrative::query(
         "thread_query",
-        &store,
+        &ro,
         &json!({ "id": "thread.main.sched", "current_day": 9 }),
     )
     .expect("before deadline");
@@ -515,7 +527,7 @@ fn thread_query_deadline_face_uses_the_injected_day_only() {
 
     let at = narrative::query(
         "thread_query",
-        &store,
+        &ro,
         &json!({ "id": "thread.main.sched", "current_day": 10 }),
     )
     .expect("on the deadline day");
@@ -523,7 +535,7 @@ fn thread_query_deadline_face_uses_the_injected_day_only() {
 
     let after = narrative::query(
         "thread_query",
-        &store,
+        &ro,
         &json!({ "id": "thread.main.sched", "current_day": 11 }),
     )
     .expect("after deadline");
@@ -540,6 +552,7 @@ fn thread_query_deadline_face_uses_the_injected_day_only() {
 fn thread_query_deadline_face_is_null_without_injection() {
     let tmp = TempStore::new("thread-null");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     let objective = [ObjectiveCondition::Pred(id("pred.state.alpha"))];
     create_thread(
@@ -571,12 +584,8 @@ fn thread_query_deadline_face_is_null_without_injection() {
     )
     .expect("create deadline-less thread");
 
-    let no_day = narrative::query(
-        "thread_query",
-        &store,
-        &json!({ "id": "thread.main.sched" }),
-    )
-    .expect("no current_day");
+    let no_day = narrative::query("thread_query", &ro, &json!({ "id": "thread.main.sched" }))
+        .expect("no current_day");
     assert!(
         no_day["deadline_status"].is_null(),
         "deadline exists but no injected day → null face"
@@ -588,7 +597,7 @@ fn thread_query_deadline_face_is_null_without_injection() {
 
     let deadlined_less = narrative::query(
         "thread_query",
-        &store,
+        &ro,
         &json!({ "id": "thread.main.nodeadline", "current_day": 5 }),
     )
     .expect("deadline-less with day");
@@ -600,7 +609,7 @@ fn thread_query_deadline_face_is_null_without_injection() {
     for bad in [json!("five"), json!(1.5)] {
         let err = named_err(narrative::query(
             "thread_query",
-            &store,
+            &ro,
             &json!({ "current_day": bad }),
         ));
         match err {
@@ -621,6 +630,7 @@ fn thread_query_deadline_face_is_null_without_injection() {
 fn thread_query_get_mode_and_unknown_id_are_named() {
     let tmp = TempStore::new("thread-get");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     let objective = [ObjectiveCondition::Pred(id("pred.state.alpha"))];
     create_thread(
@@ -636,7 +646,7 @@ fn thread_query_get_mode_and_unknown_id_are_named() {
     )
     .expect("create thread");
 
-    let got = narrative::query("thread_query", &store, &json!({ "id": "thread.main.x" }))
+    let got = narrative::query("thread_query", &ro, &json!({ "id": "thread.main.x" }))
         .expect("get thread");
     assert_eq!(got["id"], json!("thread.main.x"));
     assert_eq!(got["status"], json!("open"));
@@ -648,7 +658,7 @@ fn thread_query_get_mode_and_unknown_id_are_named() {
 
     let err = named_err(narrative::query(
         "thread_query",
-        &store,
+        &ro,
         &json!({ "id": "thread.main.missing" }),
     ));
     match err {
@@ -671,6 +681,7 @@ fn thread_query_get_mode_and_unknown_id_are_named() {
 fn belief_query_holder_mode_and_bad_holder_refusal() {
     let tmp = TempStore::new("belief-holder");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     let org = seed_org(&store, "org.faction.alpha", "Alpha faction");
     create_belief(
@@ -705,12 +716,8 @@ fn belief_query_holder_mode_and_bad_holder_refusal() {
     .expect("create gm belief b3");
 
     // GM view: every belief of the holder, ordered by belief_id.
-    let gm = narrative::query(
-        "belief_query",
-        &store,
-        &json!({ "holder": "char.npc.alpha" }),
-    )
-    .expect("holder GM view");
+    let gm = narrative::query("belief_query", &ro, &json!({ "holder": "char.npc.alpha" }))
+        .expect("holder GM view");
     assert_eq!(
         ids_of(&gm),
         vec!["belief.knowledge.b1", "belief.knowledge.b3"]
@@ -718,7 +725,7 @@ fn belief_query_holder_mode_and_bad_holder_refusal() {
     // Player audience hides the gm-tagged belief.
     let player = narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "holder": "char.npc.alpha", "audience": "player" }),
     )
     .expect("holder player view");
@@ -726,7 +733,7 @@ fn belief_query_holder_mode_and_bad_holder_refusal() {
     // The org holder sees its own record (holder gate: char | org).
     let org_view = narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "holder": "org.faction.alpha" }),
     )
     .expect("org holder view");
@@ -735,7 +742,7 @@ fn belief_query_holder_mode_and_bad_holder_refusal() {
     // Non-char/org holder → named BadHolder refusal (DAL gate verbatim).
     let err = named_err(narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "holder": "arc.main.alpha" }),
     ));
     match err {
@@ -752,7 +759,7 @@ fn belief_query_holder_mode_and_bad_holder_refusal() {
     // Malformed holder id → named InvalidArgs at the grammar seam (D4).
     let err = named_err(narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "holder": "widget.x" }),
     ));
     match err {
@@ -775,6 +782,7 @@ fn belief_query_holder_mode_and_bad_holder_refusal() {
 fn belief_query_subject_stance_filters_and_combination() {
     let tmp = TempStore::new("belief-subject");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     let org = seed_org(&store, "org.faction.alpha", "Alpha faction");
     create_belief(
@@ -811,7 +819,7 @@ fn belief_query_subject_stance_filters_and_combination() {
     let subject_char = json!({ "kind": "char", "id": "char.npc.alpha" });
     let about = narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "subject": subject_char.clone() }),
     )
     .expect("subject filter");
@@ -823,14 +831,14 @@ fn belief_query_subject_stance_filters_and_combination() {
     // Stance filter (client-side, closed set).
     let held = narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "subject": subject_char.clone(), "stance": "held" }),
     )
     .expect("stance filter");
     assert_eq!(ids_of(&held), vec!["belief.knowledge.b1"]);
     let disbelieved = narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "subject": subject_char, "stance": "disbelieved" }),
     )
     .expect("stance filter");
@@ -839,7 +847,7 @@ fn belief_query_subject_stance_filters_and_combination() {
     // Bad stance token → named InvalidArgs.
     let err = named_err(narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "stance": "bogus" }),
     ));
     match err {
@@ -853,7 +861,7 @@ fn belief_query_subject_stance_filters_and_combination() {
     // Unknown subject kind → named InvalidArgs (strict from_json).
     let err = named_err(narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "subject": { "kind": "bogus", "id": "char.npc.alpha" } }),
     ));
     match err {
@@ -868,7 +876,7 @@ fn belief_query_subject_stance_filters_and_combination() {
     // client-side over the holder rows (intersection, T6a deviation 3).
     let combo = narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "holder": "char.npc.alpha", "subject": subject_char }),
     )
     .expect("combined filter");
@@ -881,7 +889,7 @@ fn belief_query_subject_stance_filters_and_combination() {
     // empty (a subject-wins implementation would return b1/b2 instead).
     let combo2 = narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "holder": "org.faction.alpha", "subject": { "kind": "char", "id": "char.npc.alpha" } }),
     )
     .expect("combined filter 2");
@@ -903,6 +911,7 @@ fn belief_query_subject_stance_filters_and_combination() {
 fn belief_query_get_carries_evidence_and_bare_list_works() {
     let tmp = TempStore::new("belief-evidence");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let npc = seed_char(&store, "char.npc.alpha", "Alpha");
     create_belief(
         &store,
@@ -940,12 +949,8 @@ fn belief_query_get_carries_evidence_and_bare_list_works() {
     )
     .expect("append belief evidence");
 
-    let got = narrative::query(
-        "belief_query",
-        &store,
-        &json!({ "id": "belief.knowledge.b1" }),
-    )
-    .expect("get belief");
+    let got = narrative::query("belief_query", &ro, &json!({ "id": "belief.knowledge.b1" }))
+        .expect("get belief");
     assert_eq!(got["id"], json!("belief.knowledge.b1"));
     assert_eq!(
         got["subject"],
@@ -965,25 +970,17 @@ fn belief_query_get_carries_evidence_and_bare_list_works() {
     );
 
     // A belief WITHOUT evidence: empty array, never absent/null.
-    let bare = narrative::query(
-        "belief_query",
-        &store,
-        &json!({ "id": "belief.knowledge.b2" }),
-    )
-    .expect("get belief b2");
+    let bare = narrative::query("belief_query", &ro, &json!({ "id": "belief.knowledge.b2" }))
+        .expect("get belief b2");
     assert_eq!(bare["evidence"], json!([]));
 
     // List rows carry evidence too (the holder read fills it).
-    let listed = narrative::query(
-        "belief_query",
-        &store,
-        &json!({ "holder": "char.npc.alpha" }),
-    )
-    .expect("holder list");
+    let listed = narrative::query("belief_query", &ro, &json!({ "holder": "char.npc.alpha" }))
+        .expect("holder list");
     assert_eq!(listed[0]["evidence"].as_array().expect("ev").len(), 1);
 
     // BARE list (deviation 2): no id/holder/subject → list_beliefs.
-    let all = narrative::query("belief_query", &store, &json!({})).expect("bare list");
+    let all = narrative::query("belief_query", &ro, &json!({})).expect("bare list");
     assert_eq!(
         ids_of(&all),
         vec!["belief.knowledge.b1", "belief.knowledge.b2"]
@@ -992,7 +989,7 @@ fn belief_query_get_carries_evidence_and_bare_list_works() {
     // Missing belief → named Query error (never null, D5).
     let err = named_err(narrative::query(
         "belief_query",
-        &store,
+        &ro,
         &json!({ "id": "belief.knowledge.missing" }),
     ));
     match err {
@@ -1015,6 +1012,7 @@ fn belief_query_get_carries_evidence_and_bare_list_works() {
 fn rep_query_faction_mode_projects_derived_standing() {
     let tmp = TempStore::new("rep-faction");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let h1 = seed_char(&store, "char.npc.holder", "Holder one");
     let h2 = seed_char(&store, "char.npc.other", "Holder two");
     let f1 = seed_org(&store, "org.faction.alpha", "Alpha faction");
@@ -1046,12 +1044,8 @@ fn rep_query_faction_mode_projects_derived_standing() {
     }
 
     // GM view: both reps, ordered by rep_id; derived standing faces.
-    let gm = narrative::query(
-        "rep_query",
-        &store,
-        &json!({ "faction": "org.faction.alpha" }),
-    )
-    .expect("faction GM view");
+    let gm = narrative::query("rep_query", &ro, &json!({ "faction": "org.faction.alpha" }))
+        .expect("faction GM view");
     assert_eq!(ids_of(&gm), vec!["rep.fame.a", "rep.fame.b"]);
     assert_eq!(
         gm[0]["standing"],
@@ -1070,7 +1064,7 @@ fn rep_query_faction_mode_projects_derived_standing() {
     // Player audience hides the gm-tagged rep (R2: both faces pinned).
     let player = narrative::query(
         "rep_query",
-        &store,
+        &ro,
         &json!({ "faction": "org.faction.alpha", "audience": "player" }),
     )
     .expect("faction player view");
@@ -1087,6 +1081,7 @@ fn rep_query_faction_mode_projects_derived_standing() {
 fn rep_query_holder_and_get_modes_and_retired_refusal() {
     let tmp = TempStore::new("rep-holder");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let h1 = seed_char(&store, "char.npc.holder", "Holder one");
     let h2 = seed_char(&store, "char.npc.other", "Holder two");
     let f1 = seed_org(&store, "org.faction.alpha", "Alpha faction");
@@ -1095,15 +1090,14 @@ fn rep_query_holder_and_get_modes_and_retired_refusal() {
     create_rep(&store, &id("rep.fame.b"), &h2, &f2, Visibility::Player).expect("create rep b");
 
     // Holder mode: every faction this holder holds rep toward.
-    let by_holder = narrative::query("rep_query", &store, &json!({ "holder": "char.npc.holder" }))
+    let by_holder = narrative::query("rep_query", &ro, &json!({ "holder": "char.npc.holder" }))
         .expect("holder view");
     assert_eq!(ids_of(&by_holder), vec!["rep.fame.a"]);
     assert_eq!(by_holder[0]["standing"], json!(0));
     assert!(by_holder[0]["standing_segments"].is_array());
 
     // Get mode: one rep + its standing projection face.
-    let got =
-        narrative::query("rep_query", &store, &json!({ "id": "rep.fame.a" })).expect("get rep");
+    let got = narrative::query("rep_query", &ro, &json!({ "id": "rep.fame.a" })).expect("get rep");
     assert_eq!(got["id"], json!("rep.fame.a"));
     assert_eq!(got["holder"], json!("char.npc.holder"));
     assert_eq!(got["faction"], json!("org.faction.alpha"));
@@ -1116,7 +1110,7 @@ fn rep_query_holder_and_get_modes_and_retired_refusal() {
     retire_rep(&store, &id("rep.fame.b")).expect("retire rep b");
     let err = named_err(narrative::query(
         "rep_query",
-        &store,
+        &ro,
         &json!({ "id": "rep.fame.b" }),
     ));
     match err {
@@ -1133,7 +1127,7 @@ fn rep_query_holder_and_get_modes_and_retired_refusal() {
     // Unknown rep → named Query error (never null, D5).
     let err = named_err(narrative::query(
         "rep_query",
-        &store,
+        &ro,
         &json!({ "id": "rep.fame.z" }),
     ));
     match err {
@@ -1156,6 +1150,7 @@ fn rep_query_holder_and_get_modes_and_retired_refusal() {
 fn rep_query_requires_scope_and_holder_wins_over_faction() {
     let tmp = TempStore::new("rep-scope");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     let h1 = seed_char(&store, "char.npc.holder", "Holder one");
     let h2 = seed_char(&store, "char.npc.other", "Holder two");
     let f1 = seed_org(&store, "org.faction.alpha", "Alpha faction");
@@ -1164,7 +1159,7 @@ fn rep_query_requires_scope_and_holder_wins_over_faction() {
     create_rep(&store, &id("rep.fame.b"), &h2, &f2, Visibility::Player).expect("create rep b");
 
     // Bare call → named InvalidArgs with the exact requirement message.
-    let err = named_err(narrative::query("rep_query", &store, &json!({})));
+    let err = named_err(narrative::query("rep_query", &ro, &json!({})));
     match err {
         McpError::InvalidArgs { tool, message } => {
             assert_eq!(tool, "rep_query");
@@ -1180,7 +1175,7 @@ fn rep_query_requires_scope_and_holder_wins_over_faction() {
     // faction-wins implementation would return rep.fame.b instead.
     let combo = narrative::query(
         "rep_query",
-        &store,
+        &ro,
         &json!({ "holder": "char.npc.holder", "faction": "org.faction.beta" }),
     )
     .expect("combined scope");
@@ -1199,14 +1194,15 @@ fn rep_query_requires_scope_and_holder_wins_over_faction() {
 #[test]
 fn dispatch_refuses_the_w_siblings_as_unknown_tool() {
     let tmp = TempStore::new("dispatch");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     for w in [
         "arc_status_update",
         "thread_progress",
         "belief_disclose",
         "rep_adjust",
     ] {
-        let err = named_err(narrative::query(w, &store, &json!({})));
+        let err = named_err(narrative::query(w, &ro, &json!({})));
         match err {
             McpError::UnknownTool { name } => assert_eq!(name, w),
             other => panic!("expected UnknownTool for {w}, got {other:?}"),

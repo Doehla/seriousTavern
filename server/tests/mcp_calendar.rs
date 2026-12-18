@@ -11,14 +11,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 
+use mcp_common::McpError;
+use mcp_common::calendar::query;
 use serious_tavern::calendar::{
     CalendarSurface, Date, DeclaredCalendar, declare_calendar, init_play_state, standard_7x12,
 };
 use serious_tavern::campaign::set_manifest;
 use serious_tavern::chronicle::{ChronicleRecord, Provenance, Visibility};
 use serious_tavern::ids::EntityId;
-use serious_tavern::mcp::McpError;
-use serious_tavern::mcp::calendar::query;
 use serious_tavern::store::{EventRecord, Store, create_event};
 
 /// Test-scoped temp store file: unique per test (pid + counter + label),
@@ -46,6 +46,13 @@ impl TempStore {
 
     fn create(&self) -> Store {
         Store::create(self.path()).expect("Store::create")
+    }
+
+    /// Open a second connection to the same file in READ-ONLY mode —
+    /// the surface the MCP query tools see (0011-T2: the query crate
+    /// never holds write access).
+    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
+        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
     }
 }
 
@@ -154,8 +161,9 @@ fn append_rec(store: &Store, pass_id: &str, step_seq: usize, day: i64, scope: &s
 
 #[test]
 fn read_date_matches_selected_calendar_surface() {
-    let (_tmp, store) = read_date_fixture(5);
-    let out = query("calendar_read_date", &store, &json!({})).expect("read date");
+    let (_tmp, _store) = read_date_fixture(5);
+    let ro = _tmp.open_ro();
+    let out = query("calendar_read_date", &ro, &json!({})).expect("read date");
 
     // Expected values come from the SAME surface the tool uses.
     let cal = DeclaredCalendar::new(standard_7x12());
@@ -181,7 +189,8 @@ fn read_date_error_paths_are_named() {
     // No selection at all.
     let tmp = TempStore::new("rd-empty");
     let store = tmp.create();
-    let err = query("calendar_read_date", &store, &json!({})).expect_err("must error");
+    let ro = tmp.open_ro();
+    let err = query("calendar_read_date", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { tool, message }
             if *tool == "calendar_read_date" && message.contains("no calendar module")),
@@ -190,7 +199,7 @@ fn read_date_error_paths_are_named() {
 
     // Selection points at an undeclared calendar.
     set_manifest(&store, "selections.calendar_module", "cal.standard.std7x12").expect("select");
-    let err = query("calendar_read_date", &store, &json!({})).expect_err("must error");
+    let err = query("calendar_read_date", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { message, .. } if message.contains("not declared")),
         "expected undeclared error, got {err:?}"
@@ -198,7 +207,7 @@ fn read_date_error_paths_are_named() {
 
     // Declared + selected, but no play state (no current date).
     declare_calendar(&store, &cal_id(), &standard_7x12()).expect("declare");
-    let err = query("calendar_read_date", &store, &json!({})).expect_err("must error");
+    let err = query("calendar_read_date", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { message, .. } if message.contains("no current in-game date")),
         "expected missing-play-state error, got {err:?}"
@@ -211,6 +220,7 @@ fn read_date_error_paths_are_named() {
 fn list_for_day_filters_by_day_scope_rtype_visibility() {
     let tmp = TempStore::new("list-day");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     append_rec(&store, "pass-a", 0, 1, "town", "combat");
     append_rec(&store, "pass-a", 1, 1, "town", "lore");
     let mut gm = rec("pass-b", 0, 1, "town", "combat");
@@ -222,7 +232,7 @@ fn list_for_day_filters_by_day_scope_rtype_visibility() {
     // is unchanged by the visibility layer — §1.1, it never deletes).
     let out = query(
         "event_list_for_day",
-        &store,
+        &ro,
         &json!({ "day": 1, "scope": "town" }),
     )
     .expect("query");
@@ -231,7 +241,7 @@ fn list_for_day_filters_by_day_scope_rtype_visibility() {
     // Player visibility ceiling excludes the GM-tagged record.
     let out = query(
         "event_list_for_day",
-        &store,
+        &ro,
         &json!({ "day": 1, "scope": "town", "visibility": "player" }),
     )
     .expect("query");
@@ -240,7 +250,7 @@ fn list_for_day_filters_by_day_scope_rtype_visibility() {
     // GM ceiling sees everything (all three day-1 town records).
     let out = query(
         "event_list_for_day",
-        &store,
+        &ro,
         &json!({ "day": 1, "scope": "town", "visibility": "gm" }),
     )
     .expect("query");
@@ -249,7 +259,7 @@ fn list_for_day_filters_by_day_scope_rtype_visibility() {
     // rtype narrowing + limit cap.
     let out = query(
         "event_list_for_day",
-        &store,
+        &ro,
         &json!({ "day": 1, "rtype": "lore", "limit": 5 }),
     )
     .expect("query");
@@ -260,7 +270,7 @@ fn list_for_day_filters_by_day_scope_rtype_visibility() {
     // Record shape carries the full §1.5 field set.
     let out = query(
         "event_list_for_day",
-        &store,
+        &ro,
         &json!({ "day": 2, "scope": "marches" }),
     )
     .expect("query");
@@ -285,8 +295,9 @@ fn list_for_day_filters_by_day_scope_rtype_visibility() {
 #[test]
 fn list_for_day_requires_day() {
     let tmp = TempStore::new("list-missing");
-    let store = tmp.create();
-    let err = query("event_list_for_day", &store, &json!({})).expect_err("must error");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let err = query("event_list_for_day", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::InvalidArgs { tool, message }
             if *tool == "event_list_for_day" && message.contains("day")),
@@ -300,6 +311,7 @@ fn list_for_day_requires_day() {
 fn history_query_range_and_rtype() {
     let tmp = TempStore::new("history");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     for d in 1..=5 {
         append_rec(&store, "pass-a", d as usize, d, "town", "combat");
     }
@@ -308,7 +320,7 @@ fn history_query_range_and_rtype() {
     // Inclusive range 2..=4: three combat records + one lore record.
     let out = query(
         "event_history_query",
-        &store,
+        &ro,
         &json!({ "from_day": 2, "to_day": 4 }),
     )
     .expect("query");
@@ -317,7 +329,7 @@ fn history_query_range_and_rtype() {
     // rtype narrowing within the range: only the lore record.
     let out = query(
         "event_history_query",
-        &store,
+        &ro,
         &json!({ "from_day": 2, "to_day": 4, "rtype": "lore" }),
     )
     .expect("query");
@@ -328,7 +340,7 @@ fn history_query_range_and_rtype() {
     // "what happened on day N" = from_day == to_day.
     let out = query(
         "event_history_query",
-        &store,
+        &ro,
         &json!({ "from_day": 3, "to_day": 3, "scope": "town" }),
     )
     .expect("query");
@@ -337,7 +349,7 @@ fn history_query_range_and_rtype() {
     // Reversed range is a named invalid-args error.
     let err = query(
         "event_history_query",
-        &store,
+        &ro,
         &json!({ "from_day": 4, "to_day": 2 }),
     )
     .expect_err("must error");
@@ -353,6 +365,7 @@ fn history_query_range_and_rtype() {
 fn schedule_inspect_roundtrip_by_id_and_range() {
     let tmp = TempStore::new("schedule");
     let store = tmp.create();
+    let ro = tmp.open_ro();
     scope_fixture(&store);
     // T5 seam flip: item-domain resource reqs resolve against live
     // catalog rows — seed the ref before creating the event.
@@ -373,7 +386,7 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
     // numbers, flags/prereqs/resources round-tripped.
     let out = query(
         "event_schedule_inspect",
-        &store,
+        &ro,
         &json!({ "event_id": "event.main.feast" }),
     )
     .expect("query");
@@ -398,7 +411,7 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
     // By range: both events (days 2..=9); scope filter is client-side.
     let out = query(
         "event_schedule_inspect",
-        &store,
+        &ro,
         &json!({ "from_day": 1, "to_day": 9 }),
     )
     .expect("query");
@@ -417,14 +430,14 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
     assert_eq!(patrol["world_event"], json!(false));
     let out = query(
         "event_schedule_inspect",
-        &store,
+        &ro,
         &json!({ "from_day": 1, "to_day": 4 }),
     )
     .expect("query");
     assert_eq!(out.as_array().expect("array").len(), 1); // only the feast
     let out = query(
         "event_schedule_inspect",
-        &store,
+        &ro,
         &json!({ "from_day": 1, "to_day": 9, "scope": "scope.region.marches" }),
     )
     .expect("query");
@@ -433,7 +446,7 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
     // Unknown id: named Query error, not a panic or empty array.
     let err = query(
         "event_schedule_inspect",
-        &store,
+        &ro,
         &json!({ "event_id": "event.main.absent" }),
     )
     .expect_err("must error");
@@ -443,7 +456,7 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
     );
 
     // Neither id nor a full range: named invalid-args error.
-    let err = query("event_schedule_inspect", &store, &json!({})).expect_err("must error");
+    let err = query("event_schedule_inspect", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::InvalidArgs { .. }),
         "expected named InvalidArgs, got {err:?}"
@@ -452,7 +465,7 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
     // Present-but-non-string event_id is named as such (not silently
     // routed to the range path).
     let err =
-        query("event_schedule_inspect", &store, &json!({ "event_id": 7 })).expect_err("must error");
+        query("event_schedule_inspect", &ro, &json!({ "event_id": 7 })).expect_err("must error");
     assert!(
         matches!(&err, McpError::InvalidArgs { message, .. } if message.contains("event_id")),
         "expected InvalidArgs naming event_id, got {err:?}"
@@ -464,8 +477,9 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let store = tmp.create();
-    let err = query("not_a_tool", &store, &json!({})).expect_err("must error");
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
+    let err = query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::UnknownTool { name } if name == "not_a_tool"),
         "expected UnknownTool, got {err:?}"
@@ -475,23 +489,20 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn malformed_args_are_named_invalid() {
     let tmp = TempStore::new("bad-args");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     // Non-integer day.
-    let err = query("event_list_for_day", &store, &json!({ "day": "yesterday" }))
-        .expect_err("must error");
+    let err =
+        query("event_list_for_day", &ro, &json!({ "day": "yesterday" })).expect_err("must error");
     assert!(matches!(&err, McpError::InvalidArgs { .. }));
     // Non-string scope.
-    let err = query(
-        "event_list_for_day",
-        &store,
-        &json!({ "day": 1, "scope": 7 }),
-    )
-    .expect_err("must error");
+    let err =
+        query("event_list_for_day", &ro, &json!({ "day": 1, "scope": 7 })).expect_err("must error");
     assert!(matches!(&err, McpError::InvalidArgs { .. }));
     // Unknown visibility value.
     let err = query(
         "event_list_for_day",
-        &store,
+        &ro,
         &json!({ "day": 1, "visibility": "mortal" }),
     )
     .expect_err("must error");
@@ -499,7 +510,7 @@ fn malformed_args_are_named_invalid() {
     // Non-integer limit.
     let err = query(
         "event_list_for_day",
-        &store,
+        &ro,
         &json!({ "day": 1, "limit": "many" }),
     )
     .expect_err("must error");
@@ -513,7 +524,7 @@ fn malformed_args_are_named_invalid() {
 /// W-class tools leak into the catalog.
 #[test]
 fn catalog_matches_dispatch_surface() {
-    let names: Vec<&str> = serious_tavern::mcp::calendar::fetch_tools()
+    let names: Vec<&str> = mcp_common::calendar::fetch_tools()
         .iter()
         .map(|t| t.name)
         .collect();
@@ -528,9 +539,10 @@ fn catalog_matches_dispatch_surface() {
     );
 
     let tmp = TempStore::new("catalog-dispatch");
-    let store = tmp.create();
+    let _store = tmp.create();
+    let ro = tmp.open_ro();
     for name in names {
-        let out = query(name, &store, &json!({}));
+        let out = query(name, &ro, &json!({}));
         match out {
             Ok(_) => panic!("{name} dispatched but returned Ok on empty args"),
             Err(err) => assert!(
