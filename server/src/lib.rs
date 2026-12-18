@@ -21,6 +21,7 @@ pub mod health;
 pub mod ids;
 pub mod items;
 pub mod llm;
+pub mod mcp;
 pub mod memory;
 pub mod migrations;
 pub mod orgs;

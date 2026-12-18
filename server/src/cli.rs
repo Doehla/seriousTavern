@@ -12,6 +12,13 @@ pub struct CliOverrides {
     /// LLM model-config file location (§6.7; overrides ST_MODELS_CONFIG
     /// and the exe-dir default).
     pub models_config: Option<PathBuf>,
+    /// Game store path (task 0011 T5; overrides ST_STORE_PATH). No
+    /// exe-dir default — runtime data, not beside-exe config; absent
+    /// ⇒ MCP servers are not spawned.
+    pub store: Option<PathBuf>,
+    /// MCP servers.toml location (task 0011 T5; overrides ST_MCP_CONFIG
+    /// and the exe-dir default).
+    pub mcp_config: Option<PathBuf>,
 }
 
 /// Parse CLI arguments (excluding the program name). `-h`/`--help` is
@@ -34,6 +41,12 @@ pub fn parse_args(args: &[String]) -> Result<CliOverrides, String> {
             "--models-config" => {
                 out.models_config =
                     Some(PathBuf::from(take_value(args, &mut i, "--models-config")?));
+            }
+            "--store" => {
+                out.store = Some(PathBuf::from(take_value(args, &mut i, "--store")?));
+            }
+            "--mcp-config" => {
+                out.mcp_config = Some(PathBuf::from(take_value(args, &mut i, "--mcp-config")?));
             }
             other => return Err(format!("unexpected argument {other:?}")),
         }
@@ -69,6 +82,10 @@ mod tests {
             "1",
             "--models-config",
             "/tmp/models.toml",
+            "--store",
+            "/tmp/store",
+            "--mcp-config",
+            "/tmp/mcp-servers.toml",
         ]))
         .unwrap();
         assert_eq!(
@@ -79,6 +96,8 @@ mod tests {
                 host: Some("h".to_string()),
                 port: Some(1),
                 models_config: Some(PathBuf::from("/tmp/models.toml")),
+                store: Some(PathBuf::from("/tmp/store")),
+                mcp_config: Some(PathBuf::from("/tmp/mcp-servers.toml")),
             }
         );
     }
@@ -96,6 +115,12 @@ mod tests {
     #[test]
     fn missing_value_is_an_error() {
         assert!(parse_args(&args(&["--port"])).is_err());
+    }
+
+    #[test]
+    fn missing_value_for_store_and_mcp_config_is_an_error() {
+        assert!(parse_args(&args(&["--store"])).is_err());
+        assert!(parse_args(&args(&["--mcp-config"])).is_err());
     }
 
     #[test]

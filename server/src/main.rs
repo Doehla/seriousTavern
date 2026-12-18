@@ -6,6 +6,7 @@ use serious_tavern::cli;
 use serious_tavern::config::Settings;
 use serious_tavern::create_app;
 use serious_tavern::llm::{LlmConfig, LlmConfigError};
+use serious_tavern::mcp::{McpConfigError, McpServersConfig};
 
 const HELP: &str = "\
 serious-tavern
@@ -16,12 +17,16 @@ Options:
   --host <addr>      Bind address (default 127.0.0.1)
   --port <port>      Bind port (default 8000)
   --models-config <path>  LLM models.toml path (default: beside executable)
+  --store <path>     Game store path (env ST_STORE_PATH; no default)
+  --mcp-config <path>  MCP servers.toml path (default: beside executable)
   -h, --help         Show this help
 
 Settings also load from serious-tavern.env beside the executable and from
 ST_-prefixed environment variables; CLI flags override both. The LLM
 connection config loads from models.toml beside the executable, overridable
-via --models-config or ST_MODELS_CONFIG.";
+via --models-config or ST_MODELS_CONFIG. The MCP server config loads from
+mcp-servers.toml beside the executable, overridable via --mcp-config or
+ST_MCP_CONFIG; the game store path loads from --store or ST_STORE_PATH.";
 
 #[tokio::main]
 async fn main() {
@@ -45,6 +50,12 @@ async fn main() {
         None => println!("config file: none (executable location unknown)"),
     }
 
+    // Store path (task 0011 T5): reported when provided via --store /
+    // ST_STORE_PATH. Absent = no MCP spawning (opt-in, T6 consumes it).
+    if let Some(store) = &settings.store_path {
+        println!("store: {}", store.display());
+    }
+
     // LLM connection config (game_system.md §6.7, task 0004): discovered
     // beside the executable (or via --models-config / ST_MODELS_CONFIG)
     // and validated at launch. An absent file is fine — the LLM layer is
@@ -65,6 +76,30 @@ async fn main() {
         }
         Err(err) => {
             eprintln!("models config {}: {err}", models_path.display());
+            std::process::exit(2);
+        }
+    }
+
+    // MCP server config (task 0011 T5): discovered beside the executable
+    // (or via --mcp-config / ST_MCP_CONFIG) and validated at launch. An
+    // absent file is fine — MCP hosting is opt-in (absent = disabled,
+    // zero behavior change) and the spawn manager (T6) consumes the
+    // config; an invalid file is fatal (fail fast, exit code matches bad
+    // CLI input — mirrors the models config block above).
+    let mcp_path = McpServersConfig::locate(&cli, &|name| std::env::var(name));
+    match McpServersConfig::load(&mcp_path) {
+        Ok(mcp) => println!(
+            "mcp config: {} ({} servers configured)",
+            mcp_path.display(),
+            mcp.servers.len()
+        ),
+        // True absence is fine; other IO failures (permissions, is-a-
+        // directory) are fatal like any invalid config.
+        Err(McpConfigError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            println!("mcp config: {} (not found)", mcp_path.display());
+        }
+        Err(err) => {
+            eprintln!("mcp config {}: {err}", mcp_path.display());
             std::process::exit(2);
         }
     }

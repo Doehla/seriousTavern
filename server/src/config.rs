@@ -8,6 +8,10 @@ use crate::cli::CliOverrides;
 /// Name of the config file looked for beside the executable.
 pub const CONFIG_FILE_NAME: &str = "serious-tavern.env";
 
+/// Env var carrying the game store path (task 0011 T5; below the CLI
+/// `--store` flag, above nothing — there is no exe-dir default).
+pub const ST_STORE_PATH_ENV: &str = "ST_STORE_PATH";
+
 /// Runtime settings for the Serious Tavern backend.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -15,6 +19,11 @@ pub struct Settings {
     pub debug: bool,
     pub host: String,
     pub port: u16,
+    /// Game store path (task 0011 T5): CLI `--store` > env
+    /// `ST_STORE_PATH` > none. No exe-dir default — runtime data, not
+    /// beside-exe config; blank/whitespace-only values count as absent.
+    /// Absent ⇒ MCP servers are not spawned.
+    pub store_path: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -24,6 +33,7 @@ impl Default for Settings {
             debug: false,
             host: "127.0.0.1".to_string(),
             port: 8000,
+            store_path: None,
         }
     }
 }
@@ -44,6 +54,15 @@ impl Settings {
             apply_vars(&mut s, &parse_env_file(&contents));
         }
         apply_vars(&mut s, &collect_env(env));
+        // Store path (task 0011 T5): CLI `--store` > env `ST_STORE_PATH`
+        // > none. Blank/whitespace-only counts as absent (trim-non-empty
+        // convention, llm/config.rs). No exe-dir default — runtime data,
+        // not beside-exe config.
+        if let Ok(value) = env(ST_STORE_PATH_ENV)
+            && !value.trim().is_empty()
+        {
+            s.store_path = Some(PathBuf::from(value.trim()));
+        }
         apply_cli(&mut s, cli);
         s
     }
@@ -121,6 +140,9 @@ fn apply_cli(s: &mut Settings, cli: &CliOverrides) {
     if let Some(v) = cli.port {
         s.port = v;
     }
+    if let Some(v) = &cli.store {
+        s.store_path = Some(v.clone());
+    }
 }
 
 /// Parse a boolean-ish value: "1" or a case-insensitive "true".
@@ -160,6 +182,7 @@ mod tests {
         assert!(!s.debug);
         assert_eq!(s.host, "127.0.0.1");
         assert_eq!(s.port, 8000);
+        assert!(s.store_path.is_none());
     }
 
     #[test]
@@ -228,6 +251,53 @@ mod tests {
         );
         assert_eq!(s.port, 9003);
         assert_eq!(s.host, "0.0.0.0");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn store_path_absent_without_cli_or_env() {
+        let s = Settings::resolve(None, &env_from(&[]), &CliOverrides::default());
+        assert!(s.store_path.is_none());
+    }
+
+    #[test]
+    fn store_path_env_sets_path() {
+        let s = Settings::resolve(
+            None,
+            &env_from(&[("ST_STORE_PATH", "/data/store")]),
+            &CliOverrides::default(),
+        );
+        assert_eq!(s.store_path, Some(PathBuf::from("/data/store")));
+    }
+
+    #[test]
+    fn store_path_cli_overrides_env() {
+        let cli = CliOverrides {
+            store: Some(PathBuf::from("/cli/store")),
+            ..Default::default()
+        };
+        let s = Settings::resolve(None, &env_from(&[("ST_STORE_PATH", "/env/store")]), &cli);
+        assert_eq!(s.store_path, Some(PathBuf::from("/cli/store")));
+    }
+
+    #[test]
+    fn store_path_blank_env_is_absent() {
+        let s = Settings::resolve(
+            None,
+            &env_from(&[("ST_STORE_PATH", "   ")]),
+            &CliOverrides::default(),
+        );
+        assert!(s.store_path.is_none());
+    }
+
+    #[test]
+    fn store_path_ignores_config_file() {
+        // The store path layers CLI > env > none only (task 0011 T5):
+        // runtime data, not beside-exe config — the .env file layer
+        // does not feed it.
+        let path = write_temp("st-cfg-test-store.env", "ST_STORE_PATH=/from-file\n");
+        let s = Settings::resolve(Some(&path), &env_from(&[]), &CliOverrides::default());
+        assert!(s.store_path.is_none());
         std::fs::remove_file(&path).unwrap();
     }
 }
