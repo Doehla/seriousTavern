@@ -718,7 +718,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp-lore"
+version = "0.1.0"
+dependencies = [
+ "doltlite",
+ "mcp-common",
+ "rmcp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mcp-narrative"
+version = "0.1.0"
+dependencies = [
+ "doltlite",
+ "mcp-common",
+ "rmcp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mcp-orgs"
+version = "0.1.0"
+dependencies = [
+ "doltlite",
+ "mcp-common",
+ "rmcp",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mcp-rules"
 version = "0.1.0"
 dependencies = [
  "doltlite",

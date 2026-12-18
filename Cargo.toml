@@ -7,6 +7,9 @@ members = [
     "mcp/edges",
     "mcp/orgs",
     "mcp/items",
+    "mcp/rules",
+    "mcp/narrative",
+    "mcp/lore",
 ]
 resolver = "3"
 
