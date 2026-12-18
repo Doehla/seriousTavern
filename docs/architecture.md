@@ -675,12 +675,24 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   against a local OpenAI-compatible endpoint (llama.cpp `llama-server`
   assumed) configured via `ST_LLM_TEST_BASE_URL` (optional
   `ST_LLM_TEST_MODEL`). The live tier probes the endpoint at runtime:
-  unset or unreachable → visible warning + skip, so `make check` stays
-  deterministic and green; reachable → run. Assertions are structural
+  unset or unreachable → warning + skip (the warning is visible under
+  `-- --nocapture`; libtest captures the stderr of passing tests
+  otherwise), so `make check` stays deterministic and green; reachable
+  → run. Assertions are structural
   only — correct tool, well-formed args, results matching store truth
   (pinned against direct `mcp_common` queries), termination within a turn
   budget — never prose quality; no LLM-as-judge in v1. Coverage: one
-  unambiguous scenario per each of the 8 MCP domains.
+  unambiguous scenario per each of the 8 MCP domains. Live
+  verification (2026-12-18): user endpoint `http://localhost:9931/v1`
+  (llama.cpp-family multi-model manager), model
+  `Qwen4-35B-A3B-abliterated-Mix-31G` — 21/21 green (13 scripted +
+  all 8 live scenarios executed; exit 0, 39.15s, `-- --nocapture
+  --test-threads=1`). Operational note for that host: default
+  discovery (first `/v1/models` id) names a preset whose cold loads
+  currently fail, so set `ST_LLM_TEST_MODEL` there; the suite's
+  fail-loud path was separately exercised against the same endpoint
+  during that investigation (server-side 500s surfaced as per-test
+  named diagnostics, never silent skips).
 
 ## Open questions
 

@@ -131,10 +131,20 @@ Use the standard Cargo layout, each slot for its purpose:
 - **Gated live-LLM integration tests** — the MCP × LLM suite in
   `server/tests/` may touch the network only when explicitly enabled via
   `ST_LLM_TEST_BASE_URL` (optional `ST_LLM_TEST_MODEL`): it probes the
-  endpoint at runtime and warns + skips when unavailable, so the default
-  deterministic, zero-network contract above is unchanged. Assertions are
-  structural (tool selection, args, store-truth results, termination),
-  never prose.
+  endpoint at runtime and warns + skips when unavailable (the warnings
+  are visible under `-- --nocapture`; libtest captures the stderr of
+  passing tests otherwise), so the default deterministic, zero-network
+  contract above is unchanged. Assertions are structural (tool selection,
+  args, store-truth results, termination), never prose. Verification
+  recipe: serve a function-calling instruct model (≥7B class) at an
+  OpenAI-compatible `/v1` endpoint (llama.cpp `llama-server`, vLLM),
+  then `ST_LLM_TEST_BASE_URL=<endpoint>/v1 cargo test -p serious-tavern
+  --test mcp_llm_tool_loop -- --nocapture --test-threads=1` — the
+  serialization spares endpoint contention, and a cold model load can
+  outlast the per-request timeout, so warm the endpoint with one tiny
+  chat request first. Worst-case runtime is bounded (turn budget ×
+  `LIVE_CHAT_TIMEOUT_SECS` per test). Record the endpoint + model used
+  with any verification run.
 - **Examples** — `server/examples/`, runnable via `cargo run -p
   serious-tavern --example <name>`: demonstrate how to use the modules
   from the outside. Keep them compiling (`cargo check -p serious-tavern
