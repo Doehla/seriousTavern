@@ -70,7 +70,7 @@ prettier, tsc, vitest) and appends a timestamped result to `docs/tasks/gate.log`
 authoritative status the flow reads. The full gate runs **once at
 integration** (after all tickets complete), keeping the per-ticket loop fast;
 per-ticket validation uses targeted tests/lint for the touched areas. The
-pre-commit hook (lint + typecheck) remains a fast backstop; the full gate is
+pre-commit hook (lint + format-check + typecheck) remains a fast backstop; the full gate is
 the flow's job.
 
 ## Working task docs

@@ -130,4 +130,4 @@ Detailed conventions live in the living docs — follow them:
   (gitignored), and gate results from `scripts/gate.sh` are authoritative.
   Run `make check` before
   committing; the pre-commit hook (enable via `make hooks`) runs lint +
-  type-check on every commit.
+  format-check + type-check on every commit.

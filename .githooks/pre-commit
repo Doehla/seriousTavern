@@ -5,5 +5,5 @@ set -euo pipefail
 # Ensure cargo is findable even when git runs hooks without a login shell.
 export PATH="$HOME/.cargo/bin:$PATH"
 
-echo "[pre-commit] running lint + typecheck (make lint typecheck)"
-make lint typecheck
+echo "[pre-commit] running lint + format-check + typecheck (make lint format-check typecheck)"
+make lint format-check typecheck
