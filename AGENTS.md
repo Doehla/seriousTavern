@@ -14,26 +14,26 @@ changes that keep every quality gate green.
 
 ## Commands
 
-Everyday tasks go through the Makefile (`make help` lists them):
+Everyday tasks go through the Makefile (`make help` lists them); its cargo
+targets cover the whole workspace (backend + MCP crates):
 
-| Task           | Command           | Notes                                            |
-| -------------- | ----------------- | ------------------------------------------------ |
-| Install deps   | `make install`    | `cargo fetch` + `npm install` (once after clone) |
-| Quality gates  | `make check`      | lint + format-check + typecheck + tests          |
-| Lint           | `make lint`       | clippy (backend), eslint (frontend)              |
-| Format         | `make format`     | `cargo fmt`, `prettier --write`                  |
-| Type-check     | `make typecheck`  | cargo check, tsc                                 |
-| Tests          | `make test`       | cargo test, vitest                               |
-| Dev backend    | `make dev-server` | cargo run on :8000 (ST_SERVER_PORT overrides)    |
-| Dev frontend   | `make dev-client` | vite dev server on :5173                         |
-| Build frontend | `make build`      | outputs `client/dist`, served by backend         |
+| Task           | Command           | Notes                                                               |
+| -------------- | ----------------- | ------------------------------------------------------------------- |
+| Install deps   | `make install`    | `cargo fetch` + `npm install` (once after clone)                    |
+| Quality gates  | `make check`      | lint + format-check + typecheck + tests                             |
+| Lint           | `make lint`       | clippy (workspace), eslint (frontend)                               |
+| Format         | `make format`     | `cargo fmt` (workspace), `prettier --write`                         |
+| Type-check     | `make typecheck`  | cargo check (workspace), tsc                                        |
+| Tests          | `make test`       | cargo test (workspace), vitest                                      |
+| Dev backend    | `make dev-server` | `cargo run -p serious-tavern` on :8000 (ST_SERVER_PORT overrides)   |
+| Dev frontend   | `make dev-client` | vite dev server on :5173                                            |
+| Build frontend | `make build`      | outputs `client/dist`, served by backend                            |
 
 Direct tool invocations (equivalents):
 
-- Backend (from repo root): `cargo fmt --manifest-path server/Cargo.toml`,
-  `cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings`,
-  `cargo test --manifest-path server/Cargo.toml`,
-  `cargo run --manifest-path server/Cargo.toml`
+- Backend (from repo root): `cargo fmt`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo test --workspace`, `cargo run -p serious-tavern`
 - Frontend (from `client/`): `npm run lint`, `npm run format`,
   `npm run typecheck`, `npm test`, `npm run dev`, `npm run build`
 
@@ -65,8 +65,12 @@ for a single role.
 ## Repository layout
 
 ```text
+Cargo.toml            workspace manifest (members: server + mcp/*); single root Cargo.lock
+Cargo.lock            single workspace lockfile (replaces server/Cargo.lock)
 server/               Rust backend crate (axum; create_app factory in src/lib.rs)
-server/tests/         integration tests (cargo test)
+server/tests/         backend integration tests (cargo test)
+mcp/common/           shared MCP library crate (query impls, tool catalogs, McpError)
+mcp/<domain>/         one standalone stdio MCP server crate per game domain
 client/               Vite + TypeScript frontend (built to client/dist)
 docs/                 living docs: architecture, workflow, code_rust, code_typescript
 docs/tasks/           ephemeral working task docs (gitignored; deleted on ship)
@@ -74,6 +78,8 @@ scripts/gate.sh       flow-owned quality gate (runs make check)
 .opencode/            project agents and slash commands for the flow
 .githooks/            git hooks; enable with `make hooks`
 ```
+
+Build output moves to the repo-root `target/` (was `server/target/`).
 
 ## Code style
 
@@ -88,8 +94,12 @@ Detailed conventions live in the living docs — follow them:
 ## Testing
 
 - Backend: integration tests in `server/tests/`, run with
-  `cargo test --manifest-path server/Cargo.toml`. Endpoint tests drive
-  `create_app()` directly via tower's `oneshot` — no separate process needed.
+  `cargo test --workspace`. Endpoint tests drive `create_app()` directly
+  via tower's `oneshot` — no separate process needed. The MCP query
+  tests stay in `server/tests/` repointed at the `mcp/common` crate
+  (server dev-depends on it); fixtures keep seeding through the server
+  crate's DALs. Each `mcp/<domain>` crate carries a
+  stdio e2e test that spawns the real binary via `CARGO_BIN_EXE`.
 - Frontend: `client/src/**/*.test.ts`, run with `npm test` (vitest).
 - Tests must be deterministic — no network, no wall-clock dependence.
 
@@ -112,6 +122,9 @@ Detailed conventions live in the living docs — follow them:
   `docs/architecture.md`.
 - The backend stays the single server: the frontend is served as static
   files (see docs/architecture.md); don't introduce a second runtime service casually.
+  Hosted stdio MCP child processes (task 0011) are hosted extensions of
+  the single backend, not a second runtime service — they die with the
+  harness and share its store contract.
 - Never commit secrets; local config belongs in `.env` (gitignored).
 - Follow `docs/workflow.md`: working task docs live in `docs/tasks/`
   (gitignored), and gate results from `scripts/gate.sh` are authoritative.

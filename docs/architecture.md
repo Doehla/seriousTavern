@@ -6,16 +6,22 @@ process, see [workflow.md](workflow.md).
 
 ## Current state
 
-- **Backend:** Rust (axum + tokio) in `server/`. `create_app()` factory in
-  `src/lib.rs`; `/api/health`; serves `client/dist` when present. Layered
-  settings: defaults < `serious-tavern.env` beside the executable < `ST_`
-  env vars < CLI flags (hand-rolled, no config crates).
+- **Backend:** Rust (axum + tokio) in `server/` — the repo is a Cargo
+  workspace (root `Cargo.toml` + single root `Cargo.lock`) whose members
+  are the backend crate and the game-domain MCP crates under `mcp/`
+  (`mcp/common` library + one standalone stdio server crate per domain).
+  `create_app()` factory in `src/lib.rs`; `/api/health`; serves
+  `client/dist` when present. Layered settings: defaults <
+  `serious-tavern.env` beside the executable < `ST_` env vars < CLI flags
+  (hand-rolled, no config crates).
 - **Frontend:** Vite + vanilla TypeScript in `client/` (framework choice
   still open — see Open questions). Built to `client/dist`.
 - **Distribution:** one backend process serves the API and the built static
   frontend; the end goal is a single bundled executable with no
   user-facing runtime (embedding the frontend via rust-embed is deferred to
-  the distribution task).
+  the distribution task). When configured, the backend hosts the
+  game-domain MCP servers as stdio child processes — hosted extensions of
+  the single backend, not a second runtime service (2026-12-17 decisions).
 - **In progress:** game-state & context management system (design:
   `docs/game_system.md`, task 0001 shipped). Phase 1 foundations (task
   0002, shipped 2026-12-12) landed as backend library modules in
@@ -307,24 +313,29 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
       API (`save_atomic`: canonical rewrite via temp + fsync + rename;
       comments not preserved) + smoke example; HTTP/UI save arrives with
       the frontend phase.
-- **2026-12-12 — MCP modules are fetch/read-only.** `server/src/mcp/`
-  hosts only the §8.2 READ/QUERY tool class of game_system.md (lore,
-  calendar, ... what the model pulls while moving through the pipeline).
-  The W (propose-write) `request → validate → apply` path is NOT MCP —
-  it applies changes at the end of the loop via the §9 pipeline (user
-  clarification). Query paths now exist where the domain state has
-  landed: the calendar MCP serves the 4 §8.3 calendar/event tools; the
-  rules MCP serves `rule_fetch_applicable` and delegates `tracker_read`
-  to the character MCP seam (resolution landed 0007-T10: the name keeps
-  its Rules & checks catalog position; the query reads character stat
-  state per the 2026-12-12 user clarification); the lore MCP stays
-  catalog-only; the entity MCPs (`mcp/{characters,edges,orgs,items}/`)
-  serve the §8.3 R-class entity tools (0007-T10) — W-class names stay
-  excluded to the Phase 5+ pipeline consumer, documented only as
-  "NOT here:" comments. The seam (fetch-tool shape, registry, one
-  subdirectory per MCP) was extended additively — query dispatch plus
-  named error variants (`QueryHandler`, `McpError::InvalidArgs/Query`)
-  — with zero public-API removals. No protocol transport yet.
+- **2026-12-12 — MCP modules are fetch/read-only** (structure reworked
+  by task 0011, 2026-12-17 — see the 2026-12-17 workspace/MCP entries
+  below). MCP hosts only the §8.2 READ/QUERY tool class of
+  game_system.md (lore, calendar, ... what the model pulls while moving
+  through the pipeline). The W (propose-write) `request → validate →
+  apply` path is NOT MCP — it applies changes at the end of the loop via
+  the §9 pipeline (user clarification). The seam lives in the `mcp/common`
+  library crate (query impls + `fetch_tools()` catalogs + `McpError`/
+  `FetchTool`); the former in-process `server/src/mcp/` registry is
+  removed (its dead `QueryHandler`/`Registry` abstractions retired). The
+  15 implemented §8.3 R-tools are the MCP-exposed set, served by 8
+  standalone stdio MCP server crates (calendar 4, rules 2 incl.
+  `tracker_read`, characters/edges/orgs/items 1 each, narrative 4, lore
+  1); the rules catalog keeps `tracker_read` while its query reads
+  character stat state via the characters query impl (0007-T10); lore is
+  name-only (named not-implemented error until the §1.6 visibility
+  wiring) — the 15-name invariant. The 8 unimplemented §8.3 R-tools
+  (`memory_recall`, `memory_tier_query`, `memory_drill_down`,
+  `profile_query`, `prompt_inspect`, `save_list_checkpoints`,
+  `scope_query`, `scope_travel_check`) are reclassified as
+  HARNESS-INTERNAL context/recall tools, not MCPs (game_system.md
+  §8.2/§8.3). W-class names stay excluded to the §9 pipeline consumer,
+  documented only as "NOT here:" comments.
 
 - **2026-12-12 — Game content packs + materialize-at-creation; §3 data
   in the shared campaign store** (task 0006). A game directory (manifest
@@ -580,6 +591,60 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   `TickReport.routed_deferred` — never a silent write), and the unit
   records ONE `sim.routed_apply` disposition row w/ explicit provenance
   carrying the applied/deferred split.
+
+- **2026-12-17 — Cargo workspace: root manifest, single lockfile,
+  workspace-wide gates** (task 0011). The repo becomes a Cargo workspace:
+  root `Cargo.toml` `[workspace]` (members: `server` + `mcp/common` +
+  `mcp/<domain>` ×8) and a single root `Cargo.lock` (replaces
+  `server/Cargo.lock`); the `doltlite = "=0.51.19"` exact pin and its
+  v12 format-guard rationale travel to `[workspace.dependencies]`. The
+  Makefile lint/format/typecheck/test targets move to workspace-wide
+  coverage (`cargo run -p serious-tavern` for the dev server); build
+  output moves to the repo-root `target/`.
+- **2026-12-17 — MCP servers are standalone mix-and-match stdio
+  child-process crates over exact-pinned rmcp** (task 0011). Each
+  game-domain MCP is an independent `[[bin]]` crate over rmcp
+  (exact-pinned at implementation time; 3.16.0 current, includes the
+  child-process-shutdown fix #1653) speaking stdio — mix-and-match,
+  independently releasable; the shared query core lives in `mcp/common`.
+  The harness embeds the MCP client role (Claude Code analogy) and
+  hosts/launches the configured servers as stdio child processes with
+  the campaign store path as argument; children die with the harness.
+  0011 lands the SEAM ONLY — no tool-calling agent loop, no HTTP MCP
+  route, no session state (follow-up tasks); an aggregate test pins the
+  served-name union == the 15-name invariant.
+- **2026-12-17 — MCP-side store access is READ_ONLY, hardcoded in
+  mcp/common** (task 0011; doltlite multi-process spike verdict VIABLE,
+  2026-12-14). `mcp/common` owns a hardcoded READ_ONLY store open
+  (`OpenFlags::READ_ONLY` via `open_with_flags`; no DDL convergence on
+  the RO path): the MCP side never writes, the harness stays the single
+  writer (mutations route through the §9 pipeline). Spike verdict:
+  separate OS processes share one store file (harness RW + MCP RO); RO
+  readers never contend with the single writer (writer-writer is the
+  only lockout, transient, only while a txn is open); the sidecar
+  `.db.doltlite-lock` file stays beside the db; no `-wal`/`-shm`/
+  `-journal` files ever appear (the chunk store buffers staged writes in
+  memory, persists at dolt_commit). MCP queries stay short/autocommit
+  (an open read txn pins its snapshot); an RW open is forbidden — between
+  checkpoints it could write rows the harness's next `dolt_add('-A')` +
+  `dolt_commit` would sweep into its own commit.
+- **2026-12-17 — Single-server rule reconciliation: hosted stdio MCP
+  children are not a second runtime service** (task 0011). The AGENTS.md
+  ground rule ("don't introduce a second runtime service casually") is
+  reconciled explicitly: the stdio MCP child processes are hosted
+  extensions of the single backend (like Claude Code hosts MCP servers),
+  not a second runtime service. The backend remains the single server,
+  the frontend stays static files, and the end goal remains a single
+  bundled executable.
+- **2026-12-17 — Harness MCP host is opt-in config** (task 0011).
+  `mcp-servers.toml` (models.toml pattern: layered locate CLI > `ST_` env
+  > exe dir; missing file = disabled; invalid = fatal exit 2) + a
+  `--store` flag / `ST_STORE_PATH` in the existing settings layering;
+  no store path ⇒ no servers spawned — zero behavior change when
+  unconfigured (mirrors the LLM config philosophy). The host seam is
+  library-first: spawn manager + aggregated tool listing + call-dispatch
+  passthrough, no HTTP route, no runtime consumer yet.
+
 ## Open questions
 
 - DoltLite commit hashes are **salted, not content-deterministic**: two
@@ -602,10 +667,12 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
 - Edge depth-order test fixture: id ordering coincides with depth
   ordering, so the pin catches reversal but cannot distinguish
   depth-order from id-order (0007-T10 OBS-1; strengthening optional).
-- server/Cargo.toml dependency-comment attribution: the sha2 comment
-  cites "(§1.3, T6 OQ-3)" but that T6 is task 0002's (0007-T6 reuses
-  sha2 for grammar-only hash gates) — qualify to avoid misattribution
-  (0007 final review INFO-1, consciously deferred as out of scope).
+- Backend dependency-comment attribution (server/Cargo.toml today; the
+  shared-dep comments travel to the root workspace manifest under 0011):
+  the sha2 comment cites "(§1.3, T6 OQ-3)" but that T6 is task 0002's
+  (0007-T6 reuses sha2 for grammar-only hash gates) — qualify to avoid
+  misattribution (0007 final review INFO-1, consciously deferred as out
+  of scope).
 - History strict-reading gap: only the `thread.progress` and
   `rep.standing` rtypes have landed as §5 chronicle consumers; the
   §7.3/§9 "request → validate → apply" consumption of §5 history is

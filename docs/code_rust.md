@@ -1,4 +1,4 @@
-# Rust coding conventions (server/)
+# Rust coding conventions
 
 Living document: how Rust code is written in this repo. Updated in place as
 conventions change. For the development process, see [workflow.md](workflow.md).
@@ -16,6 +16,33 @@ conventions change. For the development process, see [workflow.md](workflow.md).
   need their rationale recorded in [architecture.md](architecture.md);
   the pre-approved candidates below are exempt from debate but still get a
   one-line note when first adopted.
+
+## Workspace & MCP crates
+
+- The repo is a Cargo workspace: root `Cargo.toml` + a single root
+  `Cargo.lock` (no per-crate lockfiles). Members: `server/` (the backend,
+  package `serious-tavern`) plus `mcp/common` and one `mcp/<domain>/`
+  crate per game domain. Cargo commands run from the repo root
+  (`--workspace` for the gates, `cargo run -p serious-tavern` for the dev
+  server); build output lives in the repo-root `target/`.
+- Exact-pin policy: `doltlite` stays exact-pinned (`=0.51.19`) — the pin
+  and its v12 format-guard rationale travel to `[workspace.dependencies]`;
+  `rmcp` (the MCP protocol crate) is exact-pinned the same way. Both are
+  deliberate protocol/format-coupling pins, not preference; rationale is
+  recorded in [architecture.md](architecture.md).
+- `mcp/common` owns the shared MCP core: query impls, the `fetch_tools()`
+  catalogs, `McpError`, and a hardcoded READ_ONLY store open
+  (`OpenFlags::READ_ONLY`; no DDL convergence on the RO path). MCP crates
+  never open the store read-write and never run DDL — the harness is the
+  single writer; mutations route through the §9 pipeline.
+- Library-first seams: the MCP host (spawn manager, aggregated tool
+  listing, call dispatch) is handed in as an argument, never constructed
+  inside a crate — the same rule as the `llm::Transport` seam (see
+  Established patterns).
+- MCP server crates are standalone `[[bin]]`s speaking stdio, launched by
+  the harness as child processes with the campaign store path as
+  argument; they die with the harness (hosted extensions of the single
+  backend, not a second runtime service).
 
 ## Functional style
 
@@ -95,10 +122,16 @@ Use the standard Cargo layout, each slot for its purpose:
 - **Integration tests** — `server/tests/`, one file per area, driving
   `create_app()` directly via tower's `oneshot` — no separate process, no
   network, no wall-clock dependence (tests must be deterministic). Anything
-  observable through the API gets an integration test.
-- **Examples** — `server/examples/`, runnable via `cargo run --example
-<name>`: demonstrate how to use the modules from the outside. Keep them
-  compiling (`cargo check --examples`) whenever they exist.
+  observable through the API gets an integration test. The MCP query tests
+  stay in `server/tests/` repointed at the `mcp/common` crate
+  (dev-dependency); fixtures keep seeding through the server crate's DALs.
+- **MCP stdio e2e tests** — each `mcp/<domain>` crate spawns its real
+  binary (`CARGO_BIN_EXE_<name>`), runs `initialize`, lists tools, and
+  completes at least one round-trip query; deterministic like the rest.
+- **Examples** — `server/examples/`, runnable via `cargo run -p
+  serious-tavern --example <name>`: demonstrate how to use the modules
+  from the outside. Keep them compiling (`cargo check -p serious-tavern
+  --examples`) whenever they exist.
 - **Benchmarks** — `server/benches/` (criterion) for performance questions
   on hot paths; add one only when there is a measured perf concern to
   answer, not pre-emptively.

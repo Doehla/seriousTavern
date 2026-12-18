@@ -1868,7 +1868,8 @@ disposes):
   no side effects, no chronicle entries, no checkpoint impact. Results
   are filtered through the §1.6 visibility layer — GM-only content is
   present in the store and filtered from player-facing results, never
-  absent (§1.1).
+  absent (§1.1). Implemented R tools are served as MCP tools (task
+  0011); see the hosting split at the top of §8.3.
 - **PROPOSE-WRITE tools (W).** Every mutation flows
   `request → validate → apply`: the AI-GM proposes a typed request;
   deterministic code validates it (ID grammar §1.2, reference
@@ -1893,6 +1894,18 @@ Tools are grouped by subsystem. Each entry: `tool_name` (snake_case,
 §1.2 style) — purpose — class (R read/query, W propose-write) — apply
 path / § ref. Every W entry's apply path runs through the §8.2
 contract; R entries state the query surface they read.
+
+Tool-class hosting split (task 0011, 2026-12-17; recorded in
+`docs/architecture.md`): the 15 currently-implemented R tools are the
+MCP-exposed set — served by 8 standalone stdio MCP server crates
+(calendar, rules, characters, edges, orgs, items, narrative, lore)
+reading the campaign store READ_ONLY through the shared `mcp/common`
+core (lore is name-only until the §1.6 visibility wiring). The 8
+unimplemented R tools (`memory_recall`, `memory_tier_query`,
+`memory_drill_down`, `profile_query`, `prompt_inspect`,
+`save_list_checkpoints`, `scope_query`, `scope_travel_check`) are
+reclassified as HARNESS-INTERNAL context/recall tools, not MCP. W
+tools are unchanged: the §9 pipeline applies them; never MCP.
 
 - **Calendar & events (§3.4–§3.6).**
     - `calendar_read_date` — R — current in-game date, formatted per the
