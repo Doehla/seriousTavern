@@ -7,10 +7,11 @@
 //!    unconsumed fields — serde ignores unknown fields, so full
 //!    responses still parse.
 //! 2. One async model-backend seam serves both tiers (design 3):
-//!    `ScriptedBackend` (canned JSON, zero network) in T1/T2; the T3
-//!    HTTP backend plugs into the same trait. Hand-rolled `BoxFuture`
-//!    trait (no async-trait in the lockfile) — the `Transport`
-//!    pattern (server/src/llm/transport.rs).
+//!    `ScriptedBackend` (canned JSON, zero network) in T1/T2 and
+//!    `LiveBackend` (T3, reqwest HTTP POST to `{base}/chat/completions`)
+//!    plug into the same trait. Hand-rolled `BoxFuture` trait
+//!    (no async-trait in the lockfile) — the `Transport` pattern
+//!    (server/src/llm/transport.rs).
 //! 3. The loop driver (design 4) treats turn-budget exhaustion as a
 //!    NAMED `Ok` outcome, never an error; tool `isError` text rides
 //!    back verbatim as a `role: "tool"` message and the loop continues
@@ -21,11 +22,13 @@
 //! 5. Expected values are NEVER hardcoded: the verbatim pins compute
 //!    store truth through the same query surface the tools use
 //!    (mcp_spawn.rs / mcp_calendar.rs convention).
-//! 6. Deterministic: zero network in T1 (the probe helper is env-
-//!    injected and its T1 test never reaches the network), no
-//!    wall-clock-dependent assertions; temp stores are pid+counter+
-//!    label unique and removed on drop, so the suite passes
-//!    repeatedly under cargo's parallel test threads.
+//! 6. Deterministic: zero network in the default run (the probe
+//!    helper is env-injected and its T1 test never reaches the
+//!    network; T3's live tier is the SOLE network exception, gated on
+//!    `ST_LLM_TEST_BASE_URL`), no wall-clock-dependent assertions —
+//!    every timeout is a bounded I/O gate, never an assertion input;
+//!    temp stores are pid+counter+label unique and removed on drop, so
+//!    the suite passes repeatedly under cargo's parallel test threads.
 //!
 //! T2 (0012) extends this module with the per-domain fixture seeders
 //! (`seed_rules` … `seed_narrative`, design D4 — same seed→drop→
@@ -34,10 +37,23 @@
 //! `manager_for_domains`, design D3 — the `ST_MCP_<KEY>_BIN` env
 //! overrides keep the T1 `ST_MCP_CALENDAR_BIN` name exactly).
 //!
-//! Dead-code hygiene: every helper here is exercised by the T1 test
+//! T3 (0012) adds the live tier's infrastructure: [`LiveBackend`]
+//! (the third `ModelBackend` impl, bounded by
+//! [`LIVE_CHAT_TIMEOUT_SECS`]) and [`live_tier`] — the env probe plus
+//! an unconditional bounded reachability GET, so "endpoint set but
+//! down" skips GREEN (warning + `None`) even on the no-I/O
+//! `ST_LLM_TEST_MODEL` path. The gate contract: unset/empty
+//! `ST_LLM_TEST_BASE_URL` → skip before any I/O; `ST_LLM_TEST_MODEL`
+//! set → pass-through (the T1-pinned probe contract, unedited).
+//!
+//! Dead-code hygiene: every helper here is exercised by the test
 //! binary (`mcp_llm_tool_loop.rs`) — each test file is its own binary,
 //! so an unused helper would fail the clippy `-D warnings` gate. No
-//! `#[allow(dead_code)]` anywhere.
+//! `#[allow(dead_code)]` anywhere. The live-only items
+//! ([`LiveBackend`], [`live_tier`], [`LIVE_CHAT_TIMEOUT_SECS`]) are
+//! referenced by live test functions that ALWAYS COMPILE — the skip is
+//! a runtime event (`let Some(ep) = ... else { return; }`), so every
+//! binary always sees the references and the gate stays quiet.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -204,6 +220,10 @@ pub enum BackendError {
     Exhausted,
     /// The backend's response did not decode into [`ChatResponse`].
     Decode(serde_json::Error),
+    /// The live tier's HTTP call failed (T3: connection error, or a
+    /// non-2xx status surfaced via `error_for_status`). One variant by
+    /// design — the reqwest error carries the detail (design D2).
+    Transport(reqwest::Error),
 }
 
 impl fmt::Display for BackendError {
@@ -211,6 +231,7 @@ impl fmt::Display for BackendError {
         match self {
             Self::Exhausted => write!(f, "model backend exhausted"),
             Self::Decode(err) => write!(f, "response decode error: {err}"),
+            Self::Transport(err) => write!(f, "model backend transport error: {err}"),
         }
     }
 }
@@ -219,15 +240,16 @@ impl std::error::Error for BackendError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Decode(err) => Some(err),
+            Self::Transport(err) => Some(err),
             Self::Exhausted => None,
         }
     }
 }
 
 /// The injectable model seam: `ScriptedBackend` (T1/T2, canned JSON,
-/// zero network) now, the T3 HTTP backend (reqwest POST to
-/// `{base_url}/chat/completions`) later. Hand-rolled async trait via
-/// the repo's `BoxFuture` pattern — no async-trait in the lockfile
+/// zero network) and `LiveBackend` (T3, reqwest POST to
+/// `{base_url}/chat/completions`). Hand-rolled async trait via the
+/// repo's `BoxFuture` pattern — no async-trait in the lockfile
 /// (server/src/llm/transport.rs:19-20 is the template).
 pub trait ModelBackend: Send + Sync {
     // NOTE: the lifetime is EXPLICIT (not elided `'_`): with two
@@ -283,6 +305,79 @@ impl ModelBackend for ScriptedBackend {
                 .pop_front()
                 .ok_or(BackendError::Exhausted)?;
             serde_json::from_value(value).map_err(BackendError::Decode)
+        })
+    }
+}
+
+// --- live HTTP backend (T3 design D2): the third ModelBackend impl ------------
+
+/// Bounded timeout for the live tier's chat POSTs (T3 D7). A starting
+/// point for local CPU inference — QA may tune the constant if the
+/// recorded endpoint is slower; the bound stays (acceptance (d): no
+/// unbounded waits). Worst case: [`DEFAULT_TURN_BUDGET`] × this = 12
+/// minutes per test before a NAMED failure — never an infinite hang.
+/// Every network call the live tier makes is a bounded I/O gate or
+/// request, never an assertion input (the shipped `discover_model`
+/// justification, below) — the test tier never inherits
+/// `HttpTransport`'s no-timeout production posture
+/// (server/src/llm/transport.rs:107-128).
+pub const LIVE_CHAT_TIMEOUT_SECS: u64 = 120;
+
+/// Live HTTP backend (T3 D2): POSTs the serialized [`ChatRequest`]
+/// (Serialize-only by design — the minimal OpenAI shape, no unknown
+/// fields ride outbound) as JSON to `{base_url}/chat/completions`
+/// (trailing `/` trimmed) and decodes the body into [`ChatResponse`]
+/// (Deserialize-only; unknown fields ignored — invariant 1). No auth
+/// header in v1 (local servers — the same posture model discovery
+/// documents). The hand-rolled `BoxFuture` async trait is unchanged;
+/// the loop driver is unchanged — it already wraps backend errors into
+/// [`LoopError::Backend`].
+pub struct LiveBackend {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+impl LiveBackend {
+    /// A backend posting to `base_url` under the bounded
+    /// [`LIVE_CHAT_TIMEOUT_SECS`] client.
+    pub fn new(base_url: &str) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(LIVE_CHAT_TIMEOUT_SECS))
+                .build()
+                .expect("reqwest client builder (no TLS customization in v1)"),
+            base_url: base_url.trim_end_matches('/').to_string(),
+        }
+    }
+}
+
+impl ModelBackend for LiveBackend {
+    fn chat<'a>(
+        &'a self,
+        req: &'a ChatRequest,
+    ) -> BoxFuture<'a, Result<ChatResponse, BackendError>> {
+        Box::pin(async move {
+            let url = format!("{}/chat/completions", self.base_url);
+            let response = self
+                .client
+                .post(&url)
+                .json(req)
+                .send()
+                .await
+                .map_err(BackendError::Transport)?;
+            // Non-2xx surfaces through the SAME variant (the reqwest
+            // error carries the status) — one transport error, no new
+            // wire concepts (design D2).
+            let response = response
+                .error_for_status()
+                .map_err(BackendError::Transport)?;
+            // Body read (transport) vs decode ([`BackendError::Decode`],
+            // the same variant `ScriptedBackend` uses for an
+            // undecodable response) — the taxonomy stays honest:
+            // connection/HTTP failures are Transport, an undecodable
+            // body is Decode.
+            let body = response.bytes().await.map_err(BackendError::Transport)?;
+            serde_json::from_slice::<ChatResponse>(&body).map_err(BackendError::Decode)
         })
     }
 }
@@ -1129,6 +1224,69 @@ async fn discover_model(base_url: &str) -> Option<String> {
         None => {
             eprintln!("live-LLM tier skipped: GET {url} carried no data[].id");
             None
+        }
+    }
+}
+
+/// The live tier's single gate (T3 D3): the shipped env probe PLUS an
+/// unconditional bounded reachability check. `None` = skip, signalled
+/// by the visible [`eprintln`] warnings the underlying helpers already
+/// print; the caller does the documented runtime skip:
+///
+/// ```ignore
+/// let Some(ep) = live_tier().await else {
+///     return; // warning already printed; test PASSES
+/// };
+/// ```
+///
+/// Why the reachability step exists (a gap in the shipped probe): with
+/// `ST_LLM_TEST_MODEL` set, [`probe_live_endpoint`] performs no I/O at
+/// all — a down endpoint would surface only as a
+/// [`BackendError::Transport`] on the first chat turn, i.e. a RED test
+/// where acceptance (b) demands "endpoint set but down → warning +
+/// skip, still green". `live_tier` makes (b) unconditional WITHOUT
+/// touching the T1-pinned pass-through contract (the probe test stays
+/// green, zero edits). Cost: one cheap GET per live test.
+///
+/// Env vars are READ-ONLY here (no mutation — parallel-safe; the T1
+/// injected-closure rationale applies to the probe's hermeticity test,
+/// not to the live tier).
+pub async fn live_tier() -> Option<LiveEndpoint> {
+    let ep = probe_live_endpoint(&|name| std::env::var(name)).await?;
+    if !endpoint_reachable(&ep.base_url).await {
+        return None;
+    }
+    Some(ep)
+}
+
+/// Bounded reachability check for the live tier (T3 D3): `GET
+/// {base_url}/models` under the same 5s bound as [`discover_model`];
+/// ANY 2xx = reachable. Every failure path prints a visible warning
+/// and returns `false` — the caller skips (acceptance (b)).
+async fn endpoint_reachable(base_url: &str) -> bool {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("live-LLM tier skipped: reachability client failed: {err}");
+            return false;
+        }
+    };
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    match client.get(&url).send().await {
+        Ok(response) if response.status().is_success() => true,
+        Ok(response) => {
+            eprintln!(
+                "live-LLM tier skipped: GET {url} returned {}",
+                response.status()
+            );
+            false
+        }
+        Err(err) => {
+            eprintln!("live-LLM tier skipped: GET {url} failed: {err}");
+            false
         }
     }
 }

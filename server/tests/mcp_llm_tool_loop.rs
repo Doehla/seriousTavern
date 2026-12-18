@@ -40,6 +40,23 @@
 //! one shared store. Every catalog in T2 is built from a child's
 //! REAL listing (never hand-built), so a regressed child fails the
 //! pins instead of passing vacuously.
+//!
+//! T3 (0012) extends this binary with the env-gated live tier (design
+//! `docs/tasks/0012-notes.md` T3, D1-D8): eight `live_scenario_*`
+//! tests mirroring the T1/T2 scenarios 1:1 (same seeders, tools, args,
+//! direct queries) against an OpenAI-compatible endpoint. The gate is
+//! [`mcp_llm::live_tier`] — the shipped probe plus an unconditional
+//! bounded reachability GET, so the default run (no
+//! `ST_LLM_TEST_BASE_URL`) skips with a visible warning BEFORE any
+//! I/O, and "endpoint set but down" skips GREEN even on the no-I/O
+//! `ST_LLM_TEST_MODEL` path. Assertions are structural only
+//! (termination within [`mcp_llm::DEFAULT_TURN_BUDGET`], tool
+//! selection, fixture-consistent args, the store-truth verbatim pin
+//! correlated via `tool_call_id`), with diagnostics naming
+//! model/tool/observed calls — never prose scoring. The live-only code
+//! (`LiveBackend`, `live_tier`) is referenced by test functions that
+//! ALWAYS compile (the skip is a runtime event), keeping the
+//! per-binary dead-code gate quiet with no `#[allow]`.
 
 #[path = "mcp_llm/mod.rs"]
 mod mcp_llm;
@@ -49,13 +66,14 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use mcp_llm::{
-    BridgeError, ChatRequest, DEFAULT_TURN_BUDGET, LoopOutcome, ScriptedBackend, TempStore,
-    WireMessage, WireRole, WireTool, WireToolCall, WireToolFunction, bridge_catalog, manager_for,
-    manager_for_domains, open_ro, probe_live_endpoint, run_tool_loop, seed_calendar,
-    seed_characters, seed_edges, seed_items, seed_narrative, seed_orgs, seed_rules,
+    BridgeError, ChatRequest, DEFAULT_TURN_BUDGET, LiveBackend, LiveEndpoint, LoopOutcome,
+    ScriptedBackend, TempStore, ToolCatalog, WireMessage, WireRole, WireTool, WireToolCall,
+    WireToolFunction, bridge_catalog, live_tier, manager_for, manager_for_domains, open_ro,
+    probe_live_endpoint, run_tool_loop, seed_calendar, seed_characters, seed_edges, seed_items,
+    seed_narrative, seed_orgs, seed_rules,
 };
 use rmcp::model::Tool;
-use serious_tavern::mcp::{McpDomain, ToolListing};
+use serious_tavern::mcp::{McpDomain, McpServerManager, ToolListing};
 
 // --- fixtures ------------------------------------------------------------------
 
@@ -848,4 +866,429 @@ async fn scenario_lore_error_rides_back_verbatim_without_aborting() {
     let last = messages.last().expect("messages");
     assert_eq!(last.role, WireRole::Assistant);
     assert_eq!(last.content.as_deref(), Some("error noted"));
+}
+
+// --- T3: the live tier — prompt contract + shared harness (design D3-D5) --------
+
+/// The live-tier system prompt (T3 D5): one fixed contract, stated
+/// explicitly — small local models follow a pinned behavior better
+/// than an open-ended instruction. "exactly once" matters for the
+/// lore scenario: an error text can induce retry loops in small
+/// models; the prompts steer convergence, the pins tolerate retries.
+const LIVE_SYSTEM_PROMPT: &str = "You are a test harness for tool calling. When asked, call the named tool exactly once with the given JSON arguments, then reply done.";
+
+/// The per-scenario user prompt (T3 D5): name the tool and its exact
+/// args; require exactly one call, then stop.
+fn live_user_prompt(tool: &str, args: &Value) -> String {
+    format!("Call {tool} with arguments {args}, then reply done.")
+}
+
+/// All assistant tool calls across `messages`, in order — the surface
+/// the tool-selection assert scans (D5.2) and the diagnostics name
+/// (D5.5).
+fn assistant_tool_calls(messages: &[WireMessage]) -> Vec<&WireToolCall> {
+    messages
+        .iter()
+        .filter(|m| m.role == WireRole::Assistant)
+        .filter_map(|m| m.tool_calls.as_ref())
+        .flatten()
+        .collect()
+}
+
+/// The diagnostic one-liner every live failure names: the observed
+/// calls as `name(id): arguments` (acceptance (c) — a failing run
+/// identifies model/tool/args without a re-run).
+fn calls_summary(calls: &[&WireToolCall]) -> String {
+    calls
+        .iter()
+        .map(|c| format!("{}({}): {}", c.function.name, c.id, c.function.arguments))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Run one live scenario loop to a NAMED termination (D5.1): the
+/// outcome must be `Completed` within [`DEFAULT_TURN_BUDGET`] —
+/// `TurnBudgetExhausted` is a named failure with diagnostics (model,
+/// tool, observed calls), never a bare panic, never a hang. Returns
+/// the final message feed.
+async fn complete_live_loop(
+    ep: &LiveEndpoint,
+    catalog: &ToolCatalog,
+    tool: &str,
+    args: &Value,
+    manager: &McpServerManager,
+) -> Vec<WireMessage> {
+    let backend = LiveBackend::new(&ep.base_url);
+    let outcome = run_tool_loop(
+        &backend,
+        catalog,
+        &ep.model,
+        LIVE_SYSTEM_PROMPT,
+        &live_user_prompt(tool, args),
+        manager,
+        DEFAULT_TURN_BUDGET,
+    )
+    .await;
+    match outcome {
+        Ok(LoopOutcome::Completed { messages, .. }) => messages,
+        Ok(LoopOutcome::TurnBudgetExhausted {
+            messages,
+            model_turns,
+        }) => {
+            let summary = calls_summary(&assistant_tool_calls(&messages));
+            panic!(
+                "model {} did not converge in {model_turns} turns (budget {}): expected tool {tool} with args {args}; observed calls [{}]",
+                ep.model, DEFAULT_TURN_BUDGET, summary
+            );
+        }
+        Err(err) => panic!(
+            "model {} loop failed on tool {tool} with args {args}: {err}",
+            ep.model
+        ),
+    }
+}
+
+/// The shared T3 live pin (design D4): mirrors [`pin_scenario`] with
+/// exactly four substitutions — [`LiveBackend`] instead of
+/// `ScriptedBackend`, `ep.model` instead of `"test-model"`, the
+/// per-scenario explicit prompts (D5) instead of the generic ones, and
+/// the turn pin relaxed to `Completed` within
+/// [`DEFAULT_TURN_BUDGET`] (a live model's turn count is not fixed).
+/// Everything structural is shared: the per-test seeder, the store
+/// truth computed through the direct query surface BEFORE the child
+/// spawns, the catalog from the child's REAL listing (a regressed
+/// child fails the pin, not a hand-built script), the `TempStore`
+/// guard passed in (drop-order contract), and the verbatim pin — now
+/// correlated via `tool_call_id` instead of inspecting the second
+/// request (a live turn count is not fixed).
+async fn pin_live_scenario(
+    ep: &LiveEndpoint,
+    domain: McpDomain,
+    tool: &str,
+    args: Value,
+    direct: Value,
+    _tmp: TempStore,
+    store_path: &Path,
+) {
+    let manager = manager_for(domain, store_path).await;
+
+    let listings = manager
+        .list_all_tools()
+        .await
+        .expect("list the child's real tools");
+    let catalog = bridge_catalog(&listings).expect("bridge the real listings");
+    assert_eq!(
+        catalog.domain_of(tool),
+        Some(domain),
+        "the child must route {tool} to its own domain"
+    );
+
+    let messages = complete_live_loop(ep, &catalog, tool, &args, &manager).await;
+    let observed = assistant_tool_calls(&messages);
+    let summary = calls_summary(&observed);
+
+    // (2) Tool selection (D5.2): some assistant message carries a
+    // tool_calls entry for the scenario tool. The model may add
+    // chatter; the expected call must exist. The FIRST call by name is
+    // the expected one — retries with the same args produce the same
+    // result, and the verbatim pin inspects the first correlated
+    // tool message (D5 tolerance note).
+    let call = match observed.into_iter().find(|c| c.function.name == tool) {
+        Some(call) => call,
+        None => panic!(
+            "model {} never called {tool}: observed calls [{}]",
+            ep.model, summary
+        ),
+    };
+
+    // (3) Fixture-consistent args (D5.3): EXACTLY `{}` for the no-arg
+    // tools; the pinned key/value present for the keyed tools. Extra
+    // keys are tolerated ONLY because the store-truth pin below is
+    // the real guard — the child executes whatever args the model
+    // sent, so strictness is self-enforcing.
+    let parsed_args: Value = serde_json::from_str(&call.function.arguments).unwrap_or_else(|err| {
+        panic!(
+            "model {} sent non-JSON arguments for {tool}: {:?} ({err})",
+            ep.model, call.function.arguments
+        )
+    });
+    if args.as_object().is_some_and(|m| m.is_empty()) {
+        assert_eq!(
+            parsed_args,
+            json!({}),
+            "model {} must call {tool} with exactly {{}}: observed {parsed_args}",
+            ep.model
+        );
+    } else {
+        let expected = args.as_object().expect("fixture args are an object");
+        for (key, value) in expected {
+            assert_eq!(
+                parsed_args.get(key),
+                Some(value),
+                "model {} called {tool} without {key}={value}: observed {parsed_args} (observed calls [{}])",
+                ep.model,
+                summary
+            );
+        }
+    }
+
+    // (4) Store-truth VERBATIM pin (D5.4), correlated via
+    // tool_call_id: the FIRST tool message carrying the expected
+    // call's id — the same verbatim contract as T1/T2 (parsed JSON
+    // equality PRIMARY, raw-string equality the loop-feed check).
+    // Model-independent: the result text is produced by the real
+    // child against the real store, not by the model.
+    let fed = match messages
+        .iter()
+        .find(|m| m.role == WireRole::Tool && m.tool_call_id.as_deref() == Some(call.id.as_str()))
+    {
+        Some(fed) => fed,
+        None => panic!(
+            "no tool message correlated with call {} (model {}): the loop never fed {tool} back",
+            call.id, ep.model
+        ),
+    };
+    let content = fed.content.as_deref().expect("tool content");
+    let parsed: Value = serde_json::from_str(content)
+        .unwrap_or_else(|err| panic!("tool result for {tool} is not JSON ({err}): {content:?}"));
+    assert_eq!(
+        parsed, direct,
+        "parsed verbatim pin (model {}, tool {})",
+        ep.model, tool
+    );
+    assert_eq!(
+        content,
+        direct.to_string(),
+        "raw verbatim pin (model {}, tool {})",
+        ep.model,
+        tool
+    );
+}
+
+// --- T3: the eight live scenarios (design D6) -----------------------------------
+
+#[tokio::test]
+async fn live_scenario_calendar_read_date_pins_verbatim() {
+    let Some(ep) = live_tier().await else {
+        return; // visible skip warning already printed; test PASSES
+    };
+    let (tmp, store_path) = seed_calendar("live-calendar");
+    let direct = {
+        let ro = open_ro(&store_path);
+        mcp_common::calendar::query("calendar_read_date", &ro, &json!({})).expect("direct query")
+    };
+    pin_live_scenario(
+        &ep,
+        McpDomain::Calendar,
+        "calendar_read_date",
+        json!({}),
+        direct,
+        tmp,
+        &store_path,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_scenario_rules_fetch_applicable_pins_verbatim() {
+    let Some(ep) = live_tier().await else {
+        return; // visible skip warning already printed; test PASSES
+    };
+    let (tmp, store_path) = seed_rules("live-rules");
+    let direct = {
+        let ro = open_ro(&store_path);
+        mcp_common::rules::query("rule_fetch_applicable", &ro, &json!({})).expect("direct query")
+    };
+    pin_live_scenario(
+        &ep,
+        McpDomain::Rules,
+        "rule_fetch_applicable",
+        json!({}),
+        direct,
+        tmp,
+        &store_path,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_scenario_char_query_pins_verbatim() {
+    let Some(ep) = live_tier().await else {
+        return; // visible skip warning already printed; test PASSES
+    };
+    let (tmp, store_path) = seed_characters("live-characters");
+    let direct = {
+        let ro = open_ro(&store_path);
+        mcp_common::characters::query("char_query", &ro, &json!({ "char_id": "char.npc.ada" }))
+            .expect("direct query")
+    };
+    pin_live_scenario(
+        &ep,
+        McpDomain::Characters,
+        "char_query",
+        json!({ "char_id": "char.npc.ada" }),
+        direct,
+        tmp,
+        &store_path,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_scenario_edge_query_pins_verbatim() {
+    let Some(ep) = live_tier().await else {
+        return; // visible skip warning already printed; test PASSES
+    };
+    let (tmp, store_path) = seed_edges("live-edges");
+    let direct = {
+        let ro = open_ro(&store_path);
+        mcp_common::edges::query("edge_query", &ro, &json!({ "from": "char.npc.a" }))
+            .expect("direct query")
+    };
+    pin_live_scenario(
+        &ep,
+        McpDomain::Edges,
+        "edge_query",
+        json!({ "from": "char.npc.a" }),
+        direct,
+        tmp,
+        &store_path,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_scenario_org_query_pins_verbatim() {
+    let Some(ep) = live_tier().await else {
+        return; // visible skip warning already printed; test PASSES
+    };
+    let (tmp, store_path) = seed_orgs("live-orgs");
+    let direct = {
+        let ro = open_ro(&store_path);
+        mcp_common::orgs::query("org_query", &ro, &json!({ "org_id": "org.guild.smiths" }))
+            .expect("direct query")
+    };
+    pin_live_scenario(
+        &ep,
+        McpDomain::Orgs,
+        "org_query",
+        json!({ "org_id": "org.guild.smiths" }),
+        direct,
+        tmp,
+        &store_path,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_scenario_inventory_query_pins_verbatim() {
+    let Some(ep) = live_tier().await else {
+        return; // visible skip warning already printed; test PASSES
+    };
+    let (tmp, store_path) = seed_items("live-items");
+    let direct = {
+        let ro = open_ro(&store_path);
+        mcp_common::items::query(
+            "inventory_query",
+            &ro,
+            &json!({ "catalog_id": "item.catalog.ration" }),
+        )
+        .expect("direct query")
+    };
+    pin_live_scenario(
+        &ep,
+        McpDomain::Items,
+        "inventory_query",
+        json!({ "catalog_id": "item.catalog.ration" }),
+        direct,
+        tmp,
+        &store_path,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_scenario_arc_query_pins_verbatim() {
+    let Some(ep) = live_tier().await else {
+        return; // visible skip warning already printed; test PASSES
+    };
+    let (tmp, store_path) = seed_narrative("live-narrative");
+    let direct = {
+        let ro = open_ro(&store_path);
+        mcp_common::narrative::query("arc_query", &ro, &json!({ "id": "arc.main.alpha" }))
+            .expect("direct query")
+    };
+    pin_live_scenario(
+        &ep,
+        McpDomain::Narrative,
+        "arc_query",
+        json!({ "id": "arc.main.alpha" }),
+        direct,
+        tmp,
+        &store_path,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn live_scenario_lore_error_rides_back_verbatim() {
+    let Some(ep) = live_tier().await else {
+        return; // visible skip warning already printed; test PASSES
+    };
+    // The lore child has NO query surface yet (name-only catalog
+    // entry) — its dispatch returns the deferred McpError. The
+    // calendar fixture stands in as the store (lore never reads it).
+    // Standalone like the T2 lore test: the error text is NOT a JSON
+    // envelope, so the raw-string pin does not fit the shared harness.
+    let (_tmp, store_path) = seed_calendar("live-lore-error");
+
+    let manager = manager_for(McpDomain::Lore, &store_path).await;
+    let listings = manager
+        .list_all_tools()
+        .await
+        .expect("list the lore child's real tools");
+    let catalog = bridge_catalog(&listings).expect("bridge the real listings");
+    assert_eq!(
+        catalog.domain_of("lore_query"),
+        Some(McpDomain::Lore),
+        "the child must route lore_query to its own domain"
+    );
+
+    let messages = complete_live_loop(&ep, &catalog, "lore_query", &json!({}), &manager).await;
+    let observed = assistant_tool_calls(&messages);
+    let call = match observed
+        .iter()
+        .copied()
+        .find(|c| c.function.name == "lore_query")
+    {
+        Some(call) => call,
+        None => panic!(
+            "model {} never called lore_query: observed calls [{}]",
+            ep.model,
+            calls_summary(&observed)
+        ),
+    };
+
+    // The error text rides back VERBATIM as a raw STRING (the T2 lore
+    // test's string-equality pin): the text is the McpError Display,
+    // not a result envelope. Child-produced, so still model-
+    // independent. Retries tolerated — the FIRST correlated tool
+    // message is inspected ("exactly once" in the prompt steers
+    // convergence; the pin survives the retries an error can induce).
+    let fed = match messages
+        .iter()
+        .find(|m| m.role == WireRole::Tool && m.tool_call_id.as_deref() == Some(call.id.as_str()))
+    {
+        Some(fed) => fed,
+        None => panic!(
+            "no tool message correlated with call {} (model {}): the loop never fed lore_query back",
+            call.id, ep.model
+        ),
+    };
+    let content = fed.content.as_deref().expect("tool content");
+    assert_eq!(
+        content, LORE_QUERY_NOT_IMPLEMENTED,
+        "verbatim error pin (model {}): the deferred McpError text must ride back unchanged",
+        ep.model
+    );
 }
