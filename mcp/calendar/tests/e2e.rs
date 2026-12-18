@@ -331,8 +331,7 @@ fn stdio_server_serves_the_calendar_catalog() {
         "invalid args must be an is_error result: {result}"
     );
     assert_eq!(
-        text,
-        "invalid args for MCP tool event_list_for_day: missing or non-integer 'day'",
+        text, "invalid args for MCP tool event_list_for_day: missing or non-integer 'day'",
         "verbatim McpError text"
     );
 
