@@ -1,8 +1,13 @@
 [workspace]
-members = ["server", "mcp/common"]
+members = ["server", "mcp/common", "mcp/calendar"]
 resolver = "3"
 
 [workspace.dependencies]
 # Exact pin: beta crate with ~weekly releases; the v12 exact-format guard
 # (docs/game_system.md §1.7) stays meaningful only against a fixed engine.
 doltlite = "=0.51.19"
+# Exact pin (task 0011-T3): rmcp 3.16.0 (published 2026-12-17) — the
+# child-process shutdown fix (#1653) the T6 harness host needs; edition
+# 2024 / MSRV 1.88. Minimal features: server + transport-io only (no
+# macros, no client-side transports).
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io"] }
