@@ -7,7 +7,7 @@
 //! (edit -> canonical rewrite -> reparse -> revert).
 //!
 //! Usage (from repo root):
-//!   cargo run --manifest-path server/Cargo.toml --example llm_smoke -- [PATH] [--real] [--save-back]
+//!   cargo run -p serious-tavern --example llm_smoke -- [PATH] [--real] [--save-back]
 //!
 //! PATH defaults to layered discovery: CLI/env/exe-dir (see
 //! `LlmConfig::locate`).

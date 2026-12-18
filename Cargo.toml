@@ -1,0 +1,8 @@
+[workspace]
+members = ["server"]
+resolver = "3"
+
+[workspace.dependencies]
+# Exact pin: beta crate with ~weekly releases; the v12 exact-format guard
+# (docs/game_system.md §1.7) stays meaningful only against a fixed engine.
+doltlite = "=0.51.19"

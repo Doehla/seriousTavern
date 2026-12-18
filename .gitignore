@@ -1,5 +1,5 @@
 # Rust / backend
-server/target/
+/target
 
 # Node / frontend
 node_modules/

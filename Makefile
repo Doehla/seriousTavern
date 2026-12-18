@@ -10,36 +10,36 @@ help: ## Show available tasks
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-14s %s\n", $$1, $$2}'
 
 install: ## Fetch backend (cargo) and frontend (npm) dependencies
-	cargo fetch --manifest-path server/Cargo.toml
+	cargo fetch
 	npm --prefix client install
 
 hooks: ## Enable the local git hooks in .githooks/
 	git config core.hooksPath .githooks
 
 lint: ## Lint backend (clippy) and frontend (eslint)
-	cargo clippy --manifest-path server/Cargo.toml --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets -- -D warnings
 	npm --prefix client run lint
 
 format: ## Auto-format backend and frontend code
-	cargo fmt --manifest-path server/Cargo.toml
+	cargo fmt --all
 	npm --prefix client run format
 
 format-check: ## Verify formatting without writing files
-	cargo fmt --manifest-path server/Cargo.toml -- --check
+	cargo fmt --all -- --check
 	npm --prefix client run format:check
 
 typecheck: ## Type-check backend (cargo check) and frontend (tsc)
-	cargo check --manifest-path server/Cargo.toml --all-targets
+	cargo check --workspace --all-targets
 	npm --prefix client run typecheck
 
 test: ## Run backend (cargo test) and frontend (vitest) tests
-	cargo test --manifest-path server/Cargo.toml
+	cargo test --workspace
 	npm --prefix client test
 
 check: lint format-check typecheck test ## Run every quality gate
 
 dev-server: ## Run the backend on http://127.0.0.1:8000 (ST_SERVER_PORT overrides; restart to pick up changes)
-	cargo run --manifest-path server/Cargo.toml
+	cargo run -p serious-tavern
 
 dev-client: ## Run the frontend dev server on http://localhost:5173
 	npm --prefix client run dev
@@ -49,4 +49,4 @@ build: ## Build the production frontend into client/dist
 
 clean: ## Remove build artifacts (frontend dist + cargo target)
 	rm -rf client/dist
-	cargo clean --manifest-path server/Cargo.toml
+	cargo clean
