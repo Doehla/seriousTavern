@@ -210,7 +210,14 @@ fn sample_pack_mta_loads() {
         Some(173)
     );
     assert_eq!(pack.events[1].window_end.map(|d| d.day_number()), Some(177));
-    assert!(pack.events[2].window_start.is_none() && pack.events[3].window_end.is_none());
+    // Review C-1: BOTH ends of BOTH non-moot events are pinned (a future
+    // window on cabal-session's end or covenant-ritual's start must fail).
+    for e in &pack.events[2..] {
+        assert!(
+            e.window_start.is_none() && e.window_end.is_none(),
+            "non-moot events carry no scheduling window"
+        );
+    }
     // Flags + visibility vectors (t5-spec §2.1 matrix; the omen is the
     // pack's only GM-hidden beat — this pin keeps it from silently flipping).
     let vis: Vec<Visibility> = pack.events.iter().map(|e| e.visibility).collect();
@@ -496,7 +503,8 @@ fn sample_pack_mta_loads() {
     // load (policy §1.2) but FATAL at story creation, so the pack must be
     // ref-clean: the pack-wide report covers every collected ref (entry
     // refs, module ids, scope parents, org members, org stock item_refs,
-    // org scope anchors) and must be empty. The org-specific resolutions
+    // org scope anchors, event prereqs/resource reqs/anchors) and must be
+    // empty. The org-specific resolutions
     // are pinned explicitly so a future regression names the org and ref,
     // not the report.
     assert!(loaded.dangling.is_empty(), "dangling report must be empty");
