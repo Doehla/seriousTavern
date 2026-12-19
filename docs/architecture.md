@@ -693,6 +693,21 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   fail-loud path was separately exercised against the same endpoint
   during that investigation (server-side 500s surfaced as per-test
   named diagnostics, never silent skips).
+- **2026-12-19 — Sample-pack validation harness is permanent;
+  game-system gap audit is a living doc** (task 0009 sample-pack
+  exercise — distinct from the 2026-12-13/14 turn-pipeline task that
+  also carried the number 0009). `server/tests/sample_pack_mta.rs`
+  ships as a skip-capable dev harness pinning the gitignored sample
+  pack `sample_settings/mage_the_awakening/` (Mage: The Awakening 1e
+  adaptation; user decision "Keep it" 2026-12-18 amends the original
+  throwaway-harness plan): it skips cleanly when the pack directory is
+  absent, so fresh clones and CI stay green; the pack itself never
+  commits. The exercise's findings live in the living doc
+  `docs/game_system_gaps.md` (G-1…G-19 + seed mapping + open
+  questions); its three DOC-FIX recommendations were applied to
+  `docs/game_system.md` at ship (G-13 §1.2 two-grammar table, G-18
+  §3.2 refs-are-order-edges contract, G-19 §3.6 pred/resclass
+  baseline-only clarification).
 
 ## Open questions
 

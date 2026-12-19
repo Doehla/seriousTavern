@@ -95,6 +95,19 @@ Grammar **adopted** (user-confirmed 2026-12-11) and finalized here:
   `slug`, which matches kebab-case `^[a-z][a-z0-9]*(-[a-z0-9]+)*$`;
   the triple `(domain, kind, slug)` is unique per campaign store.
   Validation runs at authoring/creation time and again at apply time.
+- **Two grammars — per position** (sample-pack exercise 2026-12-19,
+  game_system_gaps.md G-13; the crate-wide guard is
+  `server/src/ids/identity.rs`): underscore is legal in word segments
+  but illegal in kebab-case slugs, and the manifest's game slug is a
+  word segment despite the "slug" name used elsewhere:
+
+  | Position                                 | Grammar                                    | Example              |
+  | ---------------------------------------- | ------------------------------------------ | -------------------- |
+  | entity id `domain` + `kind` segments     | word segment `^[a-z][a-z0-9_]*$`           | `rule`, `tracker`    |
+  | entity id `slug` segment                 | kebab-case `^[a-z][a-z0-9]*(-[a-z0-9]+)*$` | `focused-item`       |
+  | `kind` / `parent_kind` in content files  | word segment                               | `npc`, `metro`       |
+  | manifest game slug (pack directory name) | word segment                               | `mage_the_awakening` |
+
 - **Lifecycle:** assigned at authoring time (baseline content) or
   creation time (campaign content); **immutable once shipped** in a
   baseline and stable across campaign materialization — Game A and
@@ -377,7 +390,12 @@ paths: code provides the evaluation machinery, rules declare content.
 - **References are stable IDs, never positional** (§1.1, §1.2): a
   check referencing a tracker or another check names `rule.*` IDs; the
   two-pass dangling-ID policy (§1.2) applies at apply time and at
-  load/rebuild.
+  load/rebuild. In-pack `refs` entries also double as materialization
+  order edges: entries must form a DAG under in-pack refs, and a cyclic
+  ref set fails story materialization with a named `Invalid` listing
+  the stuck ids (sample-pack exercise 2026-12-19, game_system_gaps.md
+  G-18). Keep semantic cross-references out of `refs` unless they are
+  genuine ordering dependencies.
 - **Versioning:** rule modules ship and version with the baseline's
   migration chain (§1.8) — again baseline packaging, no per-edit
   versioning (§3.1).
@@ -500,7 +518,14 @@ _algorithm_ is T6 (§7.2 — schedule adjustments: propose → GM applies).
     - references to state conditions (state predicates by ID — "supply
       line intact"); state predicates and resource classes are
       baseline-registered domains (`pred`, `resclass`) via the §1.2
-      registration clause (the mechanism `cal` uses, §3.4);
+      registration clause (the mechanism `cal` uses, §3.4). These
+      domains are baseline-only: the pack format has no declaration
+      surface for `pred.*`/`resclass.*` records, packs cannot extend
+      them, and a pack-authored prereq referencing one dangles —
+      fatal at story creation under the §1.2 dangling policy. Pack
+      content can only express `event.*` prereqs and `item.catalog.*`
+      resource requirements (sample-pack exercise 2026-12-19,
+      game_system_gaps.md G-19);
     - references to scope/location state (§3.3 — "the region is
       contested").
 - **Resource requirements** — a list of required resources, each an

@@ -295,7 +295,8 @@ section.
 
 ### G-13: ID grammar friction — two slug grammars
 
-- **Status**: OPEN (DOC-FIX-RECOMMENDED)
+- **Status**: RESOLVED (DOC-FIX applied 2026-12-19: §1.2 now carries
+  the two-grammar per-position table)
 - **Description**: §1.2 kebab-case slugs vs game/word-segment slugs with
   underscores — two grammars to keep straight. T1 confirmed: module/
   tracker slugs are word-segments with underscores (`rule.tracker.willpower`)
@@ -400,8 +401,9 @@ section.
 
 ### G-18: Entry `refs` double as dangling-resolvable refs AND materialization order edges (NEW — F-T5-4)
 
-- **Status**: DOC-FIX-RECOMMENDED (document the contract; the `refs`/
-  `after` split remains the alternative)
+- **Status**: RESOLVED via DOC-FIX (applied 2026-12-19: §3.2 now
+  documents the order-edge contract; option (b)'s `refs`/`after` split
+  remains a future alternative if the double duty ever strains)
 - **Description**: Entry `refs` serves two roles at once: a
   dangling-resolvable reference (game_system.md §3.2: "a check
   referencing a tracker or another check names `rule.*` IDs") AND a
@@ -433,7 +435,9 @@ section.
 
 ### G-19: `pred.*` / `resclass.*` prereq classes have no pack declaration surface (NEW — F-T5-1)
 
-- **Status**: OPEN
+- **Status**: OPEN (DOC-FIX applied 2026-12-19: §3.6 now states
+  pred/resclass are baseline-only and unreachable from pack content; a
+  declaration surface remains an open direction)
 - **Description**: §3.6 defines event prerequisites that may reference
   state predicates by ID and resource classes as baseline-registered
   domains (`pred`, `resclass`) — but the pack format has no declaration

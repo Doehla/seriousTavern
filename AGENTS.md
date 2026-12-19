@@ -108,10 +108,11 @@ Detailed conventions live in the living docs — follow them:
 
 ## Living docs
 
-- `docs/` holds only living documents: `architecture.md` (current state,
-  Decisions log, Open questions), `workflow.md` (the dev flow), and
-  `code_rust.md` / `code_typescript.md` (coding conventions). They are
-  updated in place — never per-decision or per-task files.
+- `docs/` holds only living documents — current state and decisions, the
+  dev flow, coding conventions, and the game-system design and its gap
+  audits. They are updated in place — never per-decision or per-task
+  files. The `docs/` directory is itself the index; this list
+  deliberately does not enumerate individual files.
 - Read `docs/architecture.md` before making significant technical choices;
   record decisions in its Decisions log (rewrite superseded entries in
   place). Undecided topics are tracked under Open questions.
