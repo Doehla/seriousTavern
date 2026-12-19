@@ -145,6 +145,22 @@ Use the standard Cargo layout, each slot for its purpose:
   chat request first. Worst-case runtime is bounded (turn budget ×
   `LIVE_CHAT_TIMEOUT_SECS` per test). Record the endpoint + model used
   with any verification run.
+- **Story-driven playthrough tests** — the story tier in `server/tests/`
+  runs scripted player turns through the full wired turn (recall → assembly
+  → GM narration with MCP tools → summary/scene-tracker pipeline → chronicle
+  → turn-end compaction) against a committed minimal content pack under
+  `server/tests/fixtures/` loaded by the existing game-pack loader with zero
+  loader changes. Every story ships in two modes: a scripted pin (canned
+  model turns, zero network, part of the default gate) and a live mirror
+  (gated on `ST_LLM_TEST_BASE_URL` under the same probe contract as above).
+  Hard assertions run on artifacts — tool-consultation traces, store/
+  chronicle invariants, named loop terminations — never on prose; narration
+  gets at most soft token checks. Story prompts present the situation
+  WITHOUT naming the tool being exercised: tool selection driven by narrative
+  pressure is the behavior under test (the single-call execution contract is
+  already pinned by the gated live-LLM suite). A scenario registry declares
+  implemented and placeholder story categories; placeholders must surface
+  visibly, never silently.
 - **Examples** — `server/examples/`, runnable via `cargo run -p
   serious-tavern --example <name>`: demonstrate how to use the modules
   from the outside. Keep them compiling (`cargo check -p serious-tavern
