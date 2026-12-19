@@ -168,8 +168,154 @@ fn sample_pack_mta_loads() {
     assert_eq!(cal.epochs[0].start_day, 0, "first epoch starts at day 0");
     assert_eq!(cal.festivals.len(), 5, "five festivals declared");
 
-    // events.json stays an empty shell until later tickets.
-    assert!(pack.events.is_empty(), "events must be empty");
+    // T5 state: events.json carries the four designed events (t5-spec §2),
+    // chronological file order, every ref resolving to declared pack ids.
+    assert_eq!(pack.events.len(), 4, "T5 pins four events");
+    let event_ids: Vec<&str> = pack.events.iter().map(|e| e.event_id.as_str()).collect();
+    assert_eq!(
+        event_ids,
+        [
+            "event.scheduled.seachange-omen",
+            "event.scheduled.consilium-moot",
+            "event.scheduled.cabal-session",
+            "event.scheduled.covenant-ritual",
+        ],
+        "event ids in chronological design order"
+    );
+    let anchors: Vec<&str> = pack
+        .events
+        .iter()
+        .map(|e| e.scope_anchor.as_str())
+        .collect();
+    assert_eq!(
+        anchors,
+        [
+            "scope.metro.boston",
+            "scope.locale.great-house",
+            "scope.locale.emerald-scroll",
+            "scope.locale.dormant-hallow",
+        ],
+        "event anchors resolve to T3 scope instances"
+    );
+    let days: Vec<i64> = pack
+        .events
+        .iter()
+        .map(|e| e.scheduled_date.day_number())
+        .collect();
+    assert_eq!(days, vec![171, 175, 178, 182], "scheduled days per §2.7");
+    // The window exists only on the moot, ordered around its target day.
+    assert!(pack.events[0].window_start.is_none() && pack.events[0].window_end.is_none());
+    assert_eq!(
+        pack.events[1].window_start.map(|d| d.day_number()),
+        Some(173)
+    );
+    assert_eq!(pack.events[1].window_end.map(|d| d.day_number()), Some(177));
+    assert!(pack.events[2].window_start.is_none() && pack.events[3].window_end.is_none());
+    // Flags + visibility vectors (t5-spec §2.1 matrix; the omen is the
+    // pack's only GM-hidden beat — this pin keeps it from silently flipping).
+    let vis: Vec<Visibility> = pack.events.iter().map(|e| e.visibility).collect();
+    assert_eq!(
+        vis,
+        [
+            Visibility::Gm,
+            Visibility::Player,
+            Visibility::Player,
+            Visibility::Player,
+        ],
+        "visibility vector: omen gm-hidden, rest player-facing"
+    );
+    assert_eq!(
+        pack.events
+            .iter()
+            .map(|e| e.player_agreed)
+            .collect::<Vec<_>>(),
+        vec![false, true, true, false]
+    );
+    assert_eq!(
+        pack.events.iter().map(|e| e.undecided).collect::<Vec<_>>(),
+        vec![true, false, false, true]
+    );
+    assert_eq!(
+        pack.events
+            .iter()
+            .map(|e| e.world_event)
+            .collect::<Vec<_>>(),
+        vec![true, true, false, false]
+    );
+    // Prereq graph (DAG; every target strictly earlier — §2.1).
+    assert!(pack.events[0].prereqs.is_empty());
+    assert_eq!(
+        pack.events[1]
+            .prereqs
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        ["event.scheduled.seachange-omen"]
+    );
+    assert_eq!(
+        pack.events[2]
+            .prereqs
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        ["event.scheduled.consilium-moot"]
+    );
+    assert_eq!(
+        pack.events[3]
+            .prereqs
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "event.scheduled.cabal-session",
+            "event.scheduled.consilium-moot",
+        ],
+        "multi-prereq list exercises the §3.6 condition list"
+    );
+    // Resource reqs honor the item.* convention with explicit qty (§2.0 item 4).
+    let reqs: Vec<(&str, Option<u32>)> = pack
+        .events
+        .iter()
+        .flat_map(|e| e.resource_reqs.iter())
+        .map(|r| (r.id.as_str(), r.qty))
+        .collect();
+    assert_eq!(
+        reqs,
+        vec![
+            ("item.catalog.grimoire", Some(1)),
+            ("item.catalog.rote-supernal-vision", Some(1)),
+            ("item.catalog.focused-item", Some(2)),
+            ("item.catalog.rote-control-light", Some(1)),
+        ],
+        "resource reqs resolve to T4 catalog items"
+    );
+    // Year-1 containment + the omen anchored to its festival, re-derived from
+    // the declared calendar structure (no trusted constants).
+    let (_, structure) = &pack.calendars[0];
+    let year_len = structure.year_length() as i64;
+    for e in &pack.events {
+        assert!(
+            (0..year_len).contains(&e.scheduled_date.day_number()),
+            "event {} scheduled inside year 1",
+            e.event_id
+        );
+    }
+    let fest = structure
+        .festivals
+        .iter()
+        .find(|f| f.name == "festival.seachange-remembrance")
+        .expect("seachange festival declared (T3 pin above)");
+    assert_eq!(
+        pack.events[0].scheduled_date,
+        serious_tavern::calendar::Ymd {
+            year: 1,
+            month: fest.month,
+            day: fest.day
+        }
+        .to_date(structure)
+        .expect("festival date composes"),
+        "omen lands on festival.seachange-remembrance"
+    );
 
     // T4 state: characters.json carries the fixed 12-entry roster
     // (t4-spec-A §2): the 5 PCs in the load-bearing order that the
