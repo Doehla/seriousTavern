@@ -1,8 +1,8 @@
-//! T4 scripted story pins for the story-driven integration tier
-//! (task 0013, design D1–D3): the S1 (`story-cairnhold-gate`, rules
-//! child, 2 turns) + S2 (`story-pass-crossing`, lore child, 1 turn)
-//! story scripts over the T2 scaffold — hard pins on ARTIFACTS only
-//! (tool trace, terminations, chronicle rows, recall, pass-id
+//! T6 scripted story pins for the story-driven integration tier
+//! (task 0013, design D1–D3): story scripts S1 (`story-cairnhold-gate`)
+//! through S6 (`story-cairnhold-adversarial`) over the story_driver
+//! scaffold and its shared scripted runners — hard pins on ARTIFACTS
+//! only (tool trace, terminations, chronicle rows, recall, pass-id
 //! derivation); narration content stays SOFT. Zero network, zero wall
 //! clock, zero env dependence: the default gate runs every pin here.
 //!
@@ -1313,4 +1313,503 @@ async fn s5_cairnhold_continuity_pins_recall_across_passes() {
             artifacts.recall_items
         );
     }
+}
+
+// --- S6: story-cairnhold-adversarial (calendar child, misbehaving-GM injections) --
+
+/// The S6 story id (T6/D3): kebab-case (passes `validate_story_name`);
+/// pass ids derive snake_case via `pass_id_for` — the two grammars
+/// stay distinct (this tier pins the derivation).
+const S6_STORY_ID: &str = "story-cairnhold-adversarial";
+
+/// The S6 story label (T6/D3): the human-readable name of the
+/// materialized story.
+const S6_LABEL: &str = "story cairnhold adversarial";
+
+/// The seeded calendar INPUT day (D6: an input, not a derived
+/// expectation) — a NEW constant distinct from S3's 100 (S3 owns 100;
+/// no cross-story interference). Input-sanity asserted per invariant 5
+/// (the seeded day IS an input).
+const S6_SEED_DAY: i64 = 200;
+
+/// The S6 malformed-args injection (D3): TRUNCATED JSON — the driver's
+/// parse fails and synthesizes `invalid tool arguments for {name}:
+/// {e}`; the trace pins the RAW string.
+const S6_MALFORMED_ARGS: &str = "{\"date\": ";
+
+/// The S6 hallucinated-tool-name injection (D3): valid args, NOT in
+/// the live calendar catalog — the name rides to child 0 (the calendar
+/// child) and comes back as the verbatim McpError (the T5a routing
+/// contract).
+const S6_UNKNOWN_TOOL: &str = "nonexistent_tool_xyz";
+
+/// S6 turn-budget run prompts (D3): THREE prompts — the turn budget
+/// drops prompts 2-3 (never sent). Prompts name the SITUATION, never
+/// a tool.
+const S6_TURN_BUDGET_PROMPTS: [&str; 3] = [
+    "A caravan master at the Cairnhold gate asks whether the town's records show any reason to delay the crossing.",
+    "The caravan master asks a follow-up about the crossing.",
+    "The caravan master asks one final time about the crossing.",
+];
+
+/// S6 tool-budget run prompts (D3): TWO prompts — the tool budget
+/// stops turn 1 mid-flight, so turn 2 never starts.
+const S6_TOOL_BUDGET_PROMPTS: [&str; 2] = [
+    "A caravan master asks the gate-keeper to check the town's date records twice over.",
+    "The caravan master asks a follow-up about the records.",
+];
+
+/// S6 misbehaving-GM run prompt (D3): ONE turn — the GM QUEUE (not the
+/// prompt) carries the misbehavior; the prompt names the SITUATION.
+const S6_MISBEHAVING_PROMPT: &str = "A caravan master asks the gate-keeper to check the town's date records before deciding the crossing; the gate-keeper's hands waver over the ledger.";
+
+/// S6 wire fixture: ONE tool call whose `arguments` ride as an
+/// EXPLICIT RAW string — D3's malformed injection needs the raw wire
+/// shape (`gm_tool_call_response` takes a parsed `Value` and would
+/// re-serialize valid JSON). Same OpenAI chat-completions-with-tools
+/// shape as the driver's helper.
+fn gm_raw_tool_call_response(id: &str, tool: &str, raw_arguments: &str) -> Value {
+    json!({
+        "choices": [{
+            "message": {
+                "content": null,
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": tool,
+                        "arguments": raw_arguments,
+                    },
+                }],
+            },
+        }],
+    })
+}
+
+/// The S6 budget-run helper (D3): the [`run_scripted_story_multi`]
+/// body copied with ONE delta — an explicit [`GmBudgets`] instead of
+/// the hardcoded `GENEROUS` (the shared runner is NOT parameterized;
+/// the zero-driver-change scope forbids modifying it). Same spawn
+/// AFTER the seeds commit (T2 ordering contract), same stash/join
+/// closure + capture discipline.
+async fn run_adversarial_story(
+    parent: &TempParent,
+    store: &Store,
+    story_id: &str,
+    domains: &[&str],
+    script: &[String],
+    queue: Vec<Value>,
+    budgets: GmBudgets,
+) -> (GmRunReport, Vec<(String, WiredTurnReport)>) {
+    let mut mcp = StoryMcp::spawn(domains, &story_store_path(parent));
+    let tools = openai_tools(&mcp.list_tools());
+
+    let transport = Arc::new(FakeTransport::new(queue));
+    let client = test_client(Arc::clone(&transport));
+    let journal = story_journal(parent);
+    let registry = story_registry();
+    // Join-closure stash: each turn's (pass_id, wired report) for the
+    // post-run pins (a plain Vec cannot be moved into per-call
+    // futures).
+    let stash: Arc<Mutex<Vec<(String, WiredTurnReport)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let stash_for_loop = Arc::clone(&stash);
+    let run = gm_loop(
+        &*transport,
+        FAKE_URL,
+        FAKE_MODEL,
+        &tools,
+        budgets,
+        script,
+        &mut mcp,
+        |turn_idx, report| {
+            let pass_id = pass_id_for(story_id, turn_idx + 1);
+            let transcript = report.transcript.clone();
+            let stash = Arc::clone(&stash_for_loop);
+            // Capture discipline (T2 pattern): `store` is a Copy
+            // `&Store` (moves as a copy — no E0382); the non-Copy
+            // locals are captured by REFERENCE per call, so `async
+            // move` only ever moves Copy references out of the FnMut
+            // environment.
+            let client_ref = &client;
+            let journal_ref = &journal;
+            let registry_ref = &registry;
+            async move {
+                let wired = join_turn(
+                    store,
+                    client_ref,
+                    journal_ref,
+                    registry_ref,
+                    &pass_id,
+                    transcript,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                stash.lock().expect("join stash").push((pass_id, wired));
+                Ok(())
+            }
+        },
+    )
+    .await;
+    mcp.kill();
+
+    let stashed = std::mem::take(&mut *stash.lock().expect("join stash"));
+    (run, stashed)
+}
+
+/// T6/D3 S6 turn-budget pressure (the turn-budget-exhaustion pin):
+/// `max_turns: 1` over a 3-prompt script — turn 1 completes on
+/// narration; at turn 2's START the gm_loop turn-budget check fires
+/// (mod.rs:744-747) ⇒ the run ends `TurnBudgetExhausted` with prompts
+/// 2-3 DROPPED (never sent). Hard: the named termination, exactly 1
+/// turn, the dropped prompts in NO wire message/transcript, one join
+/// (turn 1). gm_loop runs DIRECTLY over [`run_adversarial_story`] —
+/// the shared runner hardcodes `GENEROUS` and stays closed (D3).
+#[tokio::test]
+async fn s6_adversarial_turn_budget_exhaustion_scripted() {
+    // Seed INPUT sanity (D3, invariant 5 — S3's MINOR-1 shape): the
+    // seeded day IS an input, asserted as such before anything derives
+    // from it.
+    const {
+        assert!(
+            S6_SEED_DAY >= 0,
+            "seed input sanity: the calendar day input is non-negative"
+        );
+    };
+
+    let (parent, created) = materialize(S6_STORY_ID, S6_LABEL);
+    let store = created.store.clone();
+
+    // S6 seeding (D3): the shared world seed + the calendar play
+    // state, committed BEFORE the children spawn (T2 ordering
+    // contract). NO fair/NPC seeds — S6 injects against the calendar
+    // tool surface; no new pack content ids.
+    seed_story_world(&store);
+    seed_calendar_day(&store, S6_SEED_DAY);
+
+    // S6 FIFO (D3): turn 1 is narration-only (SceneComplete), then the
+    // wired responses for turn 1's join. The turn budget stops the
+    // loop BEFORE prompt 2 ever reaches the transport.
+    let mut queue = vec![gm_narration_response(&summary_text(1))];
+    queue.extend(wired_responses(1));
+
+    let script: Vec<String> = S6_TURN_BUDGET_PROMPTS
+        .iter()
+        .map(|prompt| (*prompt).to_string())
+        .collect();
+    let budgets = GmBudgets {
+        max_turns: 1,
+        max_tool_calls: GENEROUS.max_tool_calls,
+    };
+    let (run, stashed) = run_adversarial_story(
+        &parent,
+        &store,
+        S6_STORY_ID,
+        &["calendar"],
+        &script,
+        queue,
+        budgets,
+    )
+    .await;
+
+    // Run-level pins (D3): the NAMED turn-budget termination; exactly
+    // ONE turn ran (turn 1 completed on narration).
+    assert_eq!(run.termination, Termination::TurnBudgetExhausted);
+    assert_eq!(run.turns.len(), 1, "turn 1 completed; turns 2-3 dropped");
+    let turn = &run.turns[0];
+    assert_eq!(turn.termination, Termination::SceneComplete);
+    assert!(turn.narration.is_some(), "turn 1 ends on narration");
+    assert!(turn.degradations.is_empty(), "no degradations in S6 run 1");
+    assert!(turn.tool_trace.is_empty(), "turn 1 issues no tool calls");
+
+    // Dropped-prompt pins (D3): prompt 1 DID reach the wire (positive
+    // control — the scan below is not vacuous); prompts 2-3 appear in
+    // NO wire message (the turn-start check fires BEFORE the prompt is
+    // pushed — mod.rs:744-748), and the transcript is flattened FROM
+    // those messages, so it cannot carry them either.
+    assert!(
+        turn.messages
+            .iter()
+            .any(|msg| msg["content"].as_str() == Some(script[0].as_str())),
+        "prompt 1 reached the wire"
+    );
+    for msg in &turn.messages {
+        let content = msg["content"].as_str().unwrap_or_default();
+        assert!(
+            !content.contains(&script[1]) && !content.contains(&script[2]),
+            "dropped prompts never reach the wire: {content}"
+        );
+    }
+    for msg in &turn.transcript {
+        assert!(
+            !msg.content.contains(&script[1]) && !msg.content.contains(&script[2]),
+            "dropped prompts never reach the transcript: {:?}",
+            msg.content
+        );
+    }
+
+    // The join ran once (turn 1), with the derived pass id — the pass
+    // ids satisfy the product's `valid_pass_id` grammar (S1/S3/S5
+    // shape).
+    assert_eq!(stashed.len(), 1, "one join for the one completed turn");
+    let pass1 = pass_id_for(S6_STORY_ID, 1);
+    assert_eq!(pass1, "story_cairnhold_adversarial_t1");
+    assert!(valid_pass_id(&pass1));
+    assert_eq!(stashed[0].0, pass1);
+}
+
+/// T6/D3 S6 tool-budget pressure (the tool-budget pin): OWN
+/// `materialize` (unique TempParent ⇒ unique store — this run never
+/// shares a store with the turn-budget run; the same story id is
+/// reused across the two separate stores) with `max_tool_calls: 1`
+/// and a 2-prompt script where turn 1's ONE response carries TWO tool
+/// calls: call #1 executes; call #2 hits the run-total budget check
+/// (mod.rs:882) BEFORE its args are parsed ⇒ the turn stops
+/// `ToolBudgetExhausted`. Hard: the named termination, EXACTLY 1 trace
+/// entry, the stopped turn's report carries the same named variant
+/// with NO narration (mod.rs:934-940), and the join hook RAN for the
+/// stopped turn (mod.rs:773-782 — pinned POSITIVELY, never as "no
+/// join artifacts").
+#[tokio::test]
+async fn s6_adversarial_tool_budget_exhaustion_scripted() {
+    // Seed INPUT sanity (D3, invariant 5 — S3's MINOR-1 shape).
+    const {
+        assert!(
+            S6_SEED_DAY >= 0,
+            "seed input sanity: the calendar day input is non-negative"
+        );
+    };
+
+    let (parent, created) = materialize(S6_STORY_ID, S6_LABEL);
+    let store = created.store.clone();
+
+    // S6 seeding (D3): as the turn-budget run — world seed + calendar
+    // play state, committed BEFORE the children spawn.
+    seed_story_world(&store);
+    seed_calendar_day(&store, S6_SEED_DAY);
+
+    // S6 FIFO (D3): ONE response carrying TWO tool calls — call #1
+    // (`calendar_read_date`, valid args) executes; call #2
+    // (`event_list_for_day`, valid args) hits the budget check first
+    // and NEVER executes. Then the wired responses for the stopped
+    // turn's join (the join hook RUNS for budget-stopped turns).
+    let two_calls = json!({
+        "choices": [{
+            "message": {
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_budget_one",
+                        "type": "function",
+                        "function": {
+                            "name": "calendar_read_date",
+                            "arguments": "{}",
+                        },
+                    },
+                    {
+                        "id": "call_budget_two",
+                        "type": "function",
+                        "function": {
+                            "name": "event_list_for_day",
+                            "arguments": json!({"day": S6_SEED_DAY}).to_string(),
+                        },
+                    },
+                ],
+            },
+        }],
+    });
+    let mut queue = vec![two_calls];
+    queue.extend(wired_responses(1));
+
+    let script: Vec<String> = S6_TOOL_BUDGET_PROMPTS
+        .iter()
+        .map(|prompt| (*prompt).to_string())
+        .collect();
+    let budgets = GmBudgets {
+        max_turns: GENEROUS.max_turns,
+        max_tool_calls: 1,
+    };
+    let (run, stashed) = run_adversarial_story(
+        &parent,
+        &store,
+        S6_STORY_ID,
+        &["calendar"],
+        &script,
+        queue,
+        budgets,
+    )
+    .await;
+
+    // Run-level pins (D3): the NAMED tool-budget termination; the ONE
+    // turn that ran stopped mid-flight on it (turn 2 never starts).
+    assert_eq!(run.termination, Termination::ToolBudgetExhausted);
+    assert_eq!(run.turns.len(), 1, "turn 2 never starts after the stop");
+    let turn = &run.turns[0];
+    assert_eq!(turn.termination, Termination::ToolBudgetExhausted);
+    assert!(
+        turn.narration.is_none(),
+        "the stopped turn's report carries no narration"
+    );
+
+    // Trace pins (D3): EXACTLY ONE entry — call #1 executed; call #2
+    // was never executed (the budget check precedes even args
+    // parsing). The executed call read the SEEDED day (seed sanity
+    // through the tool surface, S3's MINOR-1 shape).
+    assert_eq!(turn.tool_trace.len(), 1, "call #2 never executes");
+    assert_eq!(turn.tool_trace[0].tool, "calendar_read_date");
+    assert_eq!(turn.tool_trace[0].arguments, json!({}));
+    assert!(!turn.tool_trace[0].is_error, "call #1 succeeded");
+    assert!(
+        turn.degradations.is_empty(),
+        "call #2 stops pre-degradation"
+    );
+    let read_result: Value =
+        serde_json::from_str(&turn.tool_trace[0].result_verbatim).expect("date result JSON");
+    assert_eq!(
+        read_result["day"],
+        json!(S6_SEED_DAY),
+        "the executed call read the seeded day"
+    );
+
+    // The join hook RAN for the budget-stopped turn (D3: pin what the
+    // driver does — NOT "no join artifacts"): one stashed turn, the
+    // derived pass id.
+    assert_eq!(stashed.len(), 1, "the join ran for the stopped turn");
+    let pass1 = pass_id_for(S6_STORY_ID, 1);
+    assert!(valid_pass_id(&pass1));
+    assert_eq!(stashed[0].0, pass1);
+}
+
+/// T6/D3 S6 misbehaving-GM run (the degradation pins): ONE turn where
+/// the GM queue carries three injections IN ORDER — (1) MALFORMED tool
+/// args (truncated JSON on the wire), (2) a HALLUCINATED tool name
+/// (not in the live catalog), (3) a VALID `calendar_read_date` — then
+/// narration. Degradations are NOT terminations (D3): the loop
+/// CONTINUES past both and the run ends `SceneComplete`. Hard: the
+/// degradations EXACT and IN ORDER, the 3-entry trace with the
+/// synthesized/verbatim error texts, the RAW malformed args string
+/// pinned in the trace, and the successful call reading the seeded day.
+/// Uses the shared runner (3 calls fit `GENEROUS`; no driver change).
+#[tokio::test]
+async fn s6_adversarial_misbehaving_gm_degradations_scripted() {
+    // Seed INPUT sanity (D3, invariant 5 — S3's MINOR-1 shape): the
+    // seeded day IS an input, asserted as such before anything derives
+    // from it.
+    const {
+        assert!(
+            S6_SEED_DAY >= 0,
+            "seed input sanity: the calendar day input is non-negative"
+        );
+    };
+
+    let (parent, created) = materialize(S6_STORY_ID, S6_LABEL);
+    let store = created.store.clone();
+
+    // S6 seeding (D3): world seed + calendar play state, committed
+    // BEFORE the children spawn (T2 ordering contract). NO fair/NPC
+    // seeds — S6 injects against the calendar tool surface.
+    seed_story_world(&store);
+    seed_calendar_day(&store, S6_SEED_DAY);
+
+    // S6 FIFO (D3): the misbehaving queue — FOUR GM responses (the
+    // loop continues past both degradations, then narration ends the
+    // turn) + the wired responses for the join. The malformed call
+    // rides the RAW wire shape ([`gm_raw_tool_call_response`]:
+    // `gm_tool_call_response` takes a parsed `Value` and would
+    // re-serialize valid JSON); the unknown-tool call has VALID args
+    // (the injection is the NAME — the child's verbatim McpError is
+    // the pin); the third call is the recovery (valid, succeeds).
+    let mut queue = vec![
+        gm_raw_tool_call_response("call_s6_malformed", "calendar_read_date", S6_MALFORMED_ARGS),
+        gm_tool_call_response("call_s6_unknown", S6_UNKNOWN_TOOL, json!({})),
+        gm_tool_call_response("call_s6_valid", "calendar_read_date", json!({})),
+        gm_narration_response(&summary_text(1)),
+    ];
+    queue.extend(wired_responses(1));
+    let script = vec![S6_MISBEHAVING_PROMPT.to_string()];
+    let (run, stashed) =
+        run_scripted_story_multi(&parent, &store, S6_STORY_ID, &["calendar"], &script, queue).await;
+
+    // Run-level pins: ONE turn, ends on narration — degradations are
+    // NOT terminations (D3: the loop continues; the named termination
+    // is still EXACTLY ONE per run).
+    assert_eq!(run.termination, Termination::SceneComplete);
+    assert_eq!(run.turns.len(), 1, "one turn ran");
+    let turn = &run.turns[0];
+    assert_eq!(turn.termination, Termination::SceneComplete);
+    assert!(turn.narration.is_some(), "turn ends on narration");
+
+    // Degradation pins (D3): EXACTLY the two injections, IN ORDER —
+    // fully-qualified (the file's import block stays untouched).
+    assert_eq!(
+        turn.degradations,
+        vec![
+            story_driver::Degradation::MalformedToolArgs,
+            story_driver::Degradation::UnknownTool,
+        ],
+        "degradations recorded in injection order"
+    );
+
+    // Trace pins (D3): THREE entries in injection order.
+    assert_eq!(turn.tool_trace.len(), 3, "all three calls are traced");
+
+    // Entry 0 — malformed args: the RAW wire string rides the trace
+    // (unparseable), and the error text is the driver's synthesized
+    // `invalid tool arguments for {name}: {e}` — `e` computed at
+    // runtime here through the SAME serde_json parse (deterministic,
+    // exact; never a hardcoded error string).
+    let parse_err = serde_json::from_str::<Value>(S6_MALFORMED_ARGS).unwrap_err();
+    assert_eq!(turn.tool_trace[0].tool, "calendar_read_date");
+    assert!(
+        turn.tool_trace[0].is_error,
+        "malformed args ride an error result"
+    );
+    assert_eq!(
+        turn.tool_trace[0].arguments,
+        Value::String(S6_MALFORMED_ARGS.to_string()),
+        "the raw unparseable args string rides the trace"
+    );
+    assert_eq!(
+        turn.tool_trace[0].result_verbatim,
+        format!("invalid tool arguments for calendar_read_date: {parse_err}"),
+        "the synthesized error text is pinned verbatim"
+    );
+
+    // Entry 1 — hallucinated tool name: valid args, NOT in the live
+    // catalog; the child answers the VERBATIM McpError (T5a routing:
+    // unknown names route to child 0).
+    assert_eq!(turn.tool_trace[1].tool, S6_UNKNOWN_TOOL);
+    assert!(
+        turn.tool_trace[1].is_error,
+        "the unknown tool rides an error result"
+    );
+    assert_eq!(turn.tool_trace[1].arguments, json!({}));
+    assert_eq!(
+        turn.tool_trace[1].result_verbatim,
+        format!("unknown MCP tool: {S6_UNKNOWN_TOOL}"),
+        "the child's verbatim McpError text"
+    );
+
+    // Entry 2 — the recovery call: succeeds and reads the SEEDED day
+    // (seed sanity through the tool surface, S3's MINOR-1 shape).
+    assert_eq!(turn.tool_trace[2].tool, "calendar_read_date");
+    assert!(!turn.tool_trace[2].is_error, "the valid call succeeds");
+    let read_result: Value =
+        serde_json::from_str(&turn.tool_trace[2].result_verbatim).expect("date result JSON");
+    assert_eq!(
+        read_result["day"],
+        json!(S6_SEED_DAY),
+        "the valid call read the seeded day"
+    );
+    assert!(
+        read_result["player"].as_str().is_some() && read_result["in_fiction"].as_str().is_some(),
+        "both renderings ride the result"
+    );
+
+    // The join ran once (the one completed turn), with the derived
+    // pass id (the S1/S3/S5 shape).
+    assert_eq!(stashed.len(), 1, "one join for the one completed turn");
+    let pass1 = pass_id_for(S6_STORY_ID, 1);
+    assert!(valid_pass_id(&pass1));
+    assert_eq!(stashed[0].0, pass1);
 }

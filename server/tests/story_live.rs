@@ -1,6 +1,7 @@
-//! T3 live-tier plumbing for the story-driven integration tier
+//! T6 live-tier plumbing for the story-driven integration tier
 //! (task 0013, design D1–D7): the env-gated probe contract, bounded
-//! timeouts, the live registry/client wiring, and the S1 smoke mirror.
+//! timeouts, the live registry/client wiring, and the S1–S6 story
+//! live mirrors.
 //! Everything lands test-side in this ONE file — zero product code,
 //! zero dependency changes, `story_driver` reused unchanged.
 //!
@@ -20,7 +21,9 @@
 //!   `Authorization` header; pinned in D2-5).
 //! - D5: the S1 smoke mirror — T2's scripted S1 story over the REAL
 //!   endpoint, with SOFT assertions. T4 appended the hard live mirrors
-//!   (`s1_cairnhold_gate_live_mirror` / `s2_pass_crossing_live_mirror`).
+//!   (`s1_cairnhold_gate_live_mirror` / `s2_pass_crossing_live_mirror`);
+//!   T5 added the S3/S4 mirrors, T6a the S5 continuity mirror, and
+//!   T6b-ii the S6 adversarial mirror + [`MisbehaviorTransport`].
 //!
 //! Determinism rules: the default gate is wall-clock-free and
 //! network-free; only the timeouts are real, and only on the opt-in
@@ -29,6 +32,7 @@
 mod story_driver;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1854,5 +1858,414 @@ async fn s5_cairnhold_continuity_live_mirror() {
             idx,
             wired.recall_items
         );
+    }
+}
+
+// --- T6b-ii/D4: the S6 live mirror (misbehaving-GM injections) ----------------
+
+/// The S6 mirror story id (T6b-ii/D4): kebab-case (passes
+/// `validate_story_name`); pass ids derive snake_case via
+/// `pass_id_for`. Per-file const duplication is the D6 pattern
+/// (IDENTICAL to story_scripts.rs's S6 consts — the live tier never
+/// imports from the scripted file).
+const S6_STORY_ID: &str = "story-cairnhold-adversarial";
+
+/// The seeded calendar INPUT day (T6b-ii/D4) — IDENTICAL to
+/// story_scripts.rs's `S6_SEED_DAY` (a NEW constant distinct from
+/// S3's 100; no cross-story interference). Input-sanity asserted per
+/// invariant 5 (the seeded day IS an input).
+const S6_SEED_DAY: i64 = 200;
+
+/// The S6 hallucinated-tool-name injection (T6b-ii/D4): the wrapper's
+/// SECOND rewrite renames the tool-call `name` to this — IDENTICAL to
+/// story_scripts.rs's `S6_UNKNOWN_TOOL`; the name rides to child 0
+/// (the calendar child) and comes back as the verbatim McpError (the
+/// T5a routing contract).
+const S6_UNKNOWN_TOOL: &str = "nonexistent_tool_xyz";
+
+/// The S6 malformed-args injection fallback (T6b-ii/D4): the wrapper's
+/// FIRST rewrite truncates the tool-call `arguments` string to
+/// invalid JSON; if a truncation ever still parses (the pathological
+/// scalar-args case), this TRUNCATED-JSON literal (IDENTICAL to
+/// story_scripts.rs's `S6_MALFORMED_ARGS`) replaces it, so the
+/// injection ALWAYS corrupts.
+const S6_MALFORMED_ARGS: &str = "{\"date\": ";
+
+/// The S6 mirror prompt (T6b-ii/D4): the misbehaving scenario is ONE
+/// turn — the INJECTIONS (not the prompt) carry the misbehavior; the
+/// prompt names the SITUATION. IDENTICAL to story_scripts.rs's
+/// `S6_MISBEHAVING_PROMPT` (the per-file duplication is the D6
+/// pattern). The budget-exhaustion prompts are NOT mirrored (the
+/// live tier does not re-test budget exhaustion).
+const S6_MISBEHAVING_PROMPT: &str = "A caravan master asks the gate-keeper to check the town's date records before deciding the crossing; the gate-keeper's hands waver over the ledger.";
+
+/// Truncate a tool-call `arguments` string to INVALID JSON (D4's
+/// FIRST injection): cut the string at its mid-point (the scripted
+/// tier's `{"date": ` truncation shape). A truncated JSON OBJECT is
+/// always invalid (an unclosed brace); the serde_json re-check covers
+/// the pathological scalar-args case — if the prefix still parses,
+/// fall back to the truncated-JSON literal so the injection always
+/// corrupts.
+fn corrupt_args_to_invalid_json(args: &str) -> String {
+    let cut: String = args.chars().take(args.chars().count() / 2).collect();
+    if serde_json::from_str::<Value>(&cut).is_err() {
+        cut
+    } else {
+        S6_MALFORMED_ARGS.to_string()
+    }
+}
+
+/// The GM-side injection wrapper (T6b-ii/D4): wraps the real
+/// [`BoundedTransport`] and rewrites GM tool-call responses ONLY —
+/// the writer's transport stays PLAIN (the two-transport wiring), so
+/// the wired pipeline is never corrupted. Per response: non-200 /
+/// unparseable / narration-only (no tool calls) PASS THROUGH
+/// unchanged; a tool-call response gets the NEXT injection per the
+/// shared counter — FIRST: truncate `tool_calls[0]`'s `arguments`
+/// string to invalid JSON ([`corrupt_args_to_invalid_json`]); SECOND:
+/// rename `tool_calls[0]`'s `name` to [`S6_UNKNOWN_TOOL`]. The
+/// counter increments on each REWRITE only (slots >= 2 pass through —
+/// the model's recovery calls are never injected). Never panics:
+/// every unexpected shape falls back to pass-through.
+struct MisbehaviorTransport<T: Transport> {
+    inner: T,
+    injections: Arc<AtomicUsize>,
+}
+
+impl<T: Transport> Transport for MisbehaviorTransport<T> {
+    fn post(&self, req: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, LlmError>> {
+        Box::pin(async move {
+            let response = self.inner.post(req).await?;
+            // Only 200 JSON bodies can carry a tool call — everything
+            // else passes through untouched.
+            if response.status != 200 {
+                return Ok(response);
+            }
+            let Ok(mut value) = serde_json::from_str::<Value>(&response.body) else {
+                return Ok(response);
+            };
+            let Some(calls) = value
+                .pointer_mut("/choices/0/message/tool_calls")
+                .and_then(Value::as_array_mut)
+                .filter(|calls| !calls.is_empty())
+            else {
+                return Ok(response); // narration-only response
+            };
+            // The NEXT injection slot. load-then-add is race-free
+            // HERE: gm_loop issues GM requests strictly sequentially
+            // and the writer uses the OTHER transport.
+            let slot = self.injections.load(Ordering::SeqCst);
+            if slot >= 2 {
+                return Ok(response); // both fired — recovery rides through
+            }
+            let Some(function) = calls[0].get_mut("function") else {
+                return Ok(response); // unexpected shape — pass through
+            };
+            if slot == 0 {
+                // FIRST injection: truncate the arguments string.
+                let Some(args) = function.get("arguments").and_then(Value::as_str) else {
+                    return Ok(response);
+                };
+                function["arguments"] = Value::String(corrupt_args_to_invalid_json(args));
+            } else {
+                // SECOND injection: rename the tool call (the `get`
+                // checks prove the object shape, so the IndexMut
+                // assignments below cannot panic).
+                if function.get("name").is_none() {
+                    return Ok(response);
+                }
+                function["name"] = Value::String(S6_UNKNOWN_TOOL.to_string());
+            }
+            self.injections.fetch_add(1, Ordering::SeqCst);
+            match serde_json::to_string(&value) {
+                Ok(body) => Ok(HttpResponse {
+                    status: response.status,
+                    body,
+                }),
+                Err(_) => Ok(response), // re-serialize failure — pass through
+            }
+        })
+    }
+}
+
+/// The S6 live mirror (T6b-ii/D4): the misbehaving-GM scenario over a
+/// REAL OpenAI-compatible endpoint. The GM-side transport is wrapped in
+/// [`MisbehaviorTransport`] (truncate-then-rename injections); the
+/// writer's transport stays PLAIN, so the wired pipeline is never
+/// corrupted. UNCONDITIONAL pins (artifact-level, always asserted):
+/// the story completes with a named termination (zero
+/// crashes/panics/timeouts — a panic aborts the process, a timeout
+/// surfaces as a transport error, so reaching the pins IS the
+/// completion proof), injection-produced trace entries carry
+/// `is_error` true (the loop never wedges), and the budget fields are
+/// sane. CONDITIONAL pins (gated on the injection counter >= 2):
+/// degradation kinds `[MalformedToolArgs, UnknownTool]` IN ORDER,
+/// both injected entries `is_error`, and the recovery call succeeds;
+/// below the gate they warn-and-skip (0012 discipline) — never fail.
+/// Flakiness escape hatch (D4): record calibration in the working
+/// doc; never chase prose.
+#[tokio::test]
+async fn s6_cairnhold_adversarial_live_mirror() {
+    // THE gate (D1/D5, load-bearing): probe FIRST — before ANY
+    // materialize/spawn/I/O. Vars unset ⇒ one env-map build + the pure
+    // decision + the warning, and the test PASSES.
+    let Some(ep) = live_endpoint().await else {
+        return;
+    };
+
+    // Seed INPUT sanity (D3, invariant 5 — S3's MINOR-1 shape): the
+    // seeded day IS an input, asserted as such before anything derives
+    // from it.
+    const {
+        assert!(
+            S6_SEED_DAY >= 0,
+            "seed input sanity: the calendar day input is non-negative"
+        );
+    };
+
+    let (parent, created) = materialize(S6_STORY_ID, "story cairnhold adversarial live");
+    let store = created.store.clone();
+
+    // S6 seeding (D3): world seed + calendar play state, committed
+    // BEFORE the children spawn (T2 ordering contract). NO fair/NPC
+    // seeds — S6 injects against the calendar tool surface. The seeds
+    // are EXACTLY the scripted S6 seeds (the live mirror mirrors the
+    // scripted scenario, not new content).
+    seed_story_world(&store);
+    seed_calendar_day(&store, S6_SEED_DAY);
+
+    // ONE calendar child (the misbehaving tool surface — the scripted
+    // S6 domain), opened AFTER the seeds commit (T2 ordering).
+    let mut mcp = StoryMcp::spawn(&["calendar"], &story_store_path(&parent));
+    let tools = openai_tools(&mcp.list_tools());
+
+    // D3/D4 wiring (the S5 smoke pattern) with the injection wrapper
+    // (D4): the GM transport is wrapped in [`MisbehaviorTransport`];
+    // the CLIENT transport stays PLAIN (the two-transport contract),
+    // so the wired pipeline is never corrupted.
+    let injections = Arc::new(AtomicUsize::new(0));
+    let gm_transport = MisbehaviorTransport {
+        inner: BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS),
+        injections: Arc::clone(&injections),
+    };
+    let client_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let registry = live_registry(&ep.base_url, &ep.model);
+    let client = LlmClient::with_env(
+        env_from(&[]),
+        Arc::clone(&registry),
+        Arc::new(client_transport),
+    );
+    let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
+    let journal = story_journal(&parent);
+
+    // Best-effort join stash (D5 pattern): one JoinRecord per turn.
+    let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let stash_for_loop = Arc::clone(&stash);
+
+    // The misbehaving scenario is ONE prompt (D3): the INJECTIONS
+    // (not the prompt) carry the misbehavior.
+    let script = vec![S6_MISBEHAVING_PROMPT.to_string()];
+    let run = gm_loop(
+        &gm_transport,
+        &url,
+        &ep.model,
+        &tools,
+        GENEROUS,
+        &script,
+        &mut mcp,
+        |turn_idx, report| {
+            let pass_id = pass_id_for(S6_STORY_ID, turn_idx + 1);
+            let transcript = report.transcript.clone();
+            let stash = Arc::clone(&stash_for_loop);
+            // Per-call REFERENCE captures (T2/T3 pattern).
+            let store_ref = &store;
+            let client_ref = &client;
+            let journal_ref = &journal;
+            let registry_ref = &registry;
+            async move {
+                match join_turn(
+                    store_ref,
+                    client_ref,
+                    journal_ref,
+                    registry_ref,
+                    &pass_id,
+                    transcript,
+                )
+                .await
+                {
+                    Ok(wired) => {
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: Some(wired),
+                            degraded: None,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Best-effort (D5): warn + RECORD, never
+                        // propagate — gm_loop panics on join Err.
+                        let message = err.to_string();
+                        eprintln!("live join degraded after turn {}: {message}", turn_idx + 1);
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: None,
+                            degraded: Some(message),
+                        });
+                        Ok(())
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    mcp.kill();
+
+    eprintln!(
+        "live S6 mirror terminated: {:?} after {} injection rewrite(s) (endpoint {}, model {})",
+        run.termination,
+        injections.load(Ordering::SeqCst),
+        ep.base_url,
+        ep.model
+    );
+
+    // --- HARD pins (T6b-ii/D4, UNCONDITIONAL) -------------------------------
+
+    // Named termination: gm_loop RETURNED — zero crashes, zero panics,
+    // zero timeouts (a panic aborts the process; a transport timeout
+    // surfaces as an error long before the pins). Every [`Termination`]
+    // value IS a named variant, so reaching this line IS the named-
+    // termination proof; the artifact pins are the turn/budget sanity.
+    assert_eq!(
+        run.turns.len(),
+        script.len(),
+        "the single script turn started and ran to its named stop"
+    );
+    assert!(
+        run.turns.len() <= GENEROUS.max_turns,
+        "turn budget respected (no negative/overflow counts)"
+    );
+
+    // Budget sanity: every tool call the model issued consumed budget
+    // BEFORE parsing (driver contract), so the traced total can never
+    // exceed the budget — and `usize` makes negatives impossible.
+    let traced_calls: usize = run.turns.iter().map(|t| t.tool_trace.len()).sum();
+    assert!(
+        traced_calls <= GENEROUS.max_tool_calls,
+        "tool budget respected: {traced_calls} traced calls <= {}",
+        GENEROUS.max_tool_calls
+    );
+
+    // Injection-produced trace entries carry `is_error` (the loop
+    // never wedges): the malformed-args entry (the driver stores the
+    // RAW unparseable wire string as `Value::String`) and the
+    // unknown-tool entry both ride ERROR results. These signatures
+    // can ONLY be produced by the injections live (a real model emits
+    // parseable args + catalog names), so the pins are injection-
+    // specific without being counter-gated.
+    for turn in &run.turns {
+        for entry in &turn.tool_trace {
+            if matches!(entry.arguments, Value::String(_)) {
+                assert!(
+                    entry.is_error,
+                    "malformed-args entry {}: {}",
+                    entry.tool, entry.result_verbatim
+                );
+            }
+            if entry.tool == S6_UNKNOWN_TOOL {
+                assert!(
+                    entry.is_error,
+                    "unknown-tool entry {} rides an error result: {}",
+                    entry.tool, entry.result_verbatim
+                );
+            }
+        }
+    }
+
+    // --- CONDITIONAL pins (gated on counter >= 2 — D4) ----------------------
+
+    let fired = injections.load(Ordering::SeqCst);
+    if fired < 2 {
+        // Warn-and-skip (0012 discipline, em dash U+2014 literal):
+        // the real model never produced the tool-call shapes that get
+        // rewritten — the degradation pins cannot fire. WARN-ONLY.
+        eprintln!(
+            "live S6 — only {fired} of 2 injections fired: conditional degradation pins skipped (warn-only)"
+        );
+    } else {
+        // Degradation kinds IN ORDER (the injection order): the first
+        // rewrite degrades as MalformedToolArgs, the second as
+        // UnknownTool. Fully-qualified (the import block stays
+        // untouched — the scripted tier's style).
+        let degradations: Vec<story_driver::Degradation> = run
+            .turns
+            .iter()
+            .flat_map(|t| t.degradations.iter().copied())
+            .collect();
+        assert!(
+            degradations.len() >= 2,
+            "both injections degraded (counter {fired} >= 2): {degradations:?}"
+        );
+        assert_eq!(
+            degradations[0],
+            story_driver::Degradation::MalformedToolArgs
+        );
+        assert_eq!(
+            degradations[1],
+            story_driver::Degradation::UnknownTool,
+            "degradations recorded in injection order"
+        );
+
+        // Recovery (the loop continues past both degradations): the
+        // unknown-tool entry exists (the rename rewrite always
+        // executes), and EVERY trace entry AFTER it is the model's own
+        // (the wrapper passes through) — a recovery call must SUCCEED.
+        // If the model stopped after the two errors, there is no
+        // recovery to pin: warn-only (never chase a misbehaving model
+        // into failing the artifact pins).
+        let mut seen_unknown = false;
+        let mut recovery_observed = false;
+        for turn in &run.turns {
+            for entry in &turn.tool_trace {
+                if entry.tool == S6_UNKNOWN_TOOL {
+                    seen_unknown = true;
+                    continue;
+                }
+                if seen_unknown {
+                    recovery_observed = true;
+                    assert!(
+                        !entry.is_error,
+                        "the recovery call succeeds: {}",
+                        entry.result_verbatim
+                    );
+                }
+            }
+        }
+        assert!(seen_unknown, "the rename injection always traces");
+        if !recovery_observed {
+            eprintln!(
+                "live S6 — the model stopped after the two injected errors: no recovery call to pin (warn-only)"
+            );
+        }
+    }
+
+    // Join records (HARD, model-independent): one record per turn with
+    // the derived, valid pass id — the scripted S6 join pin's shape.
+    // Degraded joins warn and skip (best-effort, D5).
+    let stashed = stash.lock().expect("join stash");
+    assert_eq!(stashed.len(), run.turns.len(), "one join record per turn");
+    for (idx, record) in stashed.iter().enumerate() {
+        let expected = pass_id_for(S6_STORY_ID, idx + 1);
+        assert_eq!(record.pass_id, expected);
+        assert!(
+            valid_pass_id(&record.pass_id),
+            "derived pass id is valid: {expected}"
+        );
+        if record.wired.is_none() {
+            eprintln!(
+                "live S6 turn {}: join degraded — artifact pins skipped ({})",
+                idx + 1,
+                record.degraded.as_deref().unwrap_or("unknown")
+            );
+        }
     }
 }
