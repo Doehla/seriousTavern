@@ -16,8 +16,8 @@
 //!    a zero-row success is preferred over a pinned named error; this
 //!    path is verified end-to-end against `mcp_common::rules::query`
 //!    (fetch_applicable: manifest → module → entries) and the seed
-//!    shape follows the server's mcp_rules fixture (`rule.module.combat`
-//!    / "Combat" / baseline provenance, server/tests/mcp_rules.rs).
+//!    shape follows the ported mcp_rules fixture (`rule.module.combat`
+//!    / "Combat" / baseline provenance, mcp/common/tests/mcp_rules.rs).
 //! 5. `tools/call` unknown tool → verbatim McpError text
 //!    "unknown MCP tool: no_such_tool" in an is_error result.
 //! 6. `tools/call` invalid args → EXACT pin: `tracker_read {}` →
@@ -83,7 +83,7 @@ INSERT INTO manifest (key, value) VALUES ('selections.ruleset', 'rule.module.com
 
 /// Test-scoped temp store file: unique per test (pid + counter + label),
 /// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule,
-/// mirrors server/tests/mcp_characters.rs).
+/// mirrors mcp/common/tests/support/mod.rs).
 struct TempStore {
     path: PathBuf,
 }

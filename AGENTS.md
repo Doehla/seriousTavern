@@ -96,15 +96,16 @@ Detailed conventions live in the living docs — follow them:
 - Backend: integration tests in `server/tests/`, run with
   `cargo test --workspace`. Endpoint tests drive `create_app()` directly
   via tower's `oneshot` — no separate process needed. The MCP query
-  tests stay in `server/tests/` repointed at the `mcp/common` crate
-  (server dev-depends on it); fixtures keep seeding through the server
-  crate's DALs. Each `mcp/<domain>` crate carries a
-  stdio e2e test that spawns the real binary via `CARGO_BIN_EXE`.
+  tests live in `mcp/common/tests/` with self-contained seeding (a
+  shared support module with a DDL mirror of the server schema;
+  `mcp/` never depends on the server crate). Each `mcp/<domain>` crate
+  carries a stdio e2e test that spawns the real binary via
+  `CARGO_BIN_EXE`.
 - Frontend: `client/src/**/*.test.ts`, run with `npm test` (vitest).
-- Tests must be deterministic — no network, no wall-clock dependence. The
-  sole exception is the opt-in live-LLM suite, which probes its endpoint
-  (`ST_LLM_TEST_BASE_URL`) and skips with a visible warning when it is
-  unavailable, keeping default runs deterministic.
+- Tests must be deterministic — no network, no wall-clock dependence.
+  (The repo's gated live-LLM suite was removed with the MCP separation,
+  task 0014; the story-driven live-LLM tier is re-planned under task
+  0013.)
 
 ## Living docs
 
@@ -126,9 +127,10 @@ Detailed conventions live in the living docs — follow them:
   `docs/architecture.md`.
 - The backend stays the single server: the frontend is served as static
   files (see docs/architecture.md); don't introduce a second runtime service casually.
-  Hosted stdio MCP child processes (task 0011) are hosted extensions of
-  the single backend, not a second runtime service — they die with the
-  harness and share its store contract.
+  The MCP servers are standalone processes external clients launch
+  (`mcp-<domain> --store <path>`); they share only the read-only
+  store-file contract (the harness stays the single writer), so they
+  are not a second runtime service either.
 - Never commit secrets; local config belongs in `.env` (gitignored).
 - Follow `docs/workflow.md`: working task docs live in `docs/tasks/`
   (gitignored), and gate results from `scripts/gate.sh` are authoritative.

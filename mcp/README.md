@@ -6,13 +6,12 @@ plus the shared `common` library crate they all build on.
 
 Each server exposes its domain's **read-only fetch tools** (pure queries
 over the campaign store — no side effects) and is served over **stdio**
-using [`rmcp`](https://crates.io/crates/rmcp). The harness spawns
-configured servers as child processes at startup; any MCP-compatible
-client can also drive them directly (see
-[Using the servers outside the harness](#using-the-servers-outside-the-harness)).
+using [`rmcp`](https://crates.io/crates/rmcp). External MCP clients
+launch the servers directly (see [Using the servers](#using-the-servers));
+the harness hosts no MCP servers.
 
-Servers are **opt-in and mix-and-match**: enable only the domains you
-want. Nothing spawns unless you configure it.
+Servers are **mix-and-match**: run only the domains you want — each is
+an independent binary wired through your MCP client's configuration.
 
 ## The servers
 
@@ -63,68 +62,20 @@ mcp-<domain> --store <path>
   stderr = logs) and runs until its stdin closes or it is killed.
 - Unknown arguments are errors; there are no other flags.
 
-## Wiring the servers into the harness
+## Using the servers
 
-The harness reads an opt-in registry, `mcp-servers.toml`.
+There is no harness registry and no hosting: any external MCP client
+launches each server directly over stdio, per the binary contract above.
+Pick the domains you want, point your client's MCP configuration at the
+binaries, and the model gets those domains' read-only fetch tools.
 
-### Locating the config file
+- The campaign store is opened **READ-ONLY** (`ReadOnlyStore` in
+  `mcp/common`), so the harness/writer keeps single-writer ownership —
+  MCP servers never write the store.
+- Each server is a plain stdio process owned by its client: it dies with
+  its client, not with the harness (the harness never launches it).
 
-Resolution precedence (highest first):
-
-1. CLI flag `--mcp-config <path>`
-2. Environment variable `ST_MCP_CONFIG`
-3. `mcp-servers.toml` beside the harness executable
-
-A **missing** file means all servers disabled (no spawn, zero behavior
-change). An **invalid** file (bad TOML, unknown server name, unknown
-field) is fatal at startup — exit code 2.
-
-### Config format
-
-```toml
-# Enable a server with defaults: the harness spawns
-# `mcp-<domain>` from beside its own executable.
-[servers.calendar]
-
-# Opt a server out without deleting the entry:
-[servers.lore]
-enabled = false
-
-# Override the binary location (release escape hatch). The path, when
-# present, MUST be absolute — relative paths resolve unpredictably
-# against a spawned child's working directory.
-[servers.rules]
-path = "/opt/serious-tavern/mcp-rules"
-```
-
-Rules:
-
-- Server keys are the eight lowercase domain names: `calendar`, `rules`,
-  `characters`, `edges`, `orgs`, `items`, `narrative`, `lore`. Unknown
-  names are parse errors.
-- An entry's **presence is the opt-in**; `enabled` defaults to `true`.
-- `path` overrides where the harness finds the binary. The default
-  locate is the exe-dir sibling: `mcp-<domain>` beside the harness
-  executable.
-
-### What the harness does at startup
-
-1. Loads the config (fatal on invalid; "all disabled" on missing).
-2. Spawns every **enabled** server as `mcp-<domain> --store <store>` —
-   but only when a store path is configured for the harness itself
-   (CLI `--store` > env `ST_STORE_PATH`; with no store path, configured
-   servers are logged and not spawned).
-3. Runs the MCP `initialize` handshake against each child (bounded).
-4. Logs the outcome, e.g. `mcp: spawned 3 of 3 configured server(s)`.
-
-Spawning is **best effort**: per-server failures are logged to stderr and
-never fatal — healthy children keep running, and the harness's own exit
-codes are unchanged. Children are torn down gracefully when the harness
-shuts down.
-
-### Verifying
-
-Run a server by hand to smoke-test the binary and store:
+To smoke-test a binary and store by hand:
 
 ```sh
 ./target/release/mcp-calendar --store /path/to/campaign.doltlite
@@ -132,28 +83,12 @@ Run a server by hand to smoke-test the binary and store:
 
 It will sit waiting for MCP frames on stdin (that is correct behavior —
 stdio servers are driven by a client, not a terminal). Each crate also
-carries a stdio e2e test that spawns the real binary, and the harness
-prints spawn results at startup; check those logs when a server seems
-missing.
+carries a stdio e2e test that spawns the real binary.
 
-## Using the servers outside the harness
+## Current state of model-facing wiring
 
-Because the servers are standard stdio MCP servers, any MCP client can
-use them directly — launch the binary with `--store <path>` and speak
-MCP over its stdin/stdout. This is how you can attach individual domain
-servers to an external agent or model tooling without the harness at
-all: pick the domains you want, point the client at the binaries, and
-the model gets that domain's read-only fetch tools.
-
-## Current state of model-facing wiring (in the harness)
-
-The harness-side seam is complete but intentionally **not yet exposed to
-models**: `McpServerManager` (in `server/src/mcp/manager.rs`) lists
-tools (`list_all_tools`) and dispatches calls (`call_tool`) in-process,
-and the manager is held for the process lifetime — but there is no HTTP
-route or agent loop consuming it yet (task 0011 was seam-only by design).
-To make the tools reachable by a model through the harness, the next
-step is exposing that seam (e.g. an HTTP endpoint that lists/aggregates
-the children's tools and forwards `call_tool` dispatches) and wiring it
-into the agent loop. Until then, the direct-stdio route above is the way
-to use these servers with a model.
+Models attach to the binaries through their MCP client configuration —
+the direct-stdio route above is the way these servers reach a model.
+The harness hosts no agent loop and no MCP seam: task 0014 removed the
+in-harness tool path, and a story-driven one is re-planned under task
+0013.

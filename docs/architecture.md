@@ -19,9 +19,11 @@ process, see [workflow.md](workflow.md).
 - **Distribution:** one backend process serves the API and the built static
   frontend; the end goal is a single bundled executable with no
   user-facing runtime (embedding the frontend via rust-embed is deferred to
-  the distribution task). When configured, the backend hosts the
-  game-domain MCP servers as stdio child processes — hosted extensions of
-  the single backend, not a second runtime service (2026-12-17 decisions).
+  the distribution task). The backend is a pure game backend: the
+  game-domain MCP servers (`mcp/<domain>`) are standalone stdio binaries
+  that external MCP clients launch directly (`mcp-<domain> --store <path>`),
+  reading the campaign store read-only — the backend hosts no MCP servers
+  (2026-12-19 decision, task 0014).
 - **In progress:** game-state & context management system (design:
   `docs/game_system.md`, task 0001 shipped). Phase 1 foundations (task
   0002, shipped 2026-12-12) landed as backend library modules in
@@ -314,15 +316,17 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
       comments not preserved) + smoke example; HTTP/UI save arrives with
       the frontend phase.
 - **2026-12-12 — MCP modules are fetch/read-only** (structure reworked
-  by task 0011, 2026-12-17 — see the 2026-12-17 workspace/MCP entries
-  below). MCP hosts only the §8.2 READ/QUERY tool class of
+  by task 0011, 2026-12-17; `mcp/` fully separated from `server/` by
+  task 0014, 2026-12-19 — see the workspace/MCP entries below). The MCP
+  surface covers only the §8.2 READ/QUERY tool class of
   game_system.md (lore, calendar, ... what the model pulls while moving
   through the pipeline). The W (propose-write) `request → validate →
   apply` path is NOT MCP — it applies changes at the end of the loop via
   the §9 pipeline (user clarification). The seam lives in the `mcp/common`
   library crate (query impls + `fetch_tools()` catalogs + `McpError`/
-  `FetchTool`); the former in-process `server/src/mcp/` registry is
-  removed (its dead `QueryHandler`/`Registry` abstractions retired). The
+  `FetchTool`); the server crate holds no MCP code at all (0011 retired
+  the dead in-process `QueryHandler`/`Registry` abstractions; 0014
+  removed the host seam). The
   15 implemented §8.3 R-tools are the MCP-exposed set, served by 8
   standalone stdio MCP server crates (calendar 4, rules 2 incl.
   `tracker_read`, characters/edges/orgs/items 1 each, narrative 4, lore
@@ -604,16 +608,14 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   coverage (`cargo run -p serious-tavern` for the dev server); build
   output moves to the repo-root `target/`.
 - **2026-12-17 — MCP servers are standalone mix-and-match stdio
-  child-process crates over exact-pinned rmcp** (task 0011). Each
-  game-domain MCP is an independent `[[bin]]` crate over rmcp
-  (exact-pinned at implementation time; 3.16.0 current, includes the
-  child-process-shutdown fix #1653) speaking stdio — mix-and-match,
-  independently releasable; the shared query core lives in `mcp/common`.
-  The harness embeds the MCP client role (Claude Code analogy) and
-  hosts/launches the configured servers as stdio child processes with
-  the campaign store path as argument; children die with the harness.
-  0011 lands the SEAM ONLY — no tool-calling agent loop, no HTTP MCP
-  route, no session state (follow-up tasks); an aggregate test pins the
+  server crates over exact-pinned rmcp** (task 0011; hosting framing
+  superseded by task 0014, 2026-12-19 — see the 0014 entry below). Each
+  game-domain MCP is an independent `[[bin]]` crate over rmcp (the root
+  workspace pins `=3.16.0`, which includes the child-process-shutdown
+  fix #1653) speaking stdio — mix-and-match, independently releasable;
+  the shared query core lives in `mcp/common`. External MCP clients
+  launch the servers directly (`mcp-<domain> --store <path>`); the
+  harness hosts none of them (task 0014). An aggregate test pins the
   served-name union == the 15-name invariant.
 - **2026-12-17 — MCP-side store access is READ_ONLY, hardcoded in
   mcp/common** (task 0011; doltlite multi-process spike verdict VIABLE,
@@ -630,69 +632,35 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   (an open read txn pins its snapshot); an RW open is forbidden — between
   checkpoints it could write rows the harness's next `dolt_add('-A')` +
   `dolt_commit` would sweep into its own commit.
-- **2026-12-17 — Single-server rule reconciliation: hosted stdio MCP
-  children are not a second runtime service** (task 0011). The AGENTS.md
-  ground rule ("don't introduce a second runtime service casually") is
-  reconciled explicitly: the stdio MCP child processes are hosted
-  extensions of the single backend (like Claude Code hosts MCP servers),
-  not a second runtime service. The backend remains the single server,
+- **2026-12-17 — Single-server rule reconciliation: stdio MCP servers
+  are not a second runtime service** (task 0011; reworded by task
+  0014, 2026-12-19). The AGENTS.md ground rule ("don't introduce a
+  second runtime service casually") is reconciled explicitly: after
+  0014 the reconciliation is trivial — the MCP servers are not hosted by
+  the backend at all; they are standalone processes external MCP clients
+  launch, sharing only the store-file contract (RO reads; the harness
+  stays the single writer). The backend remains the single server,
   the frontend stays static files, and the end goal remains a single
   bundled executable.
-- **2026-12-17 — Harness MCP host is opt-in config** (task 0011).
-  `mcp-servers.toml` (models.toml pattern: layered locate CLI > `ST_` env
-  > exe dir; missing file = disabled; invalid = fatal exit 2) + a
-  `--store` flag / `ST_STORE_PATH` in the existing settings layering;
-  no store path ⇒ no servers spawned — zero behavior change when
-  unconfigured (mirrors the LLM config philosophy). The host seam is
-  library-first: spawn manager + aggregated tool listing + call-dispatch
-  passthrough, no HTTP route, no runtime consumer yet.
-- **2026-12-18 — rmcp pin feature expansion: harness client role +
-  child-process transport** (task 0011-T6). The workspace rmcp pin keeps
-  `=3.16.0` + `default-features = false` and gains the `"client"` +
-  `"transport-child-process"` features: every client-side API (the
-  harness embeds the MCP client role — spawn, initialize, list, invoke)
-  is feature-gated behind "client", and the child-process transport is
-  gated behind its own feature (itself client + async-rw transport +
-  tokio `process` + process-wrap). The lockfile delta is semantically
-  additive: 19 packages added (process-wrap, nix, signal-hook-registry,
-  errno, tokio-stream, a second syn version, windows ×13
-  target-gated/inert on Linux), none removed — recorded per the
-  dependency-surface rule; the server's tokio dep declares the `process`
-  feature explicitly rather than relying on transitive unification.
-  Teardown stays the #1653 Drop-chain graceful shutdown, with kernel
-  stdin-EOF propagation as the signal-death backstop (children exit
-  when the harness dies by any signal, Drop or not). The initialize
-  handshake is bounded by a 5-second timeout that surfaces a named
-  `InitTimeout` spawn error — a fourth named error beyond the design
-  triple, deliberately untested (exercising it needs a non-responsive
-  child, which the deterministic suite avoids).
-- **2026-12-18 — MCP × LLM integration tests (task 0012).** Tool-calling
-  for the integration suite is test-only: the OpenAI-style wire types and
-  the scenario loop driver live in `server/tests/` (shared helper), not in
-  the `llm` module, until a real agent-loop ticket lands — zero `src/`
-  changes. Two tiers: deterministic scripted-model tests (canned
-  `tool_calls` turns; always run; zero network) and an opt-in live tier
-  against a local OpenAI-compatible endpoint (llama.cpp `llama-server`
-  assumed) configured via `ST_LLM_TEST_BASE_URL` (optional
-  `ST_LLM_TEST_MODEL`). The live tier probes the endpoint at runtime:
-  unset or unreachable → warning + skip (the warning is visible under
-  `-- --nocapture`; libtest captures the stderr of passing tests
-  otherwise), so `make check` stays deterministic and green; reachable
-  → run. Assertions are structural
-  only — correct tool, well-formed args, results matching store truth
-  (pinned against direct `mcp_common` queries), termination within a turn
-  budget — never prose quality; no LLM-as-judge in v1. Coverage: one
-  unambiguous scenario per each of the 8 MCP domains. Live
-  verification (2026-12-18): user endpoint `http://localhost:9931/v1`
-  (llama.cpp-family multi-model manager), model
-  `Qwen4-35B-A3B-abliterated-Mix-31G` — 21/21 green (13 scripted +
-  all 8 live scenarios executed; exit 0, 39.15s, `-- --nocapture
-  --test-threads=1`). Operational note for that host: default
-  discovery (first `/v1/models` id) names a preset whose cold loads
-  currently fail, so set `ST_LLM_TEST_MODEL` there; the suite's
-  fail-loud path was separately exercised against the same endpoint
-  during that investigation (server-side 500s surfaced as per-test
-  named diagnostics, never silent skips).
+- **2026-12-17/18 — MCP harness-hosting + in-harness tool-loop design
+  (tasks 0011-T5/T6, 0012; superseded by task 0014, 2026-12-19 — see
+  the 0014 entry below)**. Recorded so the log stays honest about what
+  was built and removed: 0011-T5 shipped an opt-in `mcp-servers.toml`
+  registry (layered locate: `--mcp-config` > `ST_MCP_CONFIG` > exe dir;
+  missing file = disabled, invalid = fatal exit 2) plus a
+  `--store`/`ST_STORE_PATH` setting carrying the campaign store path to
+  the children; 0011-T6 built the library-first spawn manager (bounded
+  initialize handshake, aggregated tool listing, call-dispatch
+  passthrough; #1653 Drop-chain graceful shutdown with kernel stdin-EOF
+  as backstop) and expanded the rmcp workspace pin with `client` +
+  `transport-child-process` features for the harness's client role;
+  0012 added the MCP × LLM tool-loop suite in `server/tests/`
+  (scripted + opt-in live tiers, `ST_LLM_TEST_BASE_URL` probe-and-skip
+  contract, structural assertions only — 21/21 green on the user
+  endpoint 2026-12-18). 0014 removed the seam, the host settings, and
+  the suite: the backend hosts no MCP servers and runs no in-harness
+  agent loop; external MCP clients launch `mcp-<domain> --store <path>`
+  directly, and the live-LLM tier is re-planned under task 0013.
 - **2026-12-19 — Sample-pack validation harness is permanent;
   game-system gap audit is a living doc** (task 0009 sample-pack
   exercise — distinct from the 2026-12-13/14 turn-pipeline task that
@@ -708,6 +676,39 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   `docs/game_system.md` at ship (G-13 §1.2 two-grammar table, G-18
   §3.2 refs-are-order-edges contract, G-19 §3.6 pred/resclass
   baseline-only clarification).
+- **2026-12-19 — Full MCP separation: the harness is a pure game
+  backend; `mcp/` is self-contained** (task 0014; supersedes the
+  0011-T5/T6 hosting design — mcp-servers.toml registry, spawn
+  manager, `--store`/`ST_STORE_PATH` plumbing — and the 0012 in-harness
+  tool-loop wiring; both folded into the superseded record above).
+  `mcp/` never references the server crate: the eight MCP query suites
+  move from `server/tests/` into `mcp/common/tests/` with
+  self-contained seeding — a shared test-support module (hand-rolled
+  TempStore, a DDL MIRROR of the server schema, raw-SQL fixture helpers)
+  replaces seeding through the server's DALs; the per-domain stdio e2e
+  tests (spawn real binaries via CARGO_BIN_EXE) stay as they are.
+  `server/` sheds everything MCP: the host seam (`server/src/mcp/`),
+  its wiring incl. the `--mcp-config`/`ST_MCP_CONFIG` and
+  `--store`/`ST_STORE_PATH` settings, the host tests, the LLM
+  tool-loop scaffolding, and the `mcp-common` dev-dependency + `rmcp`
+  dep (the root workspace pin stays — the mcp/<domain> crates still use
+  rmcp's server-side APIs; the client features the deleted host needed
+  are dropped). Rationale: hosting tied the MCP surface to the harness
+  lifecycle and leaked MCP verification into `server/tests/` (DAL-seeded
+  fixtures, dev-dep on mcp-common); full separation makes `mcp/`
+  independently usable and keeps MCP verification with the MCP code.
+  Consequences: MCP servers are consumed by external MCP clients that
+  launch `mcp-<domain> --store <path>` directly (stdio); the campaign
+  store file is shared through a read-only view (the harness stays the
+  single writer); there is no harness-hosted MCP registry, no
+  mcp-servers.toml, no child-process hosting. Drift obligation: schema
+  changes must update the DDL mirror in `mcp/common/tests/`. The repo's
+  only gated live-LLM suite (the MCP × LLM suite, `ST_LLM_TEST_BASE_URL`)
+  is removed with the seam; task 0013 (planning) re-builds a
+  story-driven live-LLM tier, re-planned after the separation. The
+  single-server rule is untouched: MCP servers are standalone processes
+  external clients launch, sharing only the read-only store-file
+  contract — not a second runtime service.
 
 ## Open questions
 

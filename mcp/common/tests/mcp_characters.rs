@@ -5,114 +5,53 @@
 //! dispatched from the rules MCP per the 2026-12-12 §8.3
 //! clarification) and dispatch/catalog hygiene. Expected values come
 //! from the seeded fixture data, and every error path is a NAMED error.
-
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+//!
+//! 0014-T2 port: self-contained raw-SQL seeding via the shared support
+//! module — the stored shapes are byte-identical to the server DAL
+//! writes, and the query surface under test is `mcp_common` throughout.
 
 use serde_json::{Value, json};
 
 use mcp_common::{McpError, characters, rules};
-use serious_tavern::characters::{Provenance as CharProvenance, create_character};
-use serious_tavern::ids::EntityId;
-use serious_tavern::rules::{Provenance, create_entry, create_module};
-use serious_tavern::store::Store;
 
-/// Test-scoped temp store file: unique per test (pid + counter + label),
-/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
-struct TempStore {
-    path: PathBuf,
-}
-
-impl TempStore {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "st-mcp-characters-{}-{}-{}.doltlite",
-            std::process::id(),
-            n,
-            label
-        ));
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn create(&self) -> Store {
-        Store::create(self.path()).expect("Store::create")
-    }
-
-    /// Open a second connection to the same file in READ-ONLY mode —
-    /// the surface the MCP query tools see (0011-T2: the query crate
-    /// never holds write access).
-    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
-        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
-    }
-}
-
-impl Drop for TempStore {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
+mod support;
+use support::{TempStore, seed_character, seed_rule_entry, seed_rule_module};
 
 // --- fixtures ------------------------------------------------------------------
 
-fn id(raw: &str) -> EntityId {
-    EntityId::parse(raw).expect("valid characters-suite id")
-}
-
 /// Seed one campaign character with an explicit body/stats (§4.1).
-fn seed_char(store: &Store, raw: &str, label: &str, body: Value, stats: Value) -> EntityId {
-    let cid = id(raw);
-    create_character(
-        store,
-        &cid,
-        "npc",
-        CharProvenance::Campaign,
-        None,
-        label,
-        &body,
-        &stats,
-        None,
-        None,
-        None,
-    )
-    .expect("seed character");
-    cid
+fn seed_char(conn: &doltlite::Connection, raw: &str, label: &str, body: Value, stats: Value) {
+    seed_character(conn, raw, label, "npc", "campaign", &body, &stats).expect("seed character");
 }
 
 /// Seed the rule-catalog tracker fixture (§3.2): one module, one
 /// `rule.tracker.*` entry (the live-catalog target for `tracker_read`),
 /// and one `rule.check.*` entry (the wrong-kind case).
-fn seed_rule_catalog(store: &Store) {
-    create_module(
-        store,
-        &id("rule.module.combat"),
+fn seed_rule_catalog(conn: &doltlite::Connection) {
+    seed_rule_module(
+        conn,
+        "rule.module.combat",
         "Combat",
         &json!({ "version": 1 }),
-        Provenance::Baseline,
+        "baseline",
     )
     .expect("create combat module");
-    create_entry(
-        store,
-        &id("rule.tracker.strength"),
-        &id("rule.module.combat"),
+    seed_rule_entry(
+        conn,
+        "rule.tracker.strength",
+        "rule.module.combat",
         &json!({ "min": 1 }),
         &[],
-        Provenance::Baseline,
+        "baseline",
     )
     .expect("create strength tracker");
-    create_entry(
-        store,
-        &id("rule.check.attack-roll"),
-        &id("rule.module.combat"),
+    seed_rule_entry(
+        conn,
+        "rule.check.attack-roll",
+        "rule.module.combat",
         &json!({ "formula": "2d6" }),
         &[],
-        Provenance::Baseline,
+        "baseline",
     )
     .expect("create attack-roll check");
 }
@@ -122,7 +61,7 @@ fn seed_rule_catalog(store: &Store) {
 #[test]
 fn char_query_empty_store_returns_empty_list() {
     let tmp = TempStore::new("empty");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let out = characters::query("char_query", &ro, &json!({})).expect("list");
     assert_eq!(out, json!([]));
@@ -131,10 +70,10 @@ fn char_query_empty_store_returns_empty_list() {
 #[test]
 fn char_query_lists_characters_in_id_order() {
     let tmp = TempStore::new("list");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    seed_char(&store, "char.npc.b", "Bran", json!({}), json!({}));
-    seed_char(&store, "char.npc.a", "Aria", json!({}), json!({}));
+    seed_char(&rw, "char.npc.b", "Bran", json!({}), json!({}));
+    seed_char(&rw, "char.npc.a", "Aria", json!({}), json!({}));
 
     let out = characters::query("char_query", &ro, &json!({})).expect("list");
     let records = out.as_array().expect("array");
@@ -155,10 +94,10 @@ fn char_query_lists_characters_in_id_order() {
 #[test]
 fn char_query_get_by_id_and_not_found() {
     let tmp = TempStore::new("get");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
     seed_char(
-        &store,
+        &rw,
         "char.npc.hero",
         "Hero",
         json!({ "basics": { "name": "Hero" } }),
@@ -186,10 +125,10 @@ fn char_query_get_by_id_and_not_found() {
 #[test]
 fn char_query_audience_filters_secrets() {
     let tmp = TempStore::new("audience");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
     seed_char(
-        &store,
+        &rw,
         "char.npc.smith",
         "Smith",
         json!({
@@ -245,7 +184,7 @@ fn char_query_audience_filters_secrets() {
 #[test]
 fn char_query_bad_args_are_named() {
     let tmp = TempStore::new("bad-args");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     // Wrong-typed char_id must not silently fall through to the list.
     let err =
@@ -268,11 +207,11 @@ fn char_query_bad_args_are_named() {
 #[test]
 fn tracker_read_resolves_character_stat() {
     let tmp = TempStore::new("tracker-happy");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    seed_rule_catalog(&store);
+    seed_rule_catalog(&rw);
     seed_char(
-        &store,
+        &rw,
         "char.npc.hero",
         "Hero",
         json!({}),
@@ -303,11 +242,11 @@ fn tracker_read_resolves_character_stat() {
 #[test]
 fn tracker_read_error_paths_are_named() {
     let tmp = TempStore::new("tracker-errors");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    seed_rule_catalog(&store);
+    seed_rule_catalog(&rw);
     seed_char(
-        &store,
+        &rw,
         "char.npc.hero",
         "Hero",
         json!({}),
@@ -374,7 +313,7 @@ fn tracker_read_error_paths_are_named() {
 
     // Live tracker, but the character's stats lack the key — fail-loud,
     // never a silent null.
-    seed_char(&store, "char.npc.empty", "Empty", json!({}), json!({}));
+    seed_char(&rw, "char.npc.empty", "Empty", json!({}), json!({}));
     named(
         call(json!({
             "character_id": "char.npc.empty",
@@ -393,7 +332,7 @@ fn tracker_read_error_paths_are_named() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let err = characters::query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
@@ -410,7 +349,7 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn catalog_matches_dispatch_surface() {
     let tmp = TempStore::new("catalog");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let names: Vec<&str> = characters::fetch_tools().iter().map(|t| t.name).collect();
     assert_eq!(names, vec!["char_query"]);

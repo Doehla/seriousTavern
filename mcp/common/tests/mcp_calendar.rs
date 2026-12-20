@@ -1,160 +1,70 @@
-//! T11 integration suite (§3.4–§3.6, §8.3 "Calendar & events"): the
-//! calendar MCP query path — `calendar_read_date` over the manifest-
-//! selected calendar surface, chronicle reads with scope/type/visibility
-//! filtering, cross-day history ranges, and planned-event inspection.
-//! Expected values are computed through the same surfaces the tools use
-//! (never hardcoded), and every error path is a NAMED error.
+//! 0014-T1 port of the 0011-T2/T11 calendar MCP query integration suite
+//! (§3.4–§3.6, §8.3 "Calendar & events"): `calendar_read_date` over the
+//! manifest-selected calendar surface, chronicle reads with
+//! scope/type/visibility filtering, cross-day history ranges, and
+//! planned-event inspection. Expected values are computed through the
+//! same surfaces the tools use (never hardcoded), and every error path
+//! is a NAMED error. Self-contained: fixtures seed via raw SQL through
+//! the shared support module (0014-T1), never the server crate.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod support;
 
 use serde_json::json;
 
 use mcp_common::McpError;
 use mcp_common::calendar::query;
-use serious_tavern::calendar::{
-    CalendarSurface, Date, DeclaredCalendar, declare_calendar, init_play_state, standard_7x12,
+use mcp_common::shared::calendar_core::DeclaredCalendar;
+
+use support::{
+    ResourceReqSeed, TempStore, append_chronicle, day, declare_calendar, ev, init_play_state,
+    scope_fixture, seed_catalog_item, seed_event, set_manifest, standard_7x12,
 };
-use serious_tavern::campaign::set_manifest;
-use serious_tavern::chronicle::{ChronicleRecord, Provenance, Visibility};
-use serious_tavern::ids::EntityId;
-use serious_tavern::store::{EventRecord, Store, create_event};
-
-/// Test-scoped temp store file: unique per test (pid + counter + label),
-/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
-struct TempStore {
-    path: PathBuf,
-}
-
-impl TempStore {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "st-mcp-calendar-{}-{}-{}.doltlite",
-            std::process::id(),
-            n,
-            label
-        ));
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn create(&self) -> Store {
-        Store::create(self.path()).expect("Store::create")
-    }
-
-    /// Open a second connection to the same file in READ-ONLY mode —
-    /// the surface the MCP query tools see (0011-T2: the query crate
-    /// never holds write access).
-    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
-        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
-    }
-}
-
-impl Drop for TempStore {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
 
 // --- fixtures ------------------------------------------------------------------
 
-fn cal_id() -> EntityId {
-    EntityId::parse("cal.standard.std7x12").expect("valid cal id")
+/// Calendar id fixture (§1.2): the original suite parsed this through
+/// `EntityId::parse`; the port passes the plain string — the query
+/// surface and the raw-SQL seeds take ids directly.
+fn cal_id() -> &'static str {
+    "cal.standard.std7x12"
 }
 
 /// Full `calendar_read_date` fixture: standard declaration, play state
 /// at `day`, manifest selection pointing at it.
-fn read_date_fixture(day: i64) -> (TempStore, Store) {
+fn read_date_fixture(day: i64) -> (TempStore, doltlite::Connection) {
     let tmp = TempStore::new("read-date");
-    let store = tmp.create();
-    declare_calendar(&store, &cal_id(), &standard_7x12()).expect("declare");
-    init_play_state(&store, day).expect("init play state");
-    set_manifest(&store, "selections.calendar_module", "cal.standard.std7x12")
+    let rw = tmp.open_rw();
+    declare_calendar(&rw, cal_id(), &standard_7x12()).expect("declare");
+    init_play_state(&rw, day).expect("init play state");
+    set_manifest(&rw, "selections.calendar_module", "cal.standard.std7x12")
         .expect("select calendar");
-    (tmp, store)
+    (tmp, rw)
 }
 
-/// Build the scope fixture events anchor against: one region kind +
-/// instance (the canonical anchor), mirroring the events.rs suite.
-fn scope_fixture(store: &Store) {
-    store
-        .declare_scope_kind("region", None, "Continents and large lands")
-        .expect("declare region kind");
-    store
-        .declare_scope_instance("scope.region.theland", "region", None, "The Land")
-        .expect("declare theland");
-    store
-        .declare_scope_instance(
-            "scope.region.marches",
-            "region",
-            Some("scope.region.theland"),
-            "The Marches",
-        )
-        .expect("declare marches");
+/// Grammar-valid chronicle record payload (mirrors chronicle.rs fixture).
+fn rec_payload(pass_id: &str, step_seq: usize) -> serde_json::Value {
+    json!({ "note": format!("{pass_id}/{step_seq}") })
 }
 
-/// Day-number helper: grammar-valid dates only in tests.
-fn day(n: i64) -> Date {
-    Date::try_from_day_number(n).expect("valid day number")
-}
-
-/// Seed one live catalog entry (task 0007-T5 seam flip: item-domain
-/// resource reqs must name a LIVE `item_catalog` row).
-fn seed_catalog_item(store: &Store, id: &str) {
-    serious_tavern::items::create_catalog_item(
-        store,
-        &EntityId::parse(id).expect("valid item id"),
-        serious_tavern::items::Provenance::Campaign,
-        "Torch",
-        "A pitch-soaked torch.",
-        "adventuring",
-        None,
-        &json!({}),
-    )
-    .expect("seed catalog item");
-}
-
-/// Canonical event record builder (mirrors events.rs): proposed,
-/// player-facing, anchored at `scope.region.theland`.
-fn ev(id: &str, scheduled: i64) -> EventRecord {
-    EventRecord {
-        event_id: EntityId::parse(id).expect("valid event id"),
-        scope_anchor: EntityId::parse("scope.region.theland").expect("anchor"),
-        scheduled_date: day(scheduled),
-        window_start: None,
-        window_end: None,
-        player_agreed: false,
-        undecided: false,
-        world_event: false,
-        visibility: Visibility::Player,
-        prereqs: vec![],
-        resource_reqs: vec![],
-    }
-}
-
-/// Grammar-valid chronicle record fixture (mirrors chronicle.rs).
-fn rec(pass_id: &str, step_seq: usize, day: i64, scope: &str, rtype: &str) -> ChronicleRecord {
-    ChronicleRecord {
-        pass_id: pass_id.to_string(),
+fn append_rec(
+    conn: &doltlite::Connection,
+    pass_id: &str,
+    step_seq: usize,
+    day: i64,
+    scope: &str,
+    rtype: &str,
+) {
+    append_chronicle(
+        conn,
+        pass_id,
         step_seq,
         day,
-        scope: scope.to_string(),
-        rtype: rtype.to_string(),
-        payload: json!({ "note": format!("{pass_id}/{step_seq}") }),
-        visibility: Visibility::Player,
-        provenance: Provenance::Simulated,
-    }
-}
-
-fn append_rec(store: &Store, pass_id: &str, step_seq: usize, day: i64, scope: &str, rtype: &str) {
-    serious_tavern::chronicle::append(store, &rec(pass_id, step_seq, day, scope, rtype))
-        .expect("append record");
+        scope,
+        rtype,
+        "player",
+        &rec_payload(pass_id, step_seq),
+    )
+    .expect("append record");
 }
 
 // --- 1. calendar_read_date -------------------------------------------------------
@@ -188,7 +98,7 @@ fn read_date_matches_selected_calendar_surface() {
 fn read_date_error_paths_are_named() {
     // No selection at all.
     let tmp = TempStore::new("rd-empty");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let err = query("calendar_read_date", &ro, &json!({})).expect_err("must error");
     assert!(
@@ -198,7 +108,7 @@ fn read_date_error_paths_are_named() {
     );
 
     // Selection points at an undeclared calendar.
-    set_manifest(&store, "selections.calendar_module", "cal.standard.std7x12").expect("select");
+    set_manifest(&rw, "selections.calendar_module", "cal.standard.std7x12").expect("select");
     let err = query("calendar_read_date", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { message, .. } if message.contains("not declared")),
@@ -206,7 +116,7 @@ fn read_date_error_paths_are_named() {
     );
 
     // Declared + selected, but no play state (no current date).
-    declare_calendar(&store, &cal_id(), &standard_7x12()).expect("declare");
+    declare_calendar(&rw, cal_id(), &standard_7x12()).expect("declare");
     let err = query("calendar_read_date", &ro, &json!({})).expect_err("must error");
     assert!(
         matches!(&err, McpError::Query { message, .. } if message.contains("no current in-game date")),
@@ -219,14 +129,22 @@ fn read_date_error_paths_are_named() {
 #[test]
 fn list_for_day_filters_by_day_scope_rtype_visibility() {
     let tmp = TempStore::new("list-day");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    append_rec(&store, "pass-a", 0, 1, "town", "combat");
-    append_rec(&store, "pass-a", 1, 1, "town", "lore");
-    let mut gm = rec("pass-b", 0, 1, "town", "combat");
-    gm.visibility = Visibility::Gm;
-    serious_tavern::chronicle::append(&store, &gm).expect("append gm record");
-    append_rec(&store, "pass-b", 1, 2, "marches", "combat");
+    append_rec(&rw, "pass-a", 0, 1, "town", "combat");
+    append_rec(&rw, "pass-a", 1, 1, "town", "lore");
+    append_chronicle(
+        &rw,
+        "pass-b",
+        0,
+        1,
+        "town",
+        "combat",
+        "gm",
+        &rec_payload("pass-b", 0),
+    )
+    .expect("append gm record");
+    append_rec(&rw, "pass-b", 1, 2, "marches", "combat");
 
     // Exact day + scope: all three day-1 town records (unfiltered recall
     // is unchanged by the visibility layer — §1.1, it never deletes).
@@ -295,7 +213,7 @@ fn list_for_day_filters_by_day_scope_rtype_visibility() {
 #[test]
 fn list_for_day_requires_day() {
     let tmp = TempStore::new("list-missing");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let err = query("event_list_for_day", &ro, &json!({})).expect_err("must error");
     assert!(
@@ -310,12 +228,12 @@ fn list_for_day_requires_day() {
 #[test]
 fn history_query_range_and_rtype() {
     let tmp = TempStore::new("history");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
     for d in 1..=5 {
-        append_rec(&store, "pass-a", d as usize, d, "town", "combat");
+        append_rec(&rw, "pass-a", d as usize, d, "town", "combat");
     }
-    append_rec(&store, "pass-b", 0, 3, "town", "lore");
+    append_rec(&rw, "pass-b", 0, 3, "town", "lore");
 
     // Inclusive range 2..=4: three combat records + one lore record.
     let out = query(
@@ -364,23 +282,23 @@ fn history_query_range_and_rtype() {
 #[test]
 fn schedule_inspect_roundtrip_by_id_and_range() {
     let tmp = TempStore::new("schedule");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    scope_fixture(&store);
+    scope_fixture(&rw).expect("scope fixture");
     // T5 seam flip: item-domain resource reqs resolve against live
     // catalog rows — seed the ref before creating the event.
-    seed_catalog_item(&store, "item.catalog.torch");
+    seed_catalog_item(&rw, "item.catalog.torch").expect("seed catalog item");
 
     let mut e = ev("event.main.feast", 3);
     e.window_start = Some(day(2));
     e.window_end = Some(day(4));
-    e.prereqs = vec![EntityId::parse("pred.check.attack-roll").expect("prereq")];
-    e.resource_reqs = vec![serious_tavern::store::ResourceReq {
-        id: EntityId::parse("item.catalog.torch").expect("resource ref"),
+    e.prereqs = vec!["pred.check.attack-roll".to_string()];
+    e.resource_reqs = vec![ResourceReqSeed {
+        id: "item.catalog.torch".to_string(),
         qty: Some(2),
     }];
-    create_event(&store, &e).expect("create event");
-    create_event(&store, &ev("event.main.patrol", 9)).expect("create second event");
+    seed_event(&rw, &e).expect("create event");
+    seed_event(&rw, &ev("event.main.patrol", 9)).expect("create second event");
 
     // By id: exactly one element, full §3.6 field set, dates as day
     // numbers, flags/prereqs/resources round-tripped.
@@ -477,7 +395,7 @@ fn schedule_inspect_roundtrip_by_id_and_range() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let err = query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
@@ -489,7 +407,7 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn malformed_args_are_named_invalid() {
     let tmp = TempStore::new("bad-args");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     // Non-integer day.
     let err =
@@ -539,7 +457,7 @@ fn catalog_matches_dispatch_surface() {
     );
 
     let tmp = TempStore::new("catalog-dispatch");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     for name in names {
         let out = query(name, &ro, &json!({}));

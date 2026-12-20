@@ -1,80 +1,43 @@
-//! 0011-T2: the read-only store contract the MCP query surface runs on
-//! — `mcp_common::ReadOnlyStore` opens the store file READ-ONLY, so
-//! engine-level writes are rejected while reads succeed, including rows
-//! staged through the harness's own DALs before any commit (the fixture
-//! contract every MCP suite relies on: seed via the server DALs, query
-//! via the RO view, no commit step).
+//! 0014-T1 port of the 0011-T2 read-only store contract suite — the
+//! contract the MCP query surface runs on: `mcp_common::ReadOnlyStore`
+//! opens the store file READ-ONLY, so engine-level writes are rejected
+//! while reads succeed, including rows staged through the writable
+//! connection before any commit (the fixture contract every MCP suite
+//! relies on: seed via the raw-SQL mirrors of the server DALs, query via
+//! the RO view, no commit step).
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+mod support;
 
 use serde_json::json;
 
-use serious_tavern::chronicle::{ChronicleRecord, Provenance, Visibility};
-use serious_tavern::store::Store;
-
 use mcp_common::store::ReadOnlyStore;
 
-/// Test-scoped temp store file: unique per test (pid + counter + label),
-/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
-struct TempStore {
-    path: PathBuf,
-}
-
-impl TempStore {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "st-mcp-readonly-{}-{}-{}.doltlite",
-            std::process::id(),
-            n,
-            label
-        ));
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn create(&self) -> Store {
-        Store::create(self.path()).expect("Store::create")
-    }
-}
-
-impl Drop for TempStore {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
+use support::{TempStore, append_chronicle, commit, set_manifest};
 
 /// The RO open coexists with the live RW harness connection, and reads
 /// see DAL-staged rows BEFORE any commit — and stay correct after one.
 #[test]
 fn ro_open_sees_staged_writes_while_rw_connection_is_alive() {
     let tmp = TempStore::new("visibility");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
 
-    // Seed through the harness DALs (staged transactions, uncommitted).
-    serious_tavern::chronicle::append(
-        &store,
-        &ChronicleRecord {
-            pass_id: "ro-contract".to_string(),
-            step_seq: 0,
-            day: 1,
-            scope: "rocontract".to_string(),
-            rtype: "ro.note".to_string(),
-            payload: json!({ "note": "staged" }),
-            visibility: Visibility::Player,
-            provenance: Provenance::Simulated,
-        },
+    // Seed through the raw-SQL mirrors of the server DALs (staged
+    // transactions, uncommitted) — the stored shapes are byte-identical
+    // to the server writes.
+    append_chronicle(
+        &rw,
+        "ro-contract",
+        0,
+        1,
+        "rocontract",
+        "ro.note",
+        "player",
+        &json!({ "note": "staged" }),
     )
     .expect("chronicle append");
-    serious_tavern::campaign::set_manifest(&store, "ro.key", "ro.value").expect("set_manifest");
+    set_manifest(&rw, "ro.key", "ro.value").expect("set_manifest");
 
-    // RO open WHILE the RW Store connection is still alive.
+    // RO open WHILE the RW connection is still alive.
     let ro = ReadOnlyStore::open(tmp.path()).expect("RO open while RW alive");
 
     // Reads succeed and see the staged rows — no commit required. The
@@ -101,7 +64,7 @@ fn ro_open_sees_staged_writes_while_rw_connection_is_alive() {
     );
 
     // After the writer commits, the RO view still reads correctly.
-    store.commit("ro-seed").expect("commit");
+    commit(&rw, "ro-seed").expect("commit");
     let rows = ro
         .query("SELECT id FROM chronicle", &[])
         .expect("chronicle read via RO after commit");
@@ -113,7 +76,7 @@ fn ro_open_sees_staged_writes_while_rw_connection_is_alive() {
 #[test]
 fn ro_connection_rejects_writes_at_the_engine() {
     let tmp = TempStore::new("write-reject");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = ReadOnlyStore::open(tmp.path()).expect("RO open");
 
     let w = ro

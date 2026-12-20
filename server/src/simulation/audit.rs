@@ -23,7 +23,7 @@
 //! The drill is mechanical: it resolves ANY row (the trail reports the
 //! provenance verbatim; callers audit simulated deltas by convention —
 //! the gate, not the drill, owns the simulated-only policy). Library-only
-//! (F6(a)/P4: no HTTP/MCP surface — Phase 7), no wall clock (journal
+//! (F6(a)/P4: no HTTP surface — Phase 7), no wall clock (journal
 //! timestamps were stamped at append time by the injected clock), no new
 //! tables, no writes of any kind.
 

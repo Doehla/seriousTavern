@@ -1,127 +1,64 @@
 //! T10 integration suite (§4.4, §8.3 "Items"): the items MCP query
-//! path — `inventory_query` catalog mode (`item.catalog.*` lookup) and
-//! owned mode (exactly-one-of owner/scope) — plus dispatch/catalog
-//! hygiene. Expected values come from the seeded fixture data, and
-//! every error path is a NAMED error.
-
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! path — `inventory_query` catalog mode (get-by-id) and owned mode
+//! (owner/scope anchors) — plus dispatch/catalog hygiene. Expected
+//! values come from the seeded fixture data, and every error path is a
+//! NAMED error.
+//!
+//! 0014-T2 port: self-contained raw-SQL seeding via the shared support
+//! module — the stored shapes are byte-identical to the server DAL
+//! writes, and the query surface under test is `mcp_common` throughout.
 
 use serde_json::json;
 
 use mcp_common::{McpError, items};
-use serious_tavern::characters::{Provenance as CharProvenance, create_character};
-use serious_tavern::ids::EntityId;
-use serious_tavern::items::{create_catalog_item, create_owned_item};
-use serious_tavern::store::Store;
 
-/// Test-scoped temp store file: unique per test (pid + counter + label),
-/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
-struct TempStore {
-    path: PathBuf,
-}
-
-impl TempStore {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "st-mcp-items-{}-{}-{}.doltlite",
-            std::process::id(),
-            n,
-            label
-        ));
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn create(&self) -> Store {
-        Store::create(self.path()).expect("Store::create")
-    }
-
-    /// Open a second connection to the same file in READ-ONLY mode —
-    /// the surface the MCP query tools see (0011-T2: the query crate
-    /// never holds write access).
-    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
-        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
-    }
-}
-
-impl Drop for TempStore {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
+mod support;
+use support::{TempStore, scope_fixture, seed_catalog_item_full, seed_character, seed_owned_item};
 
 // --- fixtures ------------------------------------------------------------------
 
-fn id(raw: &str) -> EntityId {
-    EntityId::parse(raw).expect("valid items-suite id")
-}
-
 /// Seed one campaign character (owner fixture — owners gate to live
 /// char/org rows at write).
-fn seed_char(store: &Store, raw: &str, label: &str) -> EntityId {
-    let cid = id(raw);
-    create_character(
-        store,
-        &cid,
-        "npc",
-        CharProvenance::Campaign,
-        None,
+fn seed_char(conn: &doltlite::Connection, raw: &str, label: &str) {
+    seed_character(
+        conn,
+        raw,
         label,
+        "npc",
+        "campaign",
         &json!({ "basics": { "name": label } }),
         &json!({}),
-        None,
-        None,
-        None,
     )
     .expect("seed character");
-    cid
-}
-
-/// Scope fixture: one region kind + one instance (owned `scope_ref`
-/// gates to live scope instances at write).
-fn scope_fixture(store: &Store) {
-    store
-        .declare_scope_kind("region", None, "Continents and large lands")
-        .expect("scope kind");
-    store
-        .declare_scope_instance("scope.region.theland", "region", None, "The Land")
-        .expect("scope instance");
 }
 
 /// Seed one live catalog entry + two owned items for `owner` (one
 /// scope-anchored, one not — the scope filter must discriminate).
-fn seed_inventory(store: &Store, owner: &EntityId) {
-    create_catalog_item(
-        store,
-        &id("item.catalog.ration"),
-        serious_tavern::items::Provenance::Campaign,
+fn seed_inventory(conn: &doltlite::Connection, owner: &str) {
+    seed_catalog_item_full(
+        conn,
+        "item.catalog.ration",
         "Ration",
         "A day's food.",
         "consumables",
         None,
         &json!({ "weight": 0.5 }),
+        "campaign",
     )
     .expect("seed catalog item");
-    create_owned_item(
-        store,
-        &id("item.owned.ration"),
-        &id("item.catalog.ration"),
+    seed_owned_item(
+        conn,
+        "item.owned.ration",
+        "item.catalog.ration",
         3,
         owner,
-        Some(&id("scope.region.theland")),
+        Some("scope.region.theland"),
     )
     .expect("seed owned ration");
-    create_owned_item(
-        store,
-        &id("item.owned.lamp"),
-        &id("item.catalog.ration"),
+    seed_owned_item(
+        conn,
+        "item.owned.lamp",
+        "item.catalog.ration",
         1,
         owner,
         None,
@@ -134,17 +71,17 @@ fn seed_inventory(store: &Store, owner: &EntityId) {
 #[test]
 fn inventory_query_catalog_mode() {
     let tmp = TempStore::new("catalog");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    create_catalog_item(
-        &store,
-        &id("item.catalog.ration"),
-        serious_tavern::items::Provenance::Baseline,
+    seed_catalog_item_full(
+        &rw,
+        "item.catalog.ration",
         "Ration",
         "A day's food.",
         "consumables",
         None,
         &json!({ "weight": 0.5 }),
+        "baseline",
     )
     .expect("seed catalog item");
 
@@ -181,11 +118,11 @@ fn inventory_query_catalog_mode() {
 #[test]
 fn inventory_query_owned_by_owner_and_scope() {
     let tmp = TempStore::new("owned");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    scope_fixture(&store);
-    let alice = seed_char(&store, "char.npc.alice", "Alice");
-    seed_inventory(&store, &alice);
+    scope_fixture(&rw).expect("scope fixture");
+    seed_char(&rw, "char.npc.alice", "Alice");
+    seed_inventory(&rw, "char.npc.alice");
 
     // By owner: both of alice's items, ordered by id.
     let out = items::query(
@@ -231,7 +168,7 @@ fn inventory_query_owned_by_owner_and_scope() {
 #[test]
 fn inventory_query_owned_mode_requires_exactly_one_anchor() {
     let tmp = TempStore::new("mode");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     // Zero anchors.
     let err = items::query("inventory_query", &ro, &json!({})).expect_err("must error");
@@ -257,7 +194,7 @@ fn inventory_query_owned_mode_requires_exactly_one_anchor() {
 #[test]
 fn inventory_query_bad_args_are_named() {
     let tmp = TempStore::new("bad-args");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let invalid = |args: serde_json::Value| {
         let err = items::query("inventory_query", &ro, &args).expect_err("must error");
@@ -284,7 +221,7 @@ fn inventory_query_bad_args_are_named() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let err = items::query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
@@ -301,7 +238,7 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn catalog_matches_dispatch_surface() {
     let tmp = TempStore::new("catalog-hygiene");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let names: Vec<&str> = items::fetch_tools().iter().map(|t| t.name).collect();
     assert_eq!(names, vec!["inventory_query"]);

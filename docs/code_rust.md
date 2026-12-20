@@ -35,14 +35,11 @@ conventions change. For the development process, see [workflow.md](workflow.md).
   (`OpenFlags::READ_ONLY`; no DDL convergence on the RO path). MCP crates
   never open the store read-write and never run DDL — the harness is the
   single writer; mutations route through the §9 pipeline.
-- Library-first seams: the MCP host (spawn manager, aggregated tool
-  listing, call dispatch) is handed in as an argument, never constructed
-  inside a crate — the same rule as the `llm::Transport` seam (see
-  Established patterns).
-- MCP server crates are standalone `[[bin]]`s speaking stdio, launched by
-  the harness as child processes with the campaign store path as
-  argument; they die with the harness (hosted extensions of the single
-  backend, not a second runtime service).
+- The `mcp/` crates are fully self-contained: none depends on the server
+  crate (`mcp/common` deps: doltlite, serde, serde_json; rmcp only in the
+  per-domain server crates). The harness never hosts them — external MCP
+  clients launch the binaries directly (`mcp-<domain> --store <path>`);
+  each server dies with its client, not with the harness.
 
 ## Functional style
 
@@ -122,45 +119,32 @@ Use the standard Cargo layout, each slot for its purpose:
 - **Integration tests** — `server/tests/`, one file per area, driving
   `create_app()` directly via tower's `oneshot` — no separate process, no
   network, no wall-clock dependence (tests must be deterministic). Anything
-  observable through the API gets an integration test. The MCP query tests
-  stay in `server/tests/` repointed at the `mcp/common` crate
-  (dev-dependency); fixtures keep seeding through the server crate's DALs.
+  observable through the API gets an integration test. The MCP query
+  tests live in `mcp/common/tests/` with self-contained seeding — a shared
+  support module (hand-rolled TempStore + a DDL mirror of the server
+  schema + raw-SQL fixture helpers); `mcp/` never depends on the server
+  crate. Schema-drift obligation: server schema changes must update the
+  mirror.
 - **MCP stdio e2e tests** — each `mcp/<domain>` crate spawns its real
   binary (`CARGO_BIN_EXE_<name>`), runs `initialize`, lists tools, and
   completes at least one round-trip query; deterministic like the rest.
-- **Gated live-LLM integration tests** — the MCP × LLM suite in
-  `server/tests/` may touch the network only when explicitly enabled via
-  `ST_LLM_TEST_BASE_URL` (optional `ST_LLM_TEST_MODEL`): it probes the
-  endpoint at runtime and warns + skips when unavailable (the warnings
-  are visible under `-- --nocapture`; libtest captures the stderr of
-  passing tests otherwise), so the default deterministic, zero-network
-  contract above is unchanged. Assertions are structural (tool selection,
-  args, store-truth results, termination), never prose. Verification
-  recipe: serve a function-calling instruct model (≥7B class) at an
-  OpenAI-compatible `/v1` endpoint (llama.cpp `llama-server`, vLLM),
-  then `ST_LLM_TEST_BASE_URL=<endpoint>/v1 cargo test -p serious-tavern
-  --test mcp_llm_tool_loop -- --nocapture --test-threads=1` — the
-  serialization spares endpoint contention, and a cold model load can
-  outlast the per-request timeout, so warm the endpoint with one tiny
-  chat request first. Worst-case runtime is bounded (turn budget ×
-  `LIVE_CHAT_TIMEOUT_SECS` per test). Record the endpoint + model used
-  with any verification run.
 - **Story-driven playthrough tests** — the story tier in `server/tests/`
   runs scripted player turns through the full wired turn (recall → assembly
-  → GM narration with MCP tools → summary/scene-tracker pipeline → chronicle
-  → turn-end compaction) against a committed minimal content pack under
+  → GM narration → summary/scene-tracker pipeline → chronicle → turn-end
+  compaction) against a committed minimal content pack under
   `server/tests/fixtures/` loaded by the existing game-pack loader with zero
   loader changes. Every story ships in two modes: a scripted pin (canned
   model turns, zero network, part of the default gate) and a live mirror
-  (gated on `ST_LLM_TEST_BASE_URL` under the same probe contract as above).
-  Hard assertions run on artifacts — tool-consultation traces, store/
-  chronicle invariants, named loop terminations — never on prose; narration
-  gets at most soft token checks. Story prompts present the situation
-  WITHOUT naming the tool being exercised: tool selection driven by narrative
-  pressure is the behavior under test (the single-call execution contract is
-  already pinned by the gated live-LLM suite). A scenario registry declares
-  implemented and placeholder story categories; placeholders must surface
-  visibly, never silently.
+  (gated on `ST_LLM_TEST_BASE_URL`: warn + skip when the endpoint is
+  unreachable, so default runs stay deterministic). Hard assertions run on
+  artifacts — tool-consultation traces, store/chronicle invariants, named
+  loop terminations — never on prose; narration gets at most soft token
+  checks. Story prompts present the situation WITHOUT naming the tool being
+  exercised: tool selection driven by narrative pressure is the behavior
+  under test. A scenario registry declares implemented and placeholder
+  story categories; placeholders must surface visibly, never silently.
+  The in-harness MCP tool path was removed by task 0014; the live-LLM
+  story tier is re-planned under task 0013.
 - **Examples** — `server/examples/`, runnable via `cargo run -p
   serious-tavern --example <name>`: demonstrate how to use the modules
   from the outside. Keep them compiling (`cargo check -p serious-tavern

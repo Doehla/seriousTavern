@@ -1,115 +1,46 @@
 //! T10 integration suite (§4.3, §8.3 "Orgs"): the orgs MCP query path —
-//! `org_query` get/list over org records with membership (stored order,
-//! verbatim), structure, cohesion inputs/level, and scope anchor — plus
+//! `org_query` list mode and get-by-id over the orgs table — plus
 //! dispatch/catalog hygiene. Expected values come from the seeded
 //! fixture data, and every error path is a NAMED error.
-
-use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+//!
+//! 0014-T2 port: self-contained raw-SQL seeding via the shared support
+//! module — the stored shapes are byte-identical to the server DAL
+//! writes, and the query surface under test is `mcp_common` throughout.
 
 use serde_json::json;
 
 use mcp_common::{McpError, orgs};
-use serious_tavern::characters::{Provenance as CharProvenance, create_character};
-use serious_tavern::ids::EntityId;
-use serious_tavern::orgs::{CohesionInputs, OrgStructure, Provenance as OrgProvenance, create_org};
-use serious_tavern::store::Store;
 
-/// Test-scoped temp store file: unique per test (pid + counter + label),
-/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
-struct TempStore {
-    path: PathBuf,
-}
-
-impl TempStore {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "st-mcp-orgs-{}-{}-{}.doltlite",
-            std::process::id(),
-            n,
-            label
-        ));
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn create(&self) -> Store {
-        Store::create(self.path()).expect("Store::create")
-    }
-
-    /// Open a second connection to the same file in READ-ONLY mode —
-    /// the surface the MCP query tools see (0011-T2: the query crate
-    /// never holds write access).
-    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
-        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
-    }
-}
-
-impl Drop for TempStore {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
+mod support;
+use support::{TempStore, scope_fixture, seed_catalog_item_full, seed_character, seed_org};
 
 // --- fixtures ------------------------------------------------------------------
 
-fn id(raw: &str) -> EntityId {
-    EntityId::parse(raw).expect("valid orgs-suite id")
-}
-
 /// Seed one campaign character (membership/structure refs gate to live
 /// characters at write — orgs-suite `seed_char` precedent).
-fn seed_char(store: &Store, raw: &str, label: &str) -> EntityId {
-    let cid = id(raw);
-    create_character(
-        store,
-        &cid,
-        "npc",
-        CharProvenance::Campaign,
-        None,
+fn seed_char(conn: &doltlite::Connection, raw: &str, label: &str) {
+    seed_character(
+        conn,
+        raw,
         label,
+        "npc",
+        "campaign",
         &json!({ "basics": { "name": label } }),
         &json!({}),
-        None,
-        None,
-        None,
     )
     .expect("seed character");
-    cid
 }
 
-/// Scope fixture: one region kind + one instance (org `scope_ref` gates
-/// to live scope instances at write).
-fn scope_fixture(store: &Store) {
-    store
-        .declare_scope_kind("region", None, "Continents and large lands")
-        .expect("scope kind");
-    store
-        .declare_scope_instance("scope.region.theland", "region", None, "The Land")
-        .expect("scope instance");
-}
-
-/// Seed one live catalog entry (cohesion stock refs gate to live
-/// `item_catalog` rows at write).
-fn seed_catalog_item(store: &Store, raw: &str) {
-    serious_tavern::items::create_catalog_item(
-        store,
-        &id(raw),
-        serious_tavern::items::Provenance::Campaign,
-        "Iron ingot",
-        "Standard worked iron.",
-        "materials",
-        None,
-        &json!({}),
-    )
-    .expect("seed catalog item");
+/// The default cohesion-input blob (§4.3/D3): every list empty, shaped
+/// exactly like the server DAL's serde serialization of
+/// `CohesionInputs::default()`.
+fn default_cohesion_inputs() -> serde_json::Value {
+    json!({
+        "stock": [],
+        "conflicts": [],
+        "pressure": { "events": [], "scopes": [] },
+        "rep": [],
+    })
 }
 
 // --- 1. list mode -------------------------------------------------------------------------
@@ -117,7 +48,7 @@ fn seed_catalog_item(store: &Store, raw: &str) {
 #[test]
 fn org_query_empty_store_returns_empty_list() {
     let tmp = TempStore::new("empty");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let out = orgs::query("org_query", &ro, &json!({})).expect("list");
     assert_eq!(out, json!([]));
@@ -126,37 +57,44 @@ fn org_query_empty_store_returns_empty_list() {
 #[test]
 fn org_query_lists_with_membership_and_cohesion() {
     let tmp = TempStore::new("list");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    scope_fixture(&store);
-    let a = seed_char(&store, "char.npc.a", "A");
-    let b = seed_char(&store, "char.npc.b", "B");
-    seed_catalog_item(&store, "item.catalog.ingot");
+    scope_fixture(&rw).expect("scope fixture");
+    seed_char(&rw, "char.npc.a", "A");
+    seed_char(&rw, "char.npc.b", "B");
+    // Cohesion stock refs gate to live `item_catalog` rows at write.
+    seed_catalog_item_full(
+        &rw,
+        "item.catalog.ingot",
+        "Iron ingot",
+        "Standard worked iron.",
+        "materials",
+        None,
+        &json!({}),
+        "campaign",
+    )
+    .expect("seed catalog item");
 
     // Membership seeded OUT of alphabetical order: the surface must
     // return the stored order verbatim (no re-sorting).
-    let structure = OrgStructure {
-        leadership: vec![a.clone()],
-        offices: BTreeMap::new(),
-    };
-    let mut cohesion_inputs = CohesionInputs::default();
-    cohesion_inputs.stock.push(serious_tavern::orgs::StockItem {
-        item_ref: id("item.catalog.ingot"),
-        qty: 2,
-    });
-    create_org(
-        &store,
-        &id("org.guild.smiths"),
+    seed_org(
+        &rw,
+        "org.guild.smiths",
         "guild",
-        OrgProvenance::Campaign,
-        None,
         "Smiths",
         "Works iron for the garrison.",
-        Some(&id("scope.region.theland")),
+        "campaign",
+        None,
+        Some("scope.region.theland"),
         "player",
-        &structure,
-        &[b.clone(), a.clone()],
-        &cohesion_inputs,
+        &json!({ "leadership": ["char.npc.a"], "offices": {} }),
+        &json!(["char.npc.b", "char.npc.a"]),
+        &json!({
+            "stock": [{ "ref": "item.catalog.ingot", "qty": 2 }],
+            "conflicts": [],
+            "pressure": { "events": [], "scopes": [] },
+            "rep": [],
+        }),
         "steady",
     )
     .expect("create org");
@@ -190,24 +128,21 @@ fn org_query_lists_with_membership_and_cohesion() {
 #[test]
 fn org_query_get_by_id_and_not_found() {
     let tmp = TempStore::new("get");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    create_org(
-        &store,
-        &id("org.guild.smiths"),
+    seed_org(
+        &rw,
+        "org.guild.smiths",
         "guild",
-        OrgProvenance::Baseline,
-        None,
         "Smiths",
         "Works iron.",
+        "baseline",
+        None,
         None,
         "gm",
-        &OrgStructure {
-            leadership: vec![],
-            offices: BTreeMap::new(),
-        },
-        &[],
-        &CohesionInputs::default(),
+        &json!({ "leadership": [], "offices": {} }),
+        &json!([]),
+        &default_cohesion_inputs(),
         "steady",
     )
     .expect("create org");
@@ -231,7 +166,7 @@ fn org_query_get_by_id_and_not_found() {
 #[test]
 fn org_query_bad_args_are_named() {
     let tmp = TempStore::new("bad-args");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     // Wrong-typed org_id must not silently fall through to the list.
     let err = orgs::query("org_query", &ro, &json!({ "org_id": 42 })).expect_err("must error");
@@ -252,7 +187,7 @@ fn org_query_bad_args_are_named() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let err = orgs::query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
@@ -268,7 +203,7 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn catalog_matches_dispatch_surface() {
     let tmp = TempStore::new("catalog");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let names: Vec<&str> = orgs::fetch_tools().iter().map(|t| t.name).collect();
     assert_eq!(names, vec!["org_query"]);

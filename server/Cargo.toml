@@ -11,28 +11,17 @@ serde_json = "1"
 # Outbound HTTP for the LLM client (task 0004 T4, §6.7): JSON + rustls
 # (no openssl); minimal feature set. Rationale in docs/architecture.md.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-# Harness MCP host (task 0011-T6): spawn + initialize the game-domain
-# MCP server child processes and expose the aggregated tool seam.
-rmcp = { workspace = true }
 # Content-hash keying for immutable campaign assets (§1.3, T6 OQ-3):
 # small pure-Rust SHA-256; decision recorded in docs/architecture.md.
 sha2 = "0.10"
 # LLM model-config file (models.toml, game_system.md §6.7; task 0004):
 # serde-backed TOML parse/serialize; rationale in docs/architecture.md.
 toml = "0.8"
-# tokio features: macros/net/rt-multi-thread for the server runtime;
-# time for the T6 spawn handshake timeout; io-util for the T6 duplex
-# fake-server tests (tokio::io::duplex); process for the T6 spawn
-# manager's tokio::process::Command — declared explicitly so the server
-# never relies on transitive feature unification (rmcp happens to pull
-# tokio/process today).
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time", "io-util", "process"] }
+# tokio features: macros/net/rt-multi-thread for the server runtime
+# (#[tokio::main], TcpListener) — declared explicitly so the server
+# never relies on transitive feature unification.
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tower-http = { version = "0.6", features = ["fs"] }
 
 [dev-dependencies]
 tower = "0.5"
-# MCP seam (0011-T2): the shared MCP library the mcp_* integration
-# suites query through. Dev-only — the server lib itself never depends
-# on it (the dependency runs the other way for the standalone MCP
-# server crates).
-mcp-common = { path = "../mcp/common" }

@@ -3,103 +3,47 @@
 //! derived-view mode (recursive CTE traversal) — plus dispatch/catalog
 //! hygiene. Expected values come from the seeded fixture data, and
 //! every error path is a NAMED error.
-
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+//!
+//! 0014-T2 port: self-contained raw-SQL seeding via the shared support
+//! module — the stored shapes are byte-identical to the server DAL
+//! writes, and the query surface under test is `mcp_common` throughout.
 
 use serde_json::{Value, json};
 
 use mcp_common::{McpError, edges};
-use serious_tavern::characters::{Provenance as CharProvenance, create_character};
-use serious_tavern::edges::create_edge;
-use serious_tavern::ids::EntityId;
-use serious_tavern::store::Store;
 
-/// Test-scoped temp store file: unique per test (pid + counter + label),
-/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
-struct TempStore {
-    path: PathBuf,
-}
-
-impl TempStore {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "st-mcp-edges-{}-{}-{}.doltlite",
-            std::process::id(),
-            n,
-            label
-        ));
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn create(&self) -> Store {
-        Store::create(self.path()).expect("Store::create")
-    }
-
-    /// Open a second connection to the same file in READ-ONLY mode —
-    /// the surface the MCP query tools see (0011-T2: the query crate
-    /// never holds write access).
-    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
-        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
-    }
-}
-
-impl Drop for TempStore {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
+mod support;
+use support::{TempStore, seed_character};
 
 // --- fixtures ------------------------------------------------------------------
 
-fn id(raw: &str) -> EntityId {
-    EntityId::parse(raw).expect("valid edges-suite id")
-}
-
 /// Seed one campaign character (edge endpoint fixture — endpoints gate
 /// to live rows at write).
-fn seed_char(store: &Store, raw: &str, label: &str) -> EntityId {
-    let cid = id(raw);
-    create_character(
-        store,
-        &cid,
-        "npc",
-        CharProvenance::Campaign,
-        None,
+fn seed_char(conn: &doltlite::Connection, raw: &str, label: &str) {
+    seed_character(
+        conn,
+        raw,
         label,
+        "npc",
+        "campaign",
         &json!({ "basics": { "name": label } }),
         &json!({}),
-        None,
-        None,
-        None,
     )
     .expect("seed character");
-    cid
 }
 
-/// Seed one undirected edge through the gated surface (orgs-suite
+/// Seed one undirected edge through the raw-SQL surface (orgs-suite
 /// `seed_edge` precedent).
-fn seed_edge(store: &Store, edge: &str, from: &EntityId, to: &EntityId, kind: &str) {
-    create_edge(
-        store,
-        &id(edge),
+fn seed_edge(conn: &doltlite::Connection, edge: &str, from: &str, to: &str, kind: &str) {
+    support::seed_edge(
+        conn,
+        edge,
         &format!("label-{edge}"),
         from,
         to,
         false,
         kind,
-        None,
         "player",
-        None,
-        None,
-        &[],
     )
     .expect("seed edge");
 }
@@ -109,7 +53,7 @@ fn seed_edge(store: &Store, edge: &str, from: &EntityId, to: &EntityId, kind: &s
 #[test]
 fn edge_query_empty_store_returns_empty_list() {
     let tmp = TempStore::new("empty");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let out = edges::query("edge_query", &ro, &json!({})).expect("list");
     assert_eq!(out, json!([]));
@@ -118,14 +62,14 @@ fn edge_query_empty_store_returns_empty_list() {
 #[test]
 fn edge_query_lists_and_filters() {
     let tmp = TempStore::new("list");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let a = seed_char(&store, "char.npc.a", "A");
-    let b = seed_char(&store, "char.npc.b", "B");
-    let c = seed_char(&store, "char.npc.c", "C");
-    seed_edge(&store, "rel.edge.a-b", &a, &b, "parent");
-    seed_edge(&store, "rel.edge.b-c", &b, &c, "sibling");
-    seed_edge(&store, "rel.edge.c-a", &c, &a, "ally");
+    seed_char(&rw, "char.npc.a", "A");
+    seed_char(&rw, "char.npc.b", "B");
+    seed_char(&rw, "char.npc.c", "C");
+    seed_edge(&rw, "rel.edge.a-b", "char.npc.a", "char.npc.b", "parent");
+    seed_edge(&rw, "rel.edge.b-c", "char.npc.b", "char.npc.c", "sibling");
+    seed_edge(&rw, "rel.edge.c-a", "char.npc.c", "char.npc.a", "ally");
 
     // No filters: all edges, ordered by id.
     let out = edges::query("edge_query", &ro, &json!({})).expect("list");
@@ -179,13 +123,13 @@ fn edge_query_lists_and_filters() {
 #[test]
 fn edge_query_derived_view_traverses_depth_ordered() {
     let tmp = TempStore::new("derived");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let a = seed_char(&store, "char.npc.a", "A");
-    let b = seed_char(&store, "char.npc.b", "B");
-    let c = seed_char(&store, "char.npc.c", "C");
-    seed_edge(&store, "rel.edge.a-b", &a, &b, "parent");
-    seed_edge(&store, "rel.edge.b-c", &b, &c, "sibling");
+    seed_char(&rw, "char.npc.a", "A");
+    seed_char(&rw, "char.npc.b", "B");
+    seed_char(&rw, "char.npc.c", "C");
+    seed_edge(&rw, "rel.edge.a-b", "char.npc.a", "char.npc.b", "parent");
+    seed_edge(&rw, "rel.edge.b-c", "char.npc.b", "char.npc.c", "sibling");
 
     // Full walk from `a`: edges-only output (the depth-0 root seed is
     // excluded by the DAL), depth-ordered.
@@ -254,7 +198,7 @@ fn edge_query_derived_view_traverses_depth_ordered() {
 #[test]
 fn edge_query_bad_args_are_named() {
     let tmp = TempStore::new("bad-args");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let invalid = |args: Value| {
         let err = edges::query("edge_query", &ro, &args).expect_err("must error");
@@ -280,7 +224,7 @@ fn edge_query_bad_args_are_named() {
 #[test]
 fn unknown_tool_is_a_named_error() {
     let tmp = TempStore::new("unknown");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let err = edges::query("not_a_tool", &ro, &json!({})).expect_err("must error");
     assert!(
@@ -296,7 +240,7 @@ fn unknown_tool_is_a_named_error() {
 #[test]
 fn catalog_matches_dispatch_surface() {
     let tmp = TempStore::new("catalog");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     let names: Vec<&str> = edges::fetch_tools().iter().map(|t| t.name).collect();
     assert_eq!(names, vec!["edge_query"]);

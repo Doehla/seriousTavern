@@ -490,18 +490,33 @@ async fn bounded_retry_second_failure_is_named() {
 
 #[test]
 fn schema_const_matches_game_system_doc() {
-    // AC3 golden diff: the embedded schema is byte-identical to the doc
-    // body between the ```json fences (1-based lines 1065..=1131).
+    // AC3 golden diff: the embedded schema is byte-identical to the body of
+    // a ```json fenced block in the doc. Fences are located by content, not
+    // by absolute line indices, so the test stays drift-proof across doc
+    // line shifts (task 0014 T7); if either side changes, it fails.
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/game_system.md");
     let doc = fs::read_to_string(path).expect("game_system.md");
     let lines: Vec<&str> = doc.lines().collect();
+    let mut fenced: Vec<String> = Vec::new();
+    let mut body_start: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(start) = body_start {
+            // Fences don't nest; the closing fence may carry no language tag.
+            if trimmed.starts_with("```") {
+                fenced.push(lines[start..i].join("\n"));
+                body_start = None;
+            }
+        } else if trimmed.starts_with("```json") {
+            body_start = Some(i + 1);
+        }
+    }
     assert!(
-        lines[1063].contains("```json"),
-        "fence moved: {}",
-        lines[1063]
+        fenced.iter().any(|body| body == SCENE_TRACKER_SCHEMA),
+        "SCENE_TRACKER_SCHEMA is not byte-identical to any ```json \
+         fenced block in game_system.md ({} json block(s) found)",
+        fenced.len()
     );
-    assert!(lines[1131].contains("```"), "fence moved: {}", lines[1131]);
-    assert_eq!(SCENE_TRACKER_SCHEMA, lines[1064..1131].join("\n"));
 }
 
 #[test]

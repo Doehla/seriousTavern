@@ -50,7 +50,7 @@ pub struct SceneTracker {
     pub characters: Vec<TrackerCharacter>,
 }
 
-/// Next-turn handoff (D3; gs:1134-36): the validated tracker queued as
+/// Next-turn handoff (D3; gs §6.1): the validated tracker queued as
 /// context for the NEXT turn — the tracker is derived/ephemeral (its
 /// authoritative home is the visibility-tagged chronicle record), and T7
 /// owns injecting this into per-turn prompts. `pass_id` + `day` pin where
@@ -66,10 +66,10 @@ pub struct QueuedTracker {
     pub tracker: SceneTracker,
 }
 
-/// The user-approved scene-tracker JSON schema, gs:1065-1131 verbatim
+/// The user-approved scene-tracker JSON schema, gs §6.1 verbatim
 /// (base-indented exactly as in the doc so the golden-diff test pins byte
 /// identity; AC3). Embedded as a const: UI customization is out of T4
-/// scope (A3, gs:1059-62).
+/// scope (A3, gs §6.1).
 pub const SCENE_TRACKER_SCHEMA: &str = r##"    {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "title": "SceneTracker",

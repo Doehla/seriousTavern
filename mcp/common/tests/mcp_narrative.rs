@@ -6,139 +6,87 @@
 //! reads, audience (§1.6) filtering, and NAMED refusal errors
 //! throughout (D5/D8).
 //!
-//! Harness: mcp_edges.rs TempStore precedent; fixtures through the
-//! real DALs (expressiveness_narrative.rs precedent); bare TempStore —
-//! no create_story/pack content (0008-D7). Deterministic: literal
-//! days, injected params, no clock/network/random.
-
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! 0014-T3 port: self-contained raw-SQL seeding via the shared support
+//! module — the stored shapes are byte-identical to the server DAL
+//! writes, and the query surface under test is `mcp_common` throughout.
 
 use serde_json::{Value, json};
 
 use mcp_common::{McpError, narrative};
-use serious_tavern::arcs::{ArcStatus, LinkedEventRef, create_arc};
-use serious_tavern::beliefs::{BeliefStance, BeliefSubject, append_belief_evidence, create_belief};
-use serious_tavern::calendar::Date;
-use serious_tavern::characters::{Provenance as CharProvenance, create_character};
-use serious_tavern::chronicle::{
-    ChronicleRecord, Provenance as ChronicleProvenance, append as chronicle_append,
+
+mod support;
+use support::{
+    TempStore, append_chronicle, retire_rep, seed_arc, seed_belief, seed_belief_evidence,
+    seed_character, seed_rep, seed_thread,
 };
-use serious_tavern::ids::EntityId;
-use serious_tavern::orgs::{CohesionInputs, OrgStructure, Provenance as OrgProvenance, create_org};
-use serious_tavern::reputation::{create_rep, retire_rep};
-use serious_tavern::store::Store;
-use serious_tavern::threads::{
-    ObjectiveCondition, ThreadDeadline, ThreadStatus, append_thread_progress, create_thread,
-};
-use serious_tavern::visibility::Visibility;
 
-// --- harness (mcp_edges.rs precedent) -------------------------------------------
+// --- fixtures ------------------------------------------------------------------
 
-/// Test-scoped temp store file: unique per test (pid + counter + label),
-/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
-struct TempStore {
-    path: PathBuf,
-}
-
-impl TempStore {
-    fn new(label: &str) -> Self {
-        static COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let path = std::env::temp_dir().join(format!(
-            "st-mcp-narr-{}-{}-{}.doltlite",
-            std::process::id(),
-            n,
-            label
-        ));
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-
-    fn create(&self) -> Store {
-        Store::create(self.path()).expect("Store::create")
-    }
-
-    /// Open a second connection to the same file in READ-ONLY mode —
-    /// the surface the MCP query tools see (0011-T2: the query crate
-    /// never holds write access).
-    fn open_ro(&self) -> mcp_common::ReadOnlyStore {
-        mcp_common::ReadOnlyStore::open(self.path()).expect("ReadOnlyStore::open")
-    }
-}
-
-impl Drop for TempStore {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn id(raw: &str) -> EntityId {
-    EntityId::parse(raw).expect("valid narrative-suite id")
-}
-
-/// Seed one campaign character (holder/liveness fixture — mcp_edges
-/// `seed_char` precedent).
-fn seed_char(store: &Store, raw: &str, label: &str) -> EntityId {
-    let cid = id(raw);
-    create_character(
-        store,
-        &cid,
-        "npc",
-        CharProvenance::Campaign,
-        None,
+/// Seed one campaign character (holder/liveness fixture — the original
+/// suite's `seed_char`: kind "npc", campaign provenance, minimal body).
+fn seed_char(conn: &doltlite::Connection, raw: &str, label: &str) {
+    seed_character(
+        conn,
+        raw,
         label,
+        "npc",
+        "campaign",
         &json!({ "basics": { "name": label } }),
         &json!({}),
-        None,
-        None,
-        None,
     )
     .expect("seed character");
-    cid
 }
 
-/// Seed one live org (faction/holder liveness fixture —
-/// expressiveness_narrative.rs `seed_org` precedent).
-fn seed_org(store: &Store, raw: &str, label: &str) -> EntityId {
-    let oid = id(raw);
-    create_org(
-        store,
-        &oid,
+/// Seed one live org (faction/holder liveness fixture — the original
+/// suite's `seed_org`: kind "faction", campaign provenance, the
+/// `OrgStructure::default()` / empty-membership / `CohesionInputs::
+/// default()` blobs, cohesion "stable").
+fn seed_org(conn: &doltlite::Connection, raw: &str, label: &str) {
+    support::seed_org(
+        conn,
+        raw,
         "faction",
-        OrgProvenance::Campaign,
-        None,
         label,
         "Fixture org.",
+        "campaign",
+        None,
         None,
         "player",
-        &OrgStructure::default(),
-        &[],
-        &CohesionInputs::default(),
+        &default_org_structure(),
+        &json!([]),
+        &default_cohesion_inputs(),
         "stable",
     )
     .expect("seed org");
-    oid
 }
 
-/// A grammar-valid chronicle record fixture (expressiveness `rec`
-/// precedent): word-segment scope, literal day, typed
-/// visibility/provenance.
-fn rec(pass_id: &str, step_seq: usize, rtype: &str, payload: Value) -> ChronicleRecord {
-    ChronicleRecord {
-        pass_id: pass_id.to_string(),
-        step_seq,
-        day: 1,
-        scope: "town".to_string(),
-        rtype: rtype.to_string(),
-        payload,
-        visibility: Visibility::Player,
-        provenance: ChronicleProvenance::Simulated,
-    }
+/// `OrgStructure::default()`'s stored blob (server/src/orgs/types.rs:
+/// leadership + offices, all `#[serde(default)]` empty collections).
+fn default_org_structure() -> Value {
+    json!({ "leadership": [], "offices": {} })
+}
+
+/// The default cohesion-input blob (§4.3/D3): every list empty, shaped
+/// exactly like the server DAL's serde serialization of
+/// `CohesionInputs::default()` (mcp_orgs.rs precedent).
+fn default_cohesion_inputs() -> Value {
+    json!({
+        "stock": [],
+        "conflicts": [],
+        "pressure": { "events": [], "scopes": [] },
+        "rep": [],
+    })
+}
+
+/// Append one grammar-valid chronicle record fixture (the original
+/// suite's `rec` + `chronicle_append`: word-segment scope, literal day
+/// 1, player visibility, simulated provenance — the support helper
+/// hardcodes the lowercase stored tokens).
+fn rec(conn: &doltlite::Connection, pass_id: &str, step_seq: usize, rtype: &str, payload: Value) {
+    append_chronicle(
+        conn, pass_id, step_seq, 1, "town", rtype, "player", &payload,
+    )
+    .expect("append chronicle record");
 }
 
 /// Assert a refusal is a NAMED McpError and hand it back.
@@ -195,32 +143,31 @@ fn catalog_pins_the_four_r_tools_and_the_absence_of_w_tools() {
 #[test]
 fn arc_query_list_pins_gm_vs_player_visibility_and_audience_grammar() {
     let tmp = TempStore::new("arc-vis");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
-    let stake = std::slice::from_ref(&npc);
-    create_arc(
-        &store,
-        &id("arc.main.alpha"),
-        &ArcStatus::Active,
-        stake,
-        stake,
-        &[],
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    seed_arc(
+        &rw,
+        "arc.main.alpha",
+        "active",
+        &["char.npc.alpha"],
+        &["char.npc.alpha"],
+        &json!([]),
         None,
         None,
-        Visibility::Player,
+        "player",
     )
     .expect("create player arc");
-    create_arc(
-        &store,
-        &id("arc.main.beta"),
-        &ArcStatus::Active,
-        stake,
-        stake,
-        &[],
+    seed_arc(
+        &rw,
+        "arc.main.beta",
+        "active",
+        &["char.npc.alpha"],
+        &["char.npc.alpha"],
+        &json!([]),
         None,
         None,
-        Visibility::Gm,
+        "gm",
     )
     .expect("create gm arc");
 
@@ -266,40 +213,33 @@ fn arc_query_list_pins_gm_vs_player_visibility_and_audience_grammar() {
 #[test]
 fn arc_query_get_status_filter_and_not_found_are_named() {
     let tmp = TempStore::new("arc-get");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
+    seed_char(&rw, "char.npc.alpha", "Alpha");
     // A live chronicle record for the linked-event pass-through fixture.
-    chronicle_append(
-        &store,
-        &rec("p-arc", 0, "beat.note", json!({ "note": "seed" })),
-    )
-    .expect("append chronicle record");
-    create_arc(
-        &store,
-        &id("arc.main.alpha"),
-        &ArcStatus::Active,
-        std::slice::from_ref(&npc),
-        std::slice::from_ref(&npc),
-        &[LinkedEventRef::Chronicle {
-            pass_id: "p-arc".to_string(),
-            step_seq: 0,
-        }],
+    rec(&rw, "p-arc", 0, "beat.note", json!({ "note": "seed" }));
+    seed_arc(
+        &rw,
+        "arc.main.alpha",
+        "active",
+        &["char.npc.alpha"],
+        &["char.npc.alpha"],
+        &json!([{ "kind": "chronicle", "pass_id": "p-arc", "step_seq": 0 }]),
         None,
-        Some(&id("chapter.main.one")),
-        Visibility::Player,
+        Some("chapter.main.one"),
+        "player",
     )
     .expect("create active arc");
-    create_arc(
-        &store,
-        &id("arc.main.beta"),
-        &ArcStatus::Resolved,
-        std::slice::from_ref(&npc),
-        std::slice::from_ref(&npc),
-        &[],
+    seed_arc(
+        &rw,
+        "arc.main.beta",
+        "resolved",
+        &["char.npc.alpha"],
+        &["char.npc.alpha"],
+        &json!([]),
         None,
         None,
-        Visibility::Gm,
+        "gm",
     )
     .expect("create resolved arc");
 
@@ -362,7 +302,7 @@ fn arc_query_get_status_filter_and_not_found_are_named() {
 #[test]
 fn malformed_ids_refuse_as_invalid_args() {
     let tmp = TempStore::new("arc-ids");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     for bad in ["widget.x", "a.b.c.d"] {
         let err = named_err(narrative::query("arc_query", &ro, &json!({ "id": bad })));
@@ -399,51 +339,56 @@ fn malformed_ids_refuse_as_invalid_args() {
 #[test]
 fn thread_query_derives_clock_from_increments_and_filters_visibility() {
     let tmp = TempStore::new("thread-clock");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
-    let objective = [ObjectiveCondition::Pred(id("pred.state.alpha"))];
-    create_thread(
-        &store,
-        &id("thread.main.clock"),
-        &ThreadStatus::Open,
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    let objective = json!([{ "kind": "pred", "id": "pred.state.alpha" }]);
+    seed_thread(
+        &rw,
+        "thread.main.clock",
+        "open",
         &objective,
-        &npc,
-        std::slice::from_ref(&npc),
+        "char.npc.alpha",
+        &["char.npc.alpha"],
         4,
         None,
-        Visibility::Player,
+        None,
+        None,
+        None,
+        "player",
     )
     .expect("create clock thread");
-    create_thread(
-        &store,
-        &id("thread.main.hidden"),
-        &ThreadStatus::Open,
+    seed_thread(
+        &rw,
+        "thread.main.hidden",
+        "open",
         &objective,
-        &npc,
-        std::slice::from_ref(&npc),
+        "char.npc.alpha",
+        &["char.npc.alpha"],
         2,
         None,
-        Visibility::Gm,
+        None,
+        None,
+        None,
+        "gm",
     )
     .expect("create gm thread");
-    // Three progress increments through the REAL append boundary:
-    // +1, +1, then a COMPENSATING -1 (0008-D3: honest sum, no clamp).
+    // Three progress increments as stored chronicle rows (the original
+    // rode the REAL append boundary; the boundary only validates and
+    // writes the same rows): +1, +1, then a COMPENSATING -1
+    // (0008-D3: honest sum, no clamp).
     for (step, seg) in [(0usize, 1i64), (1, 1), (2, -1)] {
-        append_thread_progress(
-            &store,
-            &rec(
-                "p-clock",
-                step,
-                "thread.progress",
-                json!({
-                    "thread": "thread.main.clock",
-                    "segments": seg,
-                    "evidence": format!("p-clock#{step}"),
-                }),
-            ),
-        )
-        .expect("append thread progress");
+        rec(
+            &rw,
+            "p-clock",
+            step,
+            "thread.progress",
+            json!({
+                "thread": "thread.main.clock",
+                "segments": seg,
+                "evidence": format!("p-clock#{step}"),
+            }),
+        );
     }
 
     let gm = narrative::query("thread_query", &ro, &json!({})).expect("GM view");
@@ -491,24 +436,26 @@ fn thread_query_derives_clock_from_increments_and_filters_visibility() {
 #[test]
 fn thread_query_deadline_face_uses_the_injected_day_only() {
     let tmp = TempStore::new("thread-deadline");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
-    let objective = [ObjectiveCondition::Pred(id("pred.state.alpha"))];
-    create_thread(
-        &store,
-        &id("thread.main.sched"),
-        &ThreadStatus::Open,
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    let objective = json!([{ "kind": "pred", "id": "pred.state.alpha" }]);
+    // The original's `ThreadDeadline::Scheduled { day: 10, ..None }`
+    // stores as: deadline_event NULL, scheduled_day 10, window cols
+    // NULL (threads/dal.rs `create_thread`'s Scheduled arm).
+    seed_thread(
+        &rw,
+        "thread.main.sched",
+        "open",
         &objective,
-        &npc,
-        std::slice::from_ref(&npc),
+        "char.npc.alpha",
+        &["char.npc.alpha"],
         2,
-        Some(ThreadDeadline::Scheduled {
-            day: Date::try_from_day_number(10).expect("literal day"),
-            window_start: None,
-            window_end: None,
-        }),
-        Visibility::Player,
+        None,
+        Some(10),
+        None,
+        None,
+        "player",
     )
     .expect("create deadline thread");
 
@@ -551,36 +498,38 @@ fn thread_query_deadline_face_uses_the_injected_day_only() {
 #[test]
 fn thread_query_deadline_face_is_null_without_injection() {
     let tmp = TempStore::new("thread-null");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
-    let objective = [ObjectiveCondition::Pred(id("pred.state.alpha"))];
-    create_thread(
-        &store,
-        &id("thread.main.sched"),
-        &ThreadStatus::Open,
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    let objective = json!([{ "kind": "pred", "id": "pred.state.alpha" }]);
+    seed_thread(
+        &rw,
+        "thread.main.sched",
+        "open",
         &objective,
-        &npc,
-        std::slice::from_ref(&npc),
-        2,
-        Some(ThreadDeadline::Scheduled {
-            day: Date::try_from_day_number(10).expect("literal day"),
-            window_start: None,
-            window_end: None,
-        }),
-        Visibility::Player,
-    )
-    .expect("create deadline thread");
-    create_thread(
-        &store,
-        &id("thread.main.nodeadline"),
-        &ThreadStatus::Open,
-        &objective,
-        &npc,
-        std::slice::from_ref(&npc),
+        "char.npc.alpha",
+        &["char.npc.alpha"],
         2,
         None,
-        Visibility::Player,
+        Some(10),
+        None,
+        None,
+        "player",
+    )
+    .expect("create deadline thread");
+    seed_thread(
+        &rw,
+        "thread.main.nodeadline",
+        "open",
+        &objective,
+        "char.npc.alpha",
+        &["char.npc.alpha"],
+        2,
+        None,
+        None,
+        None,
+        None,
+        "player",
     )
     .expect("create deadline-less thread");
 
@@ -629,20 +578,23 @@ fn thread_query_deadline_face_is_null_without_injection() {
 #[test]
 fn thread_query_get_mode_and_unknown_id_are_named() {
     let tmp = TempStore::new("thread-get");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
-    let objective = [ObjectiveCondition::Pred(id("pred.state.alpha"))];
-    create_thread(
-        &store,
-        &id("thread.main.x"),
-        &ThreadStatus::Open,
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    let objective = json!([{ "kind": "pred", "id": "pred.state.alpha" }]);
+    seed_thread(
+        &rw,
+        "thread.main.x",
+        "open",
         &objective,
-        &npc,
-        std::slice::from_ref(&npc),
+        "char.npc.alpha",
+        &["char.npc.alpha"],
         3,
         None,
-        Visibility::Player,
+        None,
+        None,
+        None,
+        "player",
     )
     .expect("create thread");
 
@@ -680,38 +632,39 @@ fn thread_query_get_mode_and_unknown_id_are_named() {
 #[test]
 fn belief_query_holder_mode_and_bad_holder_refusal() {
     let tmp = TempStore::new("belief-holder");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
-    let org = seed_org(&store, "org.faction.alpha", "Alpha faction");
-    create_belief(
-        &store,
-        &id("belief.knowledge.b1"),
-        &BeliefSubject::Char(npc.clone()),
-        &npc,
-        BeliefStance::Held,
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    seed_org(&rw, "org.faction.alpha", "Alpha faction");
+    let subject_char = json!({ "kind": "char", "id": "char.npc.alpha" });
+    seed_belief(
+        &rw,
+        "belief.knowledge.b1",
+        &subject_char,
+        "char.npc.alpha",
+        "held",
         None,
-        Visibility::Player,
+        "player",
     )
     .expect("create belief b1");
-    create_belief(
-        &store,
-        &id("belief.knowledge.b2"),
-        &BeliefSubject::Char(npc.clone()),
-        &org,
-        BeliefStance::Disbelieved,
+    seed_belief(
+        &rw,
+        "belief.knowledge.b2",
+        &subject_char,
+        "org.faction.alpha",
+        "disbelieved",
         None,
-        Visibility::Player,
+        "player",
     )
     .expect("create belief b2");
-    create_belief(
-        &store,
-        &id("belief.knowledge.b3"),
-        &BeliefSubject::Char(npc.clone()),
-        &npc,
-        BeliefStance::Uncertain,
+    seed_belief(
+        &rw,
+        "belief.knowledge.b3",
+        &subject_char,
+        "char.npc.alpha",
+        "uncertain",
         None,
-        Visibility::Gm,
+        "gm",
     )
     .expect("create gm belief b3");
 
@@ -781,42 +734,43 @@ fn belief_query_holder_mode_and_bad_holder_refusal() {
 #[test]
 fn belief_query_subject_stance_filters_and_combination() {
     let tmp = TempStore::new("belief-subject");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
-    let org = seed_org(&store, "org.faction.alpha", "Alpha faction");
-    create_belief(
-        &store,
-        &id("belief.knowledge.b1"),
-        &BeliefSubject::Char(npc.clone()),
-        &npc,
-        BeliefStance::Held,
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    seed_org(&rw, "org.faction.alpha", "Alpha faction");
+    let subject_char = json!({ "kind": "char", "id": "char.npc.alpha" });
+    seed_belief(
+        &rw,
+        "belief.knowledge.b1",
+        &subject_char,
+        "char.npc.alpha",
+        "held",
         None,
-        Visibility::Player,
+        "player",
     )
     .expect("create belief b1");
-    create_belief(
-        &store,
-        &id("belief.knowledge.b2"),
-        &BeliefSubject::Char(npc.clone()),
-        &npc,
-        BeliefStance::Disbelieved,
+    seed_belief(
+        &rw,
+        "belief.knowledge.b2",
+        &subject_char,
+        "char.npc.alpha",
+        "disbelieved",
         None,
-        Visibility::Player,
+        "player",
     )
     .expect("create belief b2");
-    create_belief(
-        &store,
-        &id("belief.knowledge.b3"),
-        &BeliefSubject::Org(org.clone()),
-        &org,
-        BeliefStance::Held,
+    let subject_org = json!({ "kind": "org", "id": "org.faction.alpha" });
+    seed_belief(
+        &rw,
+        "belief.knowledge.b3",
+        &subject_org,
+        "org.faction.alpha",
+        "held",
         None,
-        Visibility::Player,
+        "player",
     )
     .expect("create belief b3");
 
-    let subject_char = json!({ "kind": "char", "id": "char.npc.alpha" });
     let about = narrative::query(
         "belief_query",
         &ro,
@@ -910,44 +864,36 @@ fn belief_query_subject_stance_filters_and_combination() {
 #[test]
 fn belief_query_get_carries_evidence_and_bare_list_works() {
     let tmp = TempStore::new("belief-evidence");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let npc = seed_char(&store, "char.npc.alpha", "Alpha");
-    create_belief(
-        &store,
-        &id("belief.knowledge.b1"),
-        &BeliefSubject::Char(npc.clone()),
-        &npc,
-        BeliefStance::Held,
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    let subject_char = json!({ "kind": "char", "id": "char.npc.alpha" });
+    seed_belief(
+        &rw,
+        "belief.knowledge.b1",
+        &subject_char,
+        "char.npc.alpha",
+        "held",
         None,
-        Visibility::Player,
+        "player",
     )
     .expect("create belief b1");
-    create_belief(
-        &store,
-        &id("belief.knowledge.b2"),
-        &BeliefSubject::Char(npc.clone()),
-        &npc,
-        BeliefStance::Held,
+    seed_belief(
+        &rw,
+        "belief.knowledge.b2",
+        &subject_char,
+        "char.npc.alpha",
+        "held",
         None,
-        Visibility::Player,
+        "player",
     )
     .expect("create belief b2");
-    // Evidence rides the REAL boundaries: a chronicle record, then a
-    // citation link (expressiveness_narrative.rs precedent).
-    chronicle_append(
-        &store,
-        &rec("p-ev", 0, "beat.note", json!({ "note": "evidence" })),
-    )
-    .expect("append evidence record");
-    append_belief_evidence(
-        &store,
-        &id("belief.knowledge.b1"),
-        "p-ev",
-        0,
-        ChronicleProvenance::Simulated,
-    )
-    .expect("append belief evidence");
+    // Evidence rides the stored rows (the original rode the REAL
+    // boundaries: a chronicle record, then a citation link — the link
+    // helper mirrors `append_belief_evidence`'s insert + seq mint).
+    rec(&rw, "p-ev", 0, "beat.note", json!({ "note": "evidence" }));
+    seed_belief_evidence(&rw, "belief.knowledge.b1", "p-ev", 0, "simulated")
+        .expect("append belief evidence");
 
     let got = narrative::query("belief_query", &ro, &json!({ "id": "belief.knowledge.b1" }))
         .expect("get belief");
@@ -1011,36 +957,44 @@ fn belief_query_get_carries_evidence_and_bare_list_works() {
 #[test]
 fn rep_query_faction_mode_projects_derived_standing() {
     let tmp = TempStore::new("rep-faction");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let h1 = seed_char(&store, "char.npc.holder", "Holder one");
-    let h2 = seed_char(&store, "char.npc.other", "Holder two");
-    let f1 = seed_org(&store, "org.faction.alpha", "Alpha faction");
+    seed_char(&rw, "char.npc.holder", "Holder one");
+    seed_char(&rw, "char.npc.other", "Holder two");
+    seed_org(&rw, "org.faction.alpha", "Alpha faction");
     // Evidence record the standing deltas cite (chronicle_live gate).
-    chronicle_append(
-        &store,
-        &rec("p-rep", 0, "beat.note", json!({ "note": "delta" })),
+    rec(&rw, "p-rep", 0, "beat.note", json!({ "note": "delta" }));
+    seed_rep(
+        &rw,
+        "rep.fame.a",
+        "char.npc.holder",
+        "org.faction.alpha",
+        "player",
     )
-    .expect("append evidence record");
-    create_rep(&store, &id("rep.fame.a"), &h1, &f1, Visibility::Player).expect("create rep a");
-    create_rep(&store, &id("rep.fame.b"), &h2, &f1, Visibility::Gm).expect("create rep b");
-    // Two rep.standing deltas through the SAME real boundary (T5 R2).
+    .expect("create rep a");
+    seed_rep(
+        &rw,
+        "rep.fame.b",
+        "char.npc.other",
+        "org.faction.alpha",
+        "gm",
+    )
+    .expect("create rep b");
+    // Two rep.standing deltas as stored chronicle rows (the original
+    // rode the SAME real boundary; it only validates and writes rows).
     for (step, delta) in [(1usize, 5i64), (2, -2)] {
-        chronicle_append(
-            &store,
-            &rec(
-                "p-rep",
-                step,
-                "rep.standing",
-                json!({
-                    "rep": "rep.fame.a",
-                    "delta": delta,
-                    "evidence": { "pass_id": "p-rep", "step_seq": 0 },
-                    "provenance": "observed",
-                }),
-            ),
-        )
-        .expect("append rep.standing delta");
+        rec(
+            &rw,
+            "p-rep",
+            step,
+            "rep.standing",
+            json!({
+                "rep": "rep.fame.a",
+                "delta": delta,
+                "evidence": { "pass_id": "p-rep", "step_seq": 0 },
+                "provenance": "observed",
+            }),
+        );
     }
 
     // GM view: both reps, ordered by rep_id; derived standing faces.
@@ -1080,14 +1034,28 @@ fn rep_query_faction_mode_projects_derived_standing() {
 #[test]
 fn rep_query_holder_and_get_modes_and_retired_refusal() {
     let tmp = TempStore::new("rep-holder");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let h1 = seed_char(&store, "char.npc.holder", "Holder one");
-    let h2 = seed_char(&store, "char.npc.other", "Holder two");
-    let f1 = seed_org(&store, "org.faction.alpha", "Alpha faction");
-    let f2 = seed_org(&store, "org.faction.beta", "Beta faction");
-    create_rep(&store, &id("rep.fame.a"), &h1, &f1, Visibility::Player).expect("create rep a");
-    create_rep(&store, &id("rep.fame.b"), &h2, &f2, Visibility::Player).expect("create rep b");
+    seed_char(&rw, "char.npc.holder", "Holder one");
+    seed_char(&rw, "char.npc.other", "Holder two");
+    seed_org(&rw, "org.faction.alpha", "Alpha faction");
+    seed_org(&rw, "org.faction.beta", "Beta faction");
+    seed_rep(
+        &rw,
+        "rep.fame.a",
+        "char.npc.holder",
+        "org.faction.alpha",
+        "player",
+    )
+    .expect("create rep a");
+    seed_rep(
+        &rw,
+        "rep.fame.b",
+        "char.npc.other",
+        "org.faction.beta",
+        "player",
+    )
+    .expect("create rep b");
 
     // Holder mode: every faction this holder holds rep toward.
     let by_holder = narrative::query("rep_query", &ro, &json!({ "holder": "char.npc.holder" }))
@@ -1107,7 +1075,7 @@ fn rep_query_holder_and_get_modes_and_retired_refusal() {
     // Retired rep → NAMED error: retire_rep deletes the row, so this
     // surface refuses it as a named Query "not found" carrying the raw
     // id (retired ≠ missing is DAL-internal; never a panic — R5).
-    retire_rep(&store, &id("rep.fame.b")).expect("retire rep b");
+    retire_rep(&rw, "rep.fame.b").expect("retire rep b");
     let err = named_err(narrative::query(
         "rep_query",
         &ro,
@@ -1149,14 +1117,28 @@ fn rep_query_holder_and_get_modes_and_retired_refusal() {
 #[test]
 fn rep_query_requires_scope_and_holder_wins_over_faction() {
     let tmp = TempStore::new("rep-scope");
-    let store = tmp.create();
+    let rw = tmp.open_rw();
     let ro = tmp.open_ro();
-    let h1 = seed_char(&store, "char.npc.holder", "Holder one");
-    let h2 = seed_char(&store, "char.npc.other", "Holder two");
-    let f1 = seed_org(&store, "org.faction.alpha", "Alpha faction");
-    let f2 = seed_org(&store, "org.faction.beta", "Beta faction");
-    create_rep(&store, &id("rep.fame.a"), &h1, &f1, Visibility::Player).expect("create rep a");
-    create_rep(&store, &id("rep.fame.b"), &h2, &f2, Visibility::Player).expect("create rep b");
+    seed_char(&rw, "char.npc.holder", "Holder one");
+    seed_char(&rw, "char.npc.other", "Holder two");
+    seed_org(&rw, "org.faction.alpha", "Alpha faction");
+    seed_org(&rw, "org.faction.beta", "Beta faction");
+    seed_rep(
+        &rw,
+        "rep.fame.a",
+        "char.npc.holder",
+        "org.faction.alpha",
+        "player",
+    )
+    .expect("create rep a");
+    seed_rep(
+        &rw,
+        "rep.fame.b",
+        "char.npc.other",
+        "org.faction.beta",
+        "player",
+    )
+    .expect("create rep b");
 
     // Bare call → named InvalidArgs with the exact requirement message.
     let err = named_err(narrative::query("rep_query", &ro, &json!({})));
@@ -1194,7 +1176,7 @@ fn rep_query_requires_scope_and_holder_wins_over_faction() {
 #[test]
 fn dispatch_refuses_the_w_siblings_as_unknown_tool() {
     let tmp = TempStore::new("dispatch");
-    let _store = tmp.create();
+    let _rw = tmp.open_rw();
     let ro = tmp.open_ro();
     for w in [
         "arc_status_update",

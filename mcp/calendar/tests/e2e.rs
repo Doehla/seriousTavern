@@ -54,7 +54,7 @@ CREATE INDEX IF NOT EXISTS chronicle_day_scope_type ON chronicle (day, scope, ty
 
 /// Test-scoped temp store file: unique per test (pid + counter + label),
 /// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule,
-/// mirrors server/tests/mcp_characters.rs).
+/// mirrors mcp/common/tests/support/mod.rs).
 struct TempStore {
     path: PathBuf,
 }
