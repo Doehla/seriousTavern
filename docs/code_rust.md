@@ -141,10 +141,9 @@ Use the standard Cargo layout, each slot for its purpose:
   loop terminations — never on prose; narration gets at most soft token
   checks. Story prompts present the situation WITHOUT naming the tool being
   exercised: tool selection driven by narrative pressure is the behavior
-  under test. A scenario registry declares implemented and placeholder
-  story categories; placeholders must surface visibly, never silently.
-  The in-harness MCP tool path was removed by task 0014; the live-LLM
-  story tier is re-planned under task 0013.
+  under test. A scenario registry (`server/tests/story_registry.rs`)
+  declares implemented and placeholder story categories; placeholders
+  must surface visibly, never silently.
 - **Examples** — `server/examples/`, runnable via `cargo run -p
   serious-tavern --example <name>`: demonstrate how to use the modules
   from the outside. Keep them compiling (`cargo check -p serious-tavern

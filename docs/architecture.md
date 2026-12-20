@@ -709,6 +709,18 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   single-server rule is untouched: MCP servers are standalone processes
   external clients launch, sharing only the read-only store-file
   contract — not a second runtime service.
+- **2026-12-20 — Story-tier GM loop is test-side; hand-rolled MCP
+  JSON-RPC client** (task 0013). The story-driven integration tier's GM
+  loop lives test-side and speaks the OpenAI chat-completions-with-tools
+  protocol directly over the existing `Transport` seam
+  (`server/src/llm/transport.rs`); `run_wired_turn` is the §9 join
+  point, unchanged. Rationale: task 0014 made the harness a pure game
+  backend with the production GM an external client by design, so the
+  test GM is a test-side client, not product code; MCP tools are reached
+  by spawning the real standalone `mcp-<domain> --store` binaries (the
+  e2e reference shape) over a hand-rolled JSON-RPC stdio client — the
+  minimal-deps rule (rmcp client features were removed by 0014 and stay
+  removed). Zero product-code and zero dependency changes for the tier.
 
 ## Open questions
 
@@ -830,3 +842,9 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   (simulation/batch.rs, schedule.rs ×2, tick.rs — tick.rs carries the
   required explanatory comment) predates Phase 6; zero new `#[allow]`s
   were introduced.
+- RO MCP readers can only ever see `main` (task 0013-T2 finding):
+  checkout state is not persisted in the store file, so production story
+  visibility needs HEAD persistence, a `--branch` flag on the MCP
+  servers, or a publish step in product code; the test-side publish (the
+  T2 resolution) is sufficient for the story tier's consultation-level
+  assertions — the product question stays OPEN.
