@@ -19,7 +19,8 @@
 //!   endpoint, keyless by construction (`api_key_env: None` ⇒ no
 //!   `Authorization` header; pinned in D2-5).
 //! - D5: the S1 smoke mirror — T2's scripted S1 story over the REAL
-//!   endpoint, with SOFT assertions (T4+ owns the hard live pins).
+//!   endpoint, with SOFT assertions. T4 appended the hard live mirrors
+//!   (`s1_cairnhold_gate_live_mirror` / `s2_pass_crossing_live_mirror`).
 //!
 //! Determinism rules: the default gate is wall-clock-free and
 //! network-free; only the timeouts are real, and only on the opt-in
@@ -39,11 +40,12 @@ use serious_tavern::llm::{
     ChatMsg, FakeTransport, HttpRequest, HttpResponse, HttpTransport, LlmClient, LlmConfig,
     LlmError, Profile, Registry, Role, Transport, WireFormat,
 };
-use serious_tavern::pipeline::WiredTurnReport;
+use serious_tavern::memory::UnitKind;
+use serious_tavern::pipeline::{WiredTurnReport, valid_pass_id};
 
 use story_driver::{
-    GmBudgets, McpChild, env_from, gm_loop, join_turn, materialize, openai_tools, pass_id_for,
-    seed_story_world, story_journal, story_store_path,
+    GmBudgets, McpChild, Termination, collect_turn_artifacts, env_from, gm_loop, join_turn,
+    materialize, openai_tools, pass_id_for, seed_story_world, story_journal, story_store_path,
 };
 
 // --- D1: the probe contract (env vars + pure decision + bounded I/O) ---------
@@ -210,10 +212,22 @@ async fn live_endpoint() -> Option<LiveEndpoint> {
 fn probe_decision_skips_when_base_url_unset() {
     let env = BTreeMap::new();
     match probe_decision(&env) {
-        ProbeOutcome::Skip { reason } => assert!(
-            reason.contains(BASE_URL_ENV),
-            "skip reason names the variable: {reason}"
-        ),
+        ProbeOutcome::Skip { reason } => {
+            // NIT-3 (T4/D7): pin the FULL 0012 warning string VERBATIM
+            // — the em dash (U+2014) is part of the contract, pinned as
+            // a LITERAL (not via `BASE_UNSET_REASON`, which the warning
+            // re-derives from). A drift in either string fails here,
+            // loudly. The original contains-assertion stays below.
+            assert_eq!(
+                reason,
+                "ST_LLM_TEST_BASE_URL unset — set it to an OpenAI-compatible /v1 endpoint to run",
+                "the 0012 skip string VERBATIM (em dash U+2014 included)"
+            );
+            assert!(
+                reason.contains(BASE_URL_ENV),
+                "skip reason names the variable: {reason}"
+            );
+        }
         other => panic!("expected Skip for unset base url, got {other:?}"),
     }
 }
@@ -304,11 +318,14 @@ fn live_client_is_keyless_and_urls_from_registry() {
     let requests = fake.requests();
     assert_eq!(requests.len(), 1, "exactly one request recorded");
     let request = &requests[0];
+    // NIT-3 (T4/D7): the keyless pin is CASE-INSENSITIVE — a proxy or
+    // future transport adding `authorization` (any casing) must fail
+    // this pin, not slip past an exact-case comparison.
     assert!(
         request
             .headers
             .iter()
-            .all(|(name, _)| name != "Authorization"),
+            .all(|(name, _)| !name.eq_ignore_ascii_case("authorization")),
         "keyless endpoint sends no auth header: {:?}",
         request.headers.iter().map(|(n, _)| n).collect::<Vec<_>>()
     );
@@ -575,5 +592,503 @@ async fn s1_smoke_story_runs_live() {
             *per_pass.entry(row.pass_id.as_str()).or_insert(0) += 1;
         }
         eprintln!("live smoke chronicle rows per pass: {per_pass:?}");
+    }
+}
+
+// --- T4: the S1+S2 live mirrors (hard live pins, D4) --------------------------
+
+/// The frozen `lore_query` not-implemented error, caller-visible
+/// VERBATIM — the same contract pin as story_scripts.rs (per-binary
+/// duplication is the established pattern). CONTRACT pin (D3, R-T4-2):
+/// the §1.6 implementation INTENTIONALLY breaks it — the re-pin is one
+/// line each (scripted + this mirror), never a bug.
+const LORE_QUERY_NOT_IMPLEMENTED: &str = "MCP query lore_query failed: not implemented until the §1.6 visibility/audience wiring lands (name-only catalog entry)";
+
+/// The T4 mirror story ids (D4): kebab-case (pass `validate_story_name`);
+/// pass ids derive snake_case via `pass_id_for` — the two grammars stay
+/// distinct (the scripted tier pins the derivation).
+const S1_STORY_ID: &str = "story-cairnhold-gate";
+/// The T4 S2 mirror story id (D4).
+const S2_STORY_ID: &str = "story-pass-crossing";
+
+/// The T4 S1 situation prompts (verbatim — prompts name the SITUATION,
+/// never a tool; the GM chooses from the live catalog).
+const S1_PROMPTS: [&str; 2] = [
+    "The wagon train rolls up to the Cairnhold gate at dusk; the gate-keeper wants to know whether the manifest may pass as written.",
+    "The gate-keeper asks what the ledger says about the train's readiness.",
+];
+/// The T4 S2 situation prompt (verbatim — names the SITUATION, never a
+/// tool).
+const S2_PROMPT: &str = "A caravan master asks whether the old pass road can be crossed before spring; the gate-keeper consults what the town records truly know about the pass.";
+
+/// Collect every `entry_id` from a `rule_fetch_applicable` result —
+/// LOCAL copy of story_loop.rs's private parse (D5: deliberate
+/// duplication; the scripted tier keeps its own copy too).
+fn fetched_entry_ids(result_verbatim: &str) -> Vec<String> {
+    let parsed: Value =
+        serde_json::from_str(result_verbatim).expect("rule_fetch_applicable result is JSON");
+    parsed["modules"]
+        .as_array()
+        .expect("modules array")
+        .iter()
+        .flat_map(|module| module["entries"].as_array().expect("entries array"))
+        .map(|entry| {
+            entry["entry_id"]
+                .as_str()
+                .expect("entry_id string")
+                .to_string()
+        })
+        .collect()
+}
+
+/// The S1 live mirror (T4/D4): the `story-cairnhold-gate` scripted
+/// story over the REAL endpoint. The probe gates BEFORE any I/O (skip
+/// ⇒ visible warning + PASS). HARD pins: named termination
+/// SceneComplete; `rule_fetch_applicable` consulted (≥1 call, every
+/// call `!is_error`, the pack's cargo-load procedure contained);
+/// model-independent invariants (pass-id derivation; one join record
+/// per turn with the derived id; every non-degraded join wrote EXACTLY
+/// 2 chronicle rows — summary row == the wired summary VERBATIM,
+/// tracker row rtype; turn-1 recall empty + turn-2 recall continuity).
+/// SOFT (warn-only): `tracker_read` consultation; prose tokens. The
+/// join stays BEST-EFFORT (the D5 pattern): a degraded join warns and
+/// skips that turn's artifact pins — never propagates.
+#[tokio::test]
+async fn s1_cairnhold_gate_live_mirror() {
+    // THE gate (D1/D5, load-bearing): probe FIRST — before ANY
+    // materialize/spawn/I/O. Vars unset ⇒ one env-map build + the pure
+    // decision + the warning, and the test PASSES.
+    let Some(ep) = live_endpoint().await else {
+        return;
+    };
+
+    let (parent, created) = materialize(S1_STORY_ID, "story cairnhold gate live");
+    let store = created.store.clone();
+    seed_story_world(&store);
+
+    // The child opens the store file AFTER the seeds commit (the T2
+    // ordering contract: the seeded world is durable on return).
+    let mut child = McpChild::spawn("rules", &story_store_path(&parent));
+    let tools = openai_tools(&child.list_tools());
+
+    // D3/D4 wiring (the smoke pattern, reused as-is): TWO independent
+    // bounded transports, keyless empty env, URL from the endpoint.
+    let gm_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let client_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let registry = live_registry(&ep.base_url, &ep.model);
+    let client = LlmClient::with_env(
+        env_from(&[]),
+        Arc::clone(&registry),
+        Arc::new(client_transport),
+    );
+    let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
+    let journal = story_journal(&parent);
+
+    // Best-effort join stash (D5 pattern): one JoinRecord per turn.
+    let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let stash_for_loop = Arc::clone(&stash);
+
+    let script: Vec<String> = S1_PROMPTS.iter().map(|prompt| prompt.to_string()).collect();
+    let run = gm_loop(
+        &gm_transport,
+        &url,
+        &ep.model,
+        &tools,
+        GENEROUS,
+        &script,
+        &mut child,
+        |turn_idx, report| {
+            let pass_id = pass_id_for(S1_STORY_ID, turn_idx + 1);
+            let transcript = report.transcript.clone();
+            let stash = Arc::clone(&stash_for_loop);
+            // Per-call REFERENCE captures (T2/T3 pattern).
+            let store_ref = &store;
+            let client_ref = &client;
+            let journal_ref = &journal;
+            let registry_ref = &registry;
+            async move {
+                match join_turn(
+                    store_ref,
+                    client_ref,
+                    journal_ref,
+                    registry_ref,
+                    &pass_id,
+                    transcript,
+                )
+                .await
+                {
+                    Ok(wired) => {
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: Some(wired),
+                            degraded: None,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Best-effort (D5): warn + RECORD, never
+                        // propagate — gm_loop panics on join Err.
+                        let message = err.to_string();
+                        eprintln!("live join degraded after turn {}: {message}", turn_idx + 1);
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: None,
+                            degraded: Some(message),
+                        });
+                        Ok(())
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    child.kill();
+
+    eprintln!(
+        "live S1 mirror terminated: {:?} (endpoint {}, model {})",
+        run.termination, ep.base_url, ep.model
+    );
+
+    // --- HARD pins (T4/D4) --------------------------------------------------
+
+    // Named termination: every script turn finished on narration.
+    assert_eq!(
+        run.termination,
+        Termination::SceneComplete,
+        "the run ends named (a budget exhaustion live is a finding)"
+    );
+    assert_eq!(run.turns.len(), script.len(), "both script turns ran");
+
+    // Pass-id derivation stays valid live (model-independent).
+    for idx in 0..run.turns.len() {
+        let pass_id = pass_id_for(S1_STORY_ID, idx + 1);
+        assert!(
+            valid_pass_id(&pass_id),
+            "derived pass id is valid: {pass_id}"
+        );
+    }
+
+    // rule_fetch_applicable (HARD): consulted at least once; EVERY call
+    // succeeded and contained the pack's cargo-load procedure.
+    let mut fetch_calls = 0usize;
+    for turn in &run.turns {
+        for entry in &turn.tool_trace {
+            if entry.tool != "rule_fetch_applicable" {
+                continue;
+            }
+            fetch_calls += 1;
+            assert!(
+                !entry.is_error,
+                "rule_fetch_applicable succeeded: {}",
+                entry.result_verbatim
+            );
+            let entry_ids = fetched_entry_ids(&entry.result_verbatim);
+            assert!(
+                entry_ids.iter().any(|id| id == "rule.procedure.cargo-load"),
+                "fetched rules include the pack procedure: {entry_ids:?}"
+            );
+        }
+    }
+    assert!(fetch_calls > 0, "the live GM consulted the rules child");
+
+    // tracker_read (SOFT): warn-if-absent — the live GM may reach the
+    // tracker through another route or not at all.
+    let tracker_consulted = run.turns.iter().any(|turn| {
+        turn.tool_trace
+            .iter()
+            .any(|entry| entry.tool == "tracker_read")
+    });
+    if !tracker_consulted {
+        eprintln!("live S1 SOFT: tracker_read never consulted (warn-only)");
+    }
+
+    // Prose tokens (SOFT): ≥1 of gate/manifest/wagon in the narration,
+    // case-insensitive — warn-only (the token set is heuristic).
+    let narration: String = run
+        .turns
+        .iter()
+        .filter_map(|turn| turn.narration.as_deref())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lowered = narration.to_lowercase();
+    let tokens = ["gate", "manifest", "wagon"];
+    if !tokens.iter().any(|&token| lowered.contains(token)) {
+        eprintln!("live S1 SOFT: no prose token in narration: {narration:?}");
+    }
+
+    // Join records + artifacts (HARD, model-independent): one record
+    // per turn with the derived pass id; every non-degraded join wrote
+    // EXACTLY 2 chronicle rows — summary row == the wired summary
+    // VERBATIM (live summaries are model output: pin fidelity, not a
+    // frozen string), tracker row rtype only (content is live output).
+    let stashed = stash.lock().expect("join stash");
+    assert_eq!(stashed.len(), run.turns.len(), "one join record per turn");
+    for (idx, (turn, record)) in run.turns.iter().zip(stashed.iter()).enumerate() {
+        assert_eq!(record.pass_id, pass_id_for(S1_STORY_ID, idx + 1));
+        let Some(wired) = &record.wired else {
+            eprintln!(
+                "live S1 turn {}: join degraded — artifact pins skipped ({})",
+                idx + 1,
+                record.degraded.as_deref().unwrap_or("unknown")
+            );
+            continue;
+        };
+        let artifacts =
+            collect_turn_artifacts(&store, &record.pass_id, turn, wired).expect("artifacts");
+        assert_eq!(
+            artifacts.chronicle_rows.len(),
+            2,
+            "summary + tracker rows only"
+        );
+        let summary_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 0)
+            .expect("summary row");
+        assert_eq!(summary_row.rtype, "summary");
+        assert_eq!(
+            summary_row.payload["summary"],
+            json!(wired.turn.summary),
+            "summary row carries the wired summary verbatim"
+        );
+        let tracker_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 1)
+            .expect("tracker row");
+        assert_eq!(tracker_row.rtype, "scene_tracker");
+    }
+
+    // Recall shape (HARD, model-independent; only where the joins
+    // succeeded): turn 1's recall is EMPTY; turn 2's recall surfaces
+    // turn 1's promoted summary (join_turn's embedding write makes it
+    // reachable — the scripted tier pins the same invariants).
+    if let (Some(first), Some(second)) = (stashed.first(), stashed.get(1)) {
+        if let Some(wired) = &first.wired {
+            assert!(
+                wired.recall_items.is_empty(),
+                "turn-1 recall is empty: {:?}",
+                wired.recall_items
+            );
+        }
+        // Turn 2 continuity requires turn 1's join to have succeeded
+        // (its embedding write is what makes the summary recallable).
+        if let (Some(_), Some(wired2)) = (&first.wired, &second.wired) {
+            let summary_id = format!("{}#0", first.pass_id);
+            assert!(
+                wired2
+                    .recall_items
+                    .iter()
+                    .any(|item| item.unit_kind == UnitKind::Summary && item.id == summary_id),
+                "turn-2 recall surfaces turn-1's summary: {:?}",
+                wired2.recall_items
+            );
+        }
+    }
+}
+
+/// The S2 live mirror (T4/D4): the `story-pass-crossing` scripted
+/// story (lore child, ONE turn) over the REAL endpoint. The probe
+/// gates BEFORE any I/O (skip ⇒ visible warning + PASS). HARD pins:
+/// named termination SceneComplete; `lore_query` consulted with the
+/// frozen not-implemented error VERBATIM (CONTRACT pin — D3: the §1.6
+/// implementation intentionally breaks it; re-pin is one line each
+/// here + story_scripts.rs); model-independent invariants (pass-id
+/// derivation; one join record with the derived id; the non-degraded
+/// join wrote EXACTLY 2 chronicle rows — summary row == the wired
+/// summary VERBATIM, tracker row rtype; single-turn recall EMPTY).
+/// SOFT (warn-only): prose tokens ("pass"/"snow"/"cross"). The join
+/// stays BEST-EFFORT (the D5 pattern): a degraded join warns and
+/// skips the artifact pins — never propagates.
+#[tokio::test]
+async fn s2_pass_crossing_live_mirror() {
+    // THE gate (D1/D5, load-bearing): probe FIRST — before ANY
+    // materialize/spawn/I/O. Vars unset ⇒ one env-map build + the pure
+    // decision + the warning, and the test PASSES.
+    let Some(ep) = live_endpoint().await else {
+        return;
+    };
+
+    let (parent, created) = materialize(S2_STORY_ID, "story pass crossing live");
+    let store = created.store.clone();
+    seed_story_world(&store);
+
+    // The LORE child (first spawn outside mcp/rules at story scale —
+    // D9 unknown #2: a misbehaving child is a FINDING, not a pin
+    // change); opened AFTER the seeds commit (T2 ordering contract).
+    let mut child = McpChild::spawn("lore", &story_store_path(&parent));
+    let tools = openai_tools(&child.list_tools());
+
+    // D3/D4 wiring (the smoke pattern, reused as-is).
+    let gm_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let client_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let registry = live_registry(&ep.base_url, &ep.model);
+    let client = LlmClient::with_env(
+        env_from(&[]),
+        Arc::clone(&registry),
+        Arc::new(client_transport),
+    );
+    let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
+    let journal = story_journal(&parent);
+
+    // Best-effort join stash (D5 pattern): one JoinRecord per turn.
+    let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let stash_for_loop = Arc::clone(&stash);
+
+    let script = vec![S2_PROMPT.to_string()];
+    let run = gm_loop(
+        &gm_transport,
+        &url,
+        &ep.model,
+        &tools,
+        GENEROUS,
+        &script,
+        &mut child,
+        |turn_idx, report| {
+            let pass_id = pass_id_for(S2_STORY_ID, turn_idx + 1);
+            let transcript = report.transcript.clone();
+            let stash = Arc::clone(&stash_for_loop);
+            // Per-call REFERENCE captures (T2/T3 pattern).
+            let store_ref = &store;
+            let client_ref = &client;
+            let journal_ref = &journal;
+            let registry_ref = &registry;
+            async move {
+                match join_turn(
+                    store_ref,
+                    client_ref,
+                    journal_ref,
+                    registry_ref,
+                    &pass_id,
+                    transcript,
+                )
+                .await
+                {
+                    Ok(wired) => {
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: Some(wired),
+                            degraded: None,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Best-effort (D5): warn + RECORD, never
+                        // propagate — gm_loop panics on join Err.
+                        let message = err.to_string();
+                        eprintln!("live join degraded after turn {}: {message}", turn_idx + 1);
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: None,
+                            degraded: Some(message),
+                        });
+                        Ok(())
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    child.kill();
+
+    eprintln!(
+        "live S2 mirror terminated: {:?} (endpoint {}, model {})",
+        run.termination, ep.base_url, ep.model
+    );
+
+    // --- HARD pins (T4/D4) --------------------------------------------------
+
+    // Named termination: the one script turn finished on narration.
+    assert_eq!(
+        run.termination,
+        Termination::SceneComplete,
+        "the run ends named (a budget exhaustion live is a finding)"
+    );
+    assert_eq!(run.turns.len(), 1, "the one script turn ran");
+
+    // Pass-id derivation stays valid live (model-independent).
+    let pass1 = pass_id_for(S2_STORY_ID, 1);
+    assert!(valid_pass_id(&pass1), "derived pass id is valid: {pass1}");
+
+    // lore_query (HARD — CONTRACT pin, D3): consulted at least once;
+    // EVERY call answers the frozen not-implemented error VERBATIM.
+    let mut lore_calls = 0usize;
+    for turn in &run.turns {
+        for entry in &turn.tool_trace {
+            if entry.tool != "lore_query" {
+                continue;
+            }
+            lore_calls += 1;
+            assert!(entry.is_error, "the gap answers is_error");
+            assert_eq!(
+                entry.result_verbatim, LORE_QUERY_NOT_IMPLEMENTED,
+                "the frozen not-implemented string VERBATIM (contract pin, D3)"
+            );
+        }
+    }
+    assert!(lore_calls > 0, "the live GM consulted the lore child");
+
+    // Prose tokens (SOFT): ≥1 of pass/snow/cross in the narration,
+    // case-insensitive — warn-only (the token set is heuristic).
+    let narration: String = run
+        .turns
+        .iter()
+        .filter_map(|turn| turn.narration.as_deref())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lowered = narration.to_lowercase();
+    let tokens = ["pass", "snow", "cross"];
+    if !tokens.iter().any(|&token| lowered.contains(token)) {
+        eprintln!("live S2 SOFT: no prose token in narration: {narration:?}");
+    }
+
+    // Join records + artifacts (HARD, model-independent): one record
+    // with the derived pass id; the non-degraded join wrote EXACTLY 2
+    // chronicle rows — summary row == the wired summary VERBATIM
+    // (fidelity pin, not a frozen string), tracker row rtype only.
+    let stashed = stash.lock().expect("join stash");
+    assert_eq!(stashed.len(), run.turns.len(), "one join record per turn");
+    for (idx, (turn, record)) in run.turns.iter().zip(stashed.iter()).enumerate() {
+        assert_eq!(record.pass_id, pass_id_for(S2_STORY_ID, idx + 1));
+        let Some(wired) = &record.wired else {
+            eprintln!(
+                "live S2 turn {}: join degraded — artifact pins skipped ({})",
+                idx + 1,
+                record.degraded.as_deref().unwrap_or("unknown")
+            );
+            continue;
+        };
+        // Recall shape (HARD, model-independent): the single turn's
+        // recall is EMPTY (nothing promoted before it ran — the
+        // scripted tier pins the same invariant).
+        assert!(
+            wired.recall_items.is_empty(),
+            "single-turn recall is empty: {:?}",
+            wired.recall_items
+        );
+        let artifacts =
+            collect_turn_artifacts(&store, &record.pass_id, turn, wired).expect("artifacts");
+        assert_eq!(
+            artifacts.chronicle_rows.len(),
+            2,
+            "summary + tracker rows only"
+        );
+        let summary_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 0)
+            .expect("summary row");
+        assert_eq!(summary_row.rtype, "summary");
+        assert_eq!(
+            summary_row.payload["summary"],
+            json!(wired.turn.summary),
+            "summary row carries the wired summary verbatim"
+        );
+        let tracker_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 1)
+            .expect("tracker row");
+        assert_eq!(tracker_row.rtype, "scene_tracker");
     }
 }
