@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use serious_tavern::beliefs;
 use serious_tavern::calendar::{self, CalendarSurface};
 use serious_tavern::campaign::{CreatedStory, CreationInput, Selections, create_story};
@@ -448,4 +448,42 @@ fn seed_pins() {
     let standing =
         reputation::standing_of(store, &entity_id("rep.char.mera-guild")).expect("standing of");
     assert_eq!(standing.standing, 0, "record-only seeds derive zero");
+}
+
+/// T5 review NIT-1: the pack's events.json fixture is the SOURCE of
+/// truth for `seed_fair_event` (story_driver) — the runtime event row
+/// is created test-side because pack event templates are NOT
+/// materialized (campaign/story_materialize.rs). Pin the template's
+/// every field so events.json drift fails loudly here instead of
+/// leaving the seed's "mirrors events.json VERBATIM" claim stale;
+/// the S3 story's seed↔declaration coherence pin then inherits the
+/// chain (fixture → seed → tool trace).
+#[test]
+fn event_template_fixture_pin() {
+    let events_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cairnhold/events.json");
+    let raw = fs::read_to_string(&events_path).expect("the committed pack carries events.json");
+    let parsed: Value = serde_json::from_str(&raw).expect("events.json parses");
+    let events = parsed["events"].as_array().expect("events array");
+    assert_eq!(
+        events.len(),
+        1,
+        "the pack carries exactly one event template (the fair)"
+    );
+    let event = &events[0];
+    assert_eq!(event["event_id"], json!("event.story.caravan-arrival"));
+    assert_eq!(event["scope_anchor"], json!("scope.town.cairnhold"));
+    assert_eq!(
+        event["scheduled_day"],
+        json!(101),
+        "the fair is day 101 (Y1 M4 D12) — seed_fair_event mirrors this verbatim"
+    );
+    assert_eq!(event["window_start"], Value::Null);
+    assert_eq!(event["window_end"], Value::Null);
+    assert_eq!(event["player_agreed"], json!(false));
+    assert_eq!(event["undecided"], json!(false));
+    assert_eq!(event["world_event"], json!(false));
+    assert_eq!(event["visibility"], json!("player"));
+    assert_eq!(event["prereqs"], json!([]));
+    assert_eq!(event["resource_reqs"], json!([]));
 }

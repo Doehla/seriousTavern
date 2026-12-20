@@ -23,17 +23,22 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use serious_tavern::calendar::{
+    CalendarSurface, Date, DeclaredCalendar, Ymd, get_current_day, get_declaration,
+};
 use serious_tavern::llm::FakeTransport;
 use serious_tavern::memory::UnitKind;
 use serious_tavern::pipeline::{WiredTurnReport, valid_pass_id};
+use serious_tavern::reputation::standing_of;
 use serious_tavern::store::Store;
 use serious_tavern::visibility::Visibility;
 
 use story_driver::{
-    GmBudgets, GmRunReport, McpChild, TempParent, Termination, collect_turn_artifacts, entity_id,
-    gm_loop, gm_narration_response, gm_tool_call_response, join_turn, materialize, openai_tools,
-    pass_id_for, seed_story_world, story_journal, story_registry, story_store_path, summary_text,
-    test_client, wired_responses,
+    GmBudgets, GmMcp, GmRunReport, McpChild, StoryMcp, TempParent, Termination,
+    collect_turn_artifacts, entity_id, gm_loop, gm_narration_response, gm_tool_call_response,
+    join_turn, materialize, openai_tools, pass_id_for, seed_calendar_day, seed_fair_event,
+    seed_npc_world, seed_story_world, story_journal, story_registry, story_store_path,
+    summary_text, test_client, wired_responses,
 };
 
 /// The S1 deep-lore answer string (fixture verbatim): it exists ONLY
@@ -72,6 +77,32 @@ const S2_LABEL: &str = "story pass crossing";
 /// S2 situation prompt (D1): ONE turn, names the SITUATION, never a
 /// tool.
 const S2_PROMPT: &str = "A caravan master asks whether the old pass road can be crossed before spring; the gate-keeper consults what the town records truly know about the pass.";
+
+/// S3 story id (T5/D2): kebab-case, passes `validate_story_name`; the
+/// pass id derives as `story_cairnhold_fair_t1`.
+const S3_STORY_ID: &str = "story-cairnhold-fair";
+/// S3 story label (materialization).
+const S3_LABEL: &str = "story cairnhold fair";
+/// S3 situation prompt (D2): ONE turn, names the SITUATION (the night
+/// before the Caravan Fair), never a tool.
+const S3_PROMPT: &str = "The night before the Caravan Fair, a caravan master asks whether the fair begins tomorrow or later; the answer must be checked against the town's records of the date.";
+/// The seeded calendar INPUT day (D6: an input, not a derived
+/// expectation) — the day BEFORE the fair; `init_play_state` seeds it.
+const S3_SEED_DAY: i64 = 100;
+
+/// S4 story id (T5/D3): kebab-case, passes `validate_story_name`; the
+/// pass id derives as `story_npc_reaction_t1`.
+const S4_STORY_ID: &str = "story-npc-reaction";
+/// S4 story label (materialization).
+const S4_LABEL: &str = "story npc reaction";
+/// S4 situation prompt (D3): ONE turn, names the SITUATION (the player
+/// asks Mera Vale whether she would trust Tobin Crag with the guild's
+/// cargo), never a tool — the GM must consult state before answering.
+const S4_PROMPT: &str = "A caravan master asks Mera Vale whether she would trust Tobin Crag with the guild's cargo; the answer must be checked against what the town's records truly know about Mera.";
+/// The seeded standing-delta INPUT (D6: an input, not a derived
+/// expectation) — the chronicle-backed delta `seed_npc_world` plants
+/// on `rep.char.mera-guild`.
+const S4_SEED_DELTA: i64 = 2;
 
 /// Placeholder endpoint/model — [`FakeTransport`] ignores the URL; the
 /// wire format still carries them (story_loop.rs precedent).
@@ -175,6 +206,77 @@ async fn run_scripted_story(
     )
     .await;
     child.kill();
+
+    let stashed = std::mem::take(&mut *stash.lock().expect("join stash"));
+    (run, stashed)
+}
+
+/// The multi-child sibling (T5/D1/D5): the SAME stash/join pattern as
+/// [`run_scripted_story`], but the GM tool surface is a [`StoryMcp`]
+/// router over ONE child per story-DECLARED domain. NO internal
+/// seeding — the caller seeds BEFORE calling (the children open the
+/// store file once the caller's seeds commit; T2 ordering contract),
+/// because S3's seeds are story-specific (calendar + fair event), not
+/// the shared world seed.
+async fn run_scripted_story_multi(
+    parent: &TempParent,
+    store: &Store,
+    story_id: &str,
+    domains: &[&str],
+    script: &[String],
+    queue: Vec<Value>,
+) -> (GmRunReport, Vec<(String, WiredTurnReport)>) {
+    let mut mcp = StoryMcp::spawn(domains, &story_store_path(parent));
+    let tools = openai_tools(&mcp.list_tools());
+
+    let transport = Arc::new(FakeTransport::new(queue));
+    let client = test_client(Arc::clone(&transport));
+    let journal = story_journal(parent);
+    let registry = story_registry();
+    // Join-closure stash: each turn's (pass_id, wired report) for the
+    // post-run pins (a plain Vec cannot be moved into per-call
+    // futures).
+    let stash: Arc<Mutex<Vec<(String, WiredTurnReport)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let stash_for_loop = Arc::clone(&stash);
+    let run = gm_loop(
+        &*transport,
+        FAKE_URL,
+        FAKE_MODEL,
+        &tools,
+        GENEROUS,
+        script,
+        &mut mcp,
+        |turn_idx, report| {
+            let pass_id = pass_id_for(story_id, turn_idx + 1);
+            let transcript = report.transcript.clone();
+            let stash = Arc::clone(&stash_for_loop);
+            // Capture discipline (T2 pattern): `store` is a Copy
+            // `&Store` (moves as a copy — no E0382); the non-Copy
+            // locals are captured by REFERENCE per call, so `async
+            // move` only ever moves Copy references out of the FnMut
+            // environment.
+            let client_ref = &client;
+            let journal_ref = &journal;
+            let registry_ref = &registry;
+            async move {
+                let wired = join_turn(
+                    store,
+                    client_ref,
+                    journal_ref,
+                    registry_ref,
+                    &pass_id,
+                    transcript,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                stash.lock().expect("join stash").push((pass_id, wired));
+                Ok(())
+            }
+        },
+    )
+    .await;
+    mcp.kill();
 
     let stashed = std::mem::take(&mut *stash.lock().expect("join stash"));
     (run, stashed)
@@ -543,5 +645,448 @@ async fn s2_pass_crossing_pins_frozen_lore_error() {
             .iter()
             .any(|record| record.id == entity_id("lore.town.pass-deep")),
         "gm visibility includes the deep record"
+    );
+}
+
+// --- S3: story-cairnhold-fair (calendar child, 1 turn) -------------------------
+
+/// The S3 scripted pins (T5/D2): the single scripted GM turn
+/// establishes the date and the fair's schedule — `calendar_read_date`
+/// then `event_schedule_inspect` (event_id mode), both answered
+/// without error. Hard: the trace order EXACT, named termination,
+/// pass-id derivation, the DATE TRUTH triple computed through the
+/// server calendar surface (invariant 5 — never hardcoded), the
+/// FESTIVAL CONSISTENCY derivation (the composed festival day == the
+/// event's scheduled day, and today < festival day, as derived
+/// numbers), EXACTLY 2 chronicle rows per the T4 pattern, empty
+/// single-turn recall. Narration is SOFT (test-authored
+/// `summary_text(1)`).
+#[tokio::test]
+async fn s3_cairnhold_fair_pins_date_and_festival() {
+    let (parent, created) = materialize(S3_STORY_ID, S3_LABEL);
+    let store = created.store.clone();
+
+    // S3 seeding (D2): the calendar play state + the fair event row,
+    // committed BEFORE the children spawn (T2 ordering contract). S3
+    // does NOT need the shared world seed — its tools read only
+    // calendar/event state.
+    seed_calendar_day(&store, S3_SEED_DAY);
+    seed_fair_event(&store);
+
+    // S3 FIFO (D1): the date read + the schedule inspect + narration,
+    // then the wired responses.
+    let mut queue = vec![
+        gm_tool_call_response("call_date", "calendar_read_date", json!({})),
+        gm_tool_call_response(
+            "call_fair",
+            "event_schedule_inspect",
+            json!({"event_id": "event.story.caravan-arrival"}),
+        ),
+        gm_narration_response(&summary_text(1)),
+    ];
+    queue.extend(wired_responses(1));
+
+    let script = vec![S3_PROMPT.to_string()];
+    let (run, stashed) =
+        run_scripted_story_multi(&parent, &store, S3_STORY_ID, &["calendar"], &script, queue).await;
+
+    // Run-level pins (D2-1): one named termination; the one script
+    // turn ran.
+    assert_eq!(run.termination, Termination::SceneComplete);
+    assert_eq!(run.turns.len(), 1, "the one script turn ran");
+
+    // Pass-id derivation — kebab story id → snake pass id, satisfying
+    // the product's `valid_pass_id` grammar.
+    let pass1 = pass_id_for(S3_STORY_ID, 1);
+    assert_eq!(pass1, "story_cairnhold_fair_t1");
+    assert!(valid_pass_id(&pass1));
+
+    let turn = &run.turns[0];
+    assert_eq!(turn.termination, Termination::SceneComplete);
+    assert!(turn.degradations.is_empty(), "no degradations in S3");
+
+    // Trace order EXACT (D2-2): the date read, then the schedule
+    // inspect.
+    assert_eq!(turn.tool_trace.len(), 2, "date read + schedule inspect");
+    assert_eq!(turn.tool_trace[0].tool, "calendar_read_date");
+    assert_eq!(turn.tool_trace[0].arguments, json!({}));
+    assert!(!turn.tool_trace[0].is_error);
+    assert_eq!(turn.tool_trace[1].tool, "event_schedule_inspect");
+    assert_eq!(
+        turn.tool_trace[1].arguments,
+        json!({"event_id": "event.story.caravan-arrival"})
+    );
+    assert!(!turn.tool_trace[1].is_error);
+
+    // DATE TRUTH (D2-3, invariant 5): the expected triple is computed
+    // through the server calendar surface — the server-side mirror of
+    // the tool's computation (the literal format strings are pinned
+    // ONCE in story_pack.rs; this tier stays derivation-based).
+    let current_day = get_current_day(&store)
+        .expect("get_current_day")
+        .expect("the seeded play state exists");
+    // Seed INPUT sanity (T5 review MINOR-1, mirrors S4's standing input
+    // pin): the seeded day IS the input — a silent seed drift must fail
+    // loudly HERE, not pass as "internally consistent" through the
+    // derivation pins below (they compute both sides through the same
+    // surface for the same — possibly wrong — day). Invariant 5 intact:
+    // the seeded day is an INPUT, asserted as such.
+    assert_eq!(
+        current_day, S3_SEED_DAY,
+        "seed input sanity: the seeded calendar day IS the input"
+    );
+    let structure = get_declaration(&store, &entity_id("cal.town.cairnhold"))
+        .expect("get_declaration")
+        .expect("the selected calendar module is declared");
+    let cal = DeclaredCalendar::new(structure);
+    let current_date = Date::try_from_day_number(current_day).expect("day number in range");
+    let expected_player = cal.format_player(current_date).expect("format_player");
+    let expected_in_fiction = cal
+        .format_in_fiction(current_date)
+        .expect("format_in_fiction");
+    let read_result: Value = serde_json::from_str(&turn.tool_trace[0].result_verbatim)
+        .expect("calendar_read_date result JSON");
+    assert_eq!(
+        read_result,
+        json!({
+            "day": current_day,
+            "player": expected_player,
+            "in_fiction": expected_in_fiction,
+        }),
+        "the tool's date triple equals the server surface's computation"
+    );
+
+    // FESTIVAL CONSISTENCY (D2-4, invariant 5): the festival day is
+    // composed from the DECLARATION's festival data (never a literal),
+    // and the inspected event's scheduled day equals it — pack
+    // coherence (events.json `scheduled_day` == festival day_number) —
+    // while today stays strictly before it (the night-before premise,
+    // asserted as the two derived numbers).
+    let festival = cal
+        .structure()
+        .festivals
+        .iter()
+        .find(|candidate| candidate.name == "Caravan Fair")
+        .expect("the declaration carries the Caravan Fair festival");
+    let festival_day = cal
+        .compose(Ymd {
+            year: 1,
+            month: festival.month,
+            day: festival.day,
+        })
+        .expect("the festival date composes")
+        .day_number();
+    let inspect_result: Value = serde_json::from_str(&turn.tool_trace[1].result_verbatim)
+        .expect("event_schedule_inspect result JSON");
+    let events = inspect_result.as_array().expect("inspect returns an array");
+    assert_eq!(events.len(), 1, "event_id mode returns exactly one event");
+    assert_eq!(
+        events[0]["event_id"],
+        json!("event.story.caravan-arrival"),
+        "the inspected event is the seeded fair"
+    );
+    let scheduled_day = events[0]["scheduled_day"]
+        .as_i64()
+        .expect("scheduled_day is a day number");
+    assert_eq!(
+        scheduled_day, festival_day,
+        "the fair's scheduled day IS the declared festival day"
+    );
+    assert!(
+        current_day < festival_day,
+        "the night-before premise: today ({current_day}) precedes the festival ({festival_day})"
+    );
+
+    // Narration is SOFT (D2-6): present, content not pinned.
+    assert!(turn.narration.is_some(), "the turn ends on narration");
+
+    // Join (D2-7): ran once, with the derived pass id.
+    assert_eq!(stashed.len(), 1);
+    assert_eq!(stashed[0].0, pass1);
+
+    // Wired turn 1: verbatim summary; recall EMPTY (single turn —
+    // nothing promoted before it ran).
+    let wired1 = &stashed[0].1;
+    assert_eq!(wired1.turn.summary, summary_text(1), "summary verbatim");
+    assert!(
+        wired1.recall_items.is_empty(),
+        "single-turn recall is empty: {:?}",
+        wired1.recall_items
+    );
+
+    // Chronicle artifacts (D2-5, T4 pattern): EXACTLY 2 rows for the
+    // one pass; the summary row pins the verbatim text, the tracker
+    // row pins the schema-checked fields (the driver's fixed
+    // wired-input slot values — story-independent).
+    let artifacts = collect_turn_artifacts(&store, &pass1, turn, wired1).expect("artifacts t1");
+    assert_eq!(
+        artifacts.chronicle_rows.len(),
+        2,
+        "summary + tracker rows only"
+    );
+    let summary_row = artifacts
+        .chronicle_rows
+        .iter()
+        .find(|row| row.step_seq == 0)
+        .expect("summary row");
+    assert_eq!(summary_row.rtype, "summary");
+    assert_eq!(
+        summary_row.payload["summary"],
+        json!(summary_text(1)),
+        "summary content verbatim"
+    );
+    let tracker_row = artifacts
+        .chronicle_rows
+        .iter()
+        .find(|row| row.step_seq == 1)
+        .expect("tracker row");
+    assert_eq!(tracker_row.rtype, "scene_tracker");
+    assert_eq!(
+        tracker_row.payload["time"],
+        json!("dusk"),
+        "tracker verbatim"
+    );
+    assert_eq!(
+        tracker_row.payload["location"],
+        json!("the gate"),
+        "tracker verbatim"
+    );
+}
+
+// --- S4: story-npc-reaction (characters+edges+narrative children, 1 turn) --------
+
+/// The S4 scripted pins (T5/D3): the single scripted GM turn answers
+/// the "would Mera trust Tobin with the guild's cargo?" question by
+/// consulting state FIRST — `char_query` (get mode), `edge_query`
+/// (root/derived view), `rep_query` (holder mode), `belief_query`
+/// (holder mode) — all answered without error, THEN narration. Hard:
+/// the trace order EXACT (the S4-specific ordering acceptance — the
+/// state-consultation queries precede the response), named
+/// termination, pass-id derivation, the DERIVED STANDING cross-check
+/// through the server `reputation::standing_of` query surface
+/// (invariant 5 — the tool result must equal the server-surface
+/// computation; the planted +2 delta is an INPUT constant), the
+/// HOLDER-MODE belief scoping (mera's held belief present, tobin's
+/// disbelieved one absent), the derived-view rivalry edge, EXACTLY 2
+/// chronicle rows for the story pass (the seed pass is excluded by the
+/// pass-id-scoped collector), empty single-turn recall. Narration is
+/// SOFT (test-authored `summary_text(1)`).
+#[tokio::test]
+async fn s4_npc_reaction_pins_state_consultation() {
+    let (parent, created) = materialize(S4_STORY_ID, S4_LABEL);
+    let store = created.store.clone();
+
+    // S4 seeding (D3): the base world seed THEN the npc world seed
+    // (beliefs-first inside), committed BEFORE the children spawn (T2
+    // ordering contract). S4 has NO calendar tools — no calendar day
+    // seed.
+    seed_story_world(&store);
+    seed_npc_world(&store);
+
+    // S4 FIFO (D1): the four state consults + narration, then the
+    // wired responses.
+    let mut queue = vec![
+        gm_tool_call_response(
+            "call_char",
+            "char_query",
+            json!({"char_id": "char.npc.mera-vale"}),
+        ),
+        gm_tool_call_response(
+            "call_edges",
+            "edge_query",
+            json!({"root": "char.npc.mera-vale"}),
+        ),
+        gm_tool_call_response(
+            "call_rep",
+            "rep_query",
+            json!({"holder": "char.npc.mera-vale"}),
+        ),
+        gm_tool_call_response(
+            "call_belief",
+            "belief_query",
+            json!({"holder": "char.npc.mera-vale"}),
+        ),
+        gm_narration_response(&summary_text(1)),
+    ];
+    queue.extend(wired_responses(1));
+
+    let script = vec![S4_PROMPT.to_string()];
+    let (run, stashed) = run_scripted_story_multi(
+        &parent,
+        &store,
+        S4_STORY_ID,
+        &["characters", "edges", "narrative"],
+        &script,
+        queue,
+    )
+    .await;
+
+    // Run-level pins (D3-1): one named termination; the one script
+    // turn ran.
+    assert_eq!(run.termination, Termination::SceneComplete);
+    assert_eq!(run.turns.len(), 1, "the one script turn ran");
+
+    // Pass-id derivation — kebab story id → snake pass id, satisfying
+    // the product's `valid_pass_id` grammar.
+    let pass1 = pass_id_for(S4_STORY_ID, 1);
+    assert_eq!(pass1, "story_npc_reaction_t1");
+    assert!(valid_pass_id(&pass1));
+
+    let turn = &run.turns[0];
+    assert_eq!(turn.termination, Termination::SceneComplete);
+    assert!(turn.degradations.is_empty(), "no degradations in S4");
+
+    // ORDERING PIN (D3 — the S4-specific acceptance): the trace order
+    // is EXACTLY the four state consults, all successful — the
+    // consultation precedes the response (the narration ends the turn;
+    // no tool follows it).
+    assert_eq!(turn.tool_trace.len(), 4, "four consults + narration");
+    let expected: [(&str, Value); 4] = [
+        ("char_query", json!({"char_id": "char.npc.mera-vale"})),
+        ("edge_query", json!({"root": "char.npc.mera-vale"})),
+        ("rep_query", json!({"holder": "char.npc.mera-vale"})),
+        ("belief_query", json!({"holder": "char.npc.mera-vale"})),
+    ];
+    for (idx, (tool, arguments)) in expected.iter().enumerate() {
+        assert_eq!(turn.tool_trace[idx].tool, *tool, "trace order pin [{idx}]");
+        assert_eq!(turn.tool_trace[idx].arguments, *arguments);
+        assert!(!turn.tool_trace[idx].is_error, "{tool} succeeded");
+    }
+
+    // char_query result (SOURCE-WINS: characters/mod.rs's
+    // `character_json` — get-by-id mode returns ONE object, not a
+    // list).
+    let char_result: Value =
+        serde_json::from_str(&turn.tool_trace[0].result_verbatim).expect("char_query result JSON");
+    assert!(char_result.is_object(), "get mode returns one object");
+    assert_eq!(char_result["id"], json!("char.npc.mera-vale"));
+
+    // edge_query derived view (SOURCE-WINS: edges/mod.rs's
+    // `traversal_row_json` — depth-ordered rows; the root itself is
+    // excluded from traversal output): mera's derived view carries the
+    // rivals edge to tobin.
+    let edge_result: Value =
+        serde_json::from_str(&turn.tool_trace[1].result_verbatim).expect("edge_query result JSON");
+    let rows = edge_result
+        .as_array()
+        .expect("derived view returns an array");
+    let rivalry = rows
+        .iter()
+        .find(|row| row["edge_id"] == json!("rel.edge.mera-tobin"))
+        .expect("mera's derived view carries the rivalry edge");
+    assert_eq!(rivalry["kind"], json!("rivals"));
+    assert_eq!(rivalry["depth"], json!(1), "first hop from the root");
+    assert_eq!(rivalry["strength"], json!(-2));
+
+    // rep_query holder mode (SOURCE-WINS: narrative/mod.rs's
+    // `rep_json` — one object per rep carrying the DERIVED standing
+    // projection). INVARIANT 5: the tool's standing equals the server
+    // query surface `reputation::standing_of`'s computation — never a
+    // literal where avoidable (the planted +2 delta is an INPUT
+    // constant, D6).
+    let rep_result: Value =
+        serde_json::from_str(&turn.tool_trace[2].result_verbatim).expect("rep_query result JSON");
+    let reps = rep_result.as_array().expect("holder mode returns an array");
+    let mera_guild = reps
+        .iter()
+        .find(|row| row["id"] == json!("rep.char.mera-guild"))
+        .expect("the mera-guild rep row is present");
+    let view = standing_of(&store, &entity_id("rep.char.mera-guild")).expect("standing_of");
+    assert_eq!(
+        mera_guild["standing"],
+        json!(view.standing),
+        "the tool's standing IS the server surface's computation"
+    );
+    let tool_segments = mera_guild["standing_segments"]
+        .as_array()
+        .expect("standing_segments array");
+    assert_eq!(tool_segments.len(), view.segments.len());
+    for (segment, tool_segment) in view.segments.iter().zip(tool_segments) {
+        assert_eq!(tool_segment["pass_id"], json!(segment.pass_id));
+        assert_eq!(tool_segment["step_seq"], json!(segment.step_seq));
+        assert_eq!(tool_segment["delta"], json!(segment.delta));
+    }
+    // Seed INPUT sanity (D6: +2 is the planted delta — an input, not a
+    // derived expectation; the derivation check above is what
+    // invariant 5 governs).
+    assert_eq!(view.standing, S4_SEED_DELTA);
+
+    // belief_query holder mode (SOURCE-WINS: narrative/mod.rs's
+    // `belief_json` — an array). HOLDER-MODE SCOPING is the teeth:
+    // mera's view carries her HELD belief about tobin and NOT tobin's
+    // disbelieved belief about mera (that row's HOLDER is tobin-crag).
+    let belief_result: Value = serde_json::from_str(&turn.tool_trace[3].result_verbatim)
+        .expect("belief_query result JSON");
+    let beliefs = belief_result
+        .as_array()
+        .expect("holder mode returns an array");
+    let mera_strict = beliefs
+        .iter()
+        .find(|row| row["id"] == json!("belief.hold.mera-tobin-strict"))
+        .expect("holder mode returns mera's held belief");
+    assert_eq!(mera_strict["stance"], json!("held"));
+    assert_eq!(mera_strict["holder"], json!("char.npc.mera-vale"));
+    assert!(
+        !beliefs
+            .iter()
+            .any(|row| row["id"] == json!("belief.hold.tobin-rule-unfair")),
+        "holder scoping: tobin's belief is NOT in mera's view"
+    );
+
+    // Narration is SOFT (D3): present, content not pinned.
+    assert!(turn.narration.is_some(), "the turn ends on narration");
+
+    // Join (D3): ran once, with the derived pass id.
+    assert_eq!(stashed.len(), 1);
+    assert_eq!(stashed[0].0, pass1);
+
+    // Wired turn 1: verbatim summary; recall EMPTY (single turn —
+    // nothing promoted before it ran).
+    let wired1 = &stashed[0].1;
+    assert_eq!(wired1.turn.summary, summary_text(1), "summary verbatim");
+    assert!(
+        wired1.recall_items.is_empty(),
+        "single-turn recall is empty: {:?}",
+        wired1.recall_items
+    );
+
+    // Chronicle artifacts (D3, T4/S3 pattern): EXACTLY 2 rows for the
+    // STORY pass — the seed rows live at pass `story_npc_reaction_seed`
+    // and the pass-id-scoped collector excludes them naturally. The
+    // summary row pins the verbatim text, the tracker row pins the
+    // schema-checked fields (the driver's fixed wired-input slot
+    // values — story-independent).
+    let artifacts = collect_turn_artifacts(&store, &pass1, turn, wired1).expect("artifacts t1");
+    assert_eq!(
+        artifacts.chronicle_rows.len(),
+        2,
+        "summary + tracker rows only (the seed pass is excluded)"
+    );
+    let summary_row = artifacts
+        .chronicle_rows
+        .iter()
+        .find(|row| row.step_seq == 0)
+        .expect("summary row");
+    assert_eq!(summary_row.rtype, "summary");
+    assert_eq!(
+        summary_row.payload["summary"],
+        json!(summary_text(1)),
+        "summary content verbatim"
+    );
+    let tracker_row = artifacts
+        .chronicle_rows
+        .iter()
+        .find(|row| row.step_seq == 1)
+        .expect("tracker row");
+    assert_eq!(tracker_row.rtype, "scene_tracker");
+    assert_eq!(
+        tracker_row.payload["time"],
+        json!("dusk"),
+        "tracker verbatim"
+    );
+    assert_eq!(
+        tracker_row.payload["location"],
+        json!("the gate"),
+        "tracker verbatim"
     );
 }

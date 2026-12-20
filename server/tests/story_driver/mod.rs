@@ -26,6 +26,13 @@
 //! - D5: [`collect_turn_artifacts`] — the pure-data artifact collector.
 //! - D7: the S1-style script fixtures ([`seed_story_world`], prompts,
 //!   canned responses).
+//! - T5-D1: [`GmMcp`] / [`StoryMcp`] — the GM tool-surface seam and
+//!   the multi-child router (one child per story-DECLARED domain,
+//!   routing built from the LIVE catalogs).
+//! - T5-D4: [`seed_calendar_day`] / [`seed_fair_event`] /
+//!   [`seed_npc_world`] — the T5 seed exports (server-side
+//!   state/dal surfaces only — no raw SQL; committed before the MCP
+//!   children spawn).
 //!
 //! Determinism rules (D6/no wall clock): fixed journal clock, fixed
 //! day constant, no sleeps/retries, no env dependence in the default
@@ -46,10 +53,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use serious_tavern::assembly::{AssemblyInputs, RecallItem};
+use serious_tavern::beliefs::{BeliefStance, BeliefSubject, create_belief};
+use serious_tavern::calendar::{Date, init_play_state};
 use serious_tavern::campaign::{CreatedStory, CreationInput, Selections, create_story};
 use serious_tavern::characters;
 use serious_tavern::chronicle::{self, ChronicleRecord, RecordFilter};
 use serious_tavern::compaction::{content_hash_of, summary_id_for};
+use serious_tavern::edges::create_edge;
 use serious_tavern::flow::Journal;
 use serious_tavern::ids::EntityId;
 use serious_tavern::llm::{
@@ -58,8 +68,9 @@ use serious_tavern::llm::{
 };
 use serious_tavern::memory::{UnitKind, put_embedding};
 use serious_tavern::pipeline::{PipelineError, WiredTurnReport, run_wired_turn};
+use serious_tavern::reputation::create_rep;
 use serious_tavern::rules;
-use serious_tavern::store::Store;
+use serious_tavern::store::{EventRecord, Store, create_event};
 use serious_tavern::visibility::Visibility;
 
 // --- D1: materialization helpers (the T1 story_pack.rs pattern) -------------
@@ -389,6 +400,113 @@ impl McpChild {
     }
 }
 
+// --- T5-D1: the GM tool-surface seam + multi-child router --------------------
+
+/// The GM loop's tool-surface seam (T5-D1): [`gm_loop`] runs over any
+/// [`GmMcp`], not just a single [`McpChild`]. The signatures mirror
+/// [`McpChild::list_tools`] / [`McpChild::call_tool`] EXACTLY — the
+/// verbatim-result / verbatim-error contracts travel with the seam
+/// (source-compatible generalization: existing call sites pass
+/// `&mut McpChild` and infer).
+pub trait GmMcp {
+    /// The LIVE tool catalog (`tools/list`) — never hardcoded (D2).
+    fn list_tools(&mut self) -> Vec<Value>;
+    /// One `tools/call`: `Ok(verbatim content text)` / `Err(verbatim
+    /// McpError text)` — the [`McpChild::call_tool`] contract.
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, String>;
+}
+
+/// Pure delegation: a single child IS a valid GM tool surface.
+impl GmMcp for McpChild {
+    fn list_tools(&mut self) -> Vec<Value> {
+        McpChild::list_tools(self)
+    }
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, String> {
+        McpChild::call_tool(self, name, arguments)
+    }
+}
+
+/// Multi-child tool router (T5-D1): owns one [`McpChild`] per
+/// story-DECLARED domain IN DECLARED ORDER, plus the routing map
+/// `tool name → child index` built from each child's LIVE
+/// `tools/list` result (the `name` field of each catalog entry —
+/// read from the child process, NEVER hardcoded). The aggregate
+/// catalog is per-domain disjoint, so a collision panics at
+/// construction (deterministic — a harness bug, not a runtime state).
+///
+/// Unknown tool names route to child 0, preserving the verbatim
+/// "unknown MCP tool" error contract (the single-child behavior —
+/// S6's hallucinated-tool-name injection depends on the error text
+/// the MODEL sees, never on the routing).
+pub struct StoryMcp {
+    children: Vec<McpChild>,
+    routes: BTreeMap<String, usize>,
+}
+
+impl StoryMcp {
+    /// Spawn one child per domain IN DECLARED ORDER + the full
+    /// handshake ([`McpChild::spawn`]), then build the routing map
+    /// from the live catalogs. The caller owns teardown
+    /// ([`StoryMcp::kill`]).
+    pub fn spawn(domains: &[&str], store_path: &Path) -> Self {
+        assert!(
+            !domains.is_empty(),
+            "StoryMcp needs at least one domain (unknown-tool routing \
+             requires child 0)"
+        );
+        let mut children: Vec<McpChild> = domains
+            .iter()
+            .map(|domain| McpChild::spawn(domain, store_path))
+            .collect();
+        let mut routes: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, child) in children.iter_mut().enumerate() {
+            for tool in child.list_tools() {
+                let name = tool
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| panic!("MCP catalog entry lacks a name: {tool}"))
+                    .to_string();
+                if let Some(prev) = routes.insert(name.clone(), idx) {
+                    panic!(
+                        "tool-name collision across MCP children: {name} claimed by \
+                         children {prev} and {idx} (the aggregate catalog is \
+                         per-domain disjoint — this is a harness bug)"
+                    );
+                }
+            }
+        }
+        Self { children, routes }
+    }
+
+    /// Teardown: kill every child in order (the [`McpChild::kill`]
+    /// contract — explicit teardown, no Drop magic).
+    pub fn kill(&mut self) {
+        for child in &mut self.children {
+            child.kill();
+        }
+    }
+}
+
+impl GmMcp for StoryMcp {
+    /// Concatenated catalogs in spawn order (the union surface the
+    /// GM `tools` array is built from).
+    fn list_tools(&mut self) -> Vec<Value> {
+        let mut catalog = Vec::new();
+        for child in &mut self.children {
+            catalog.extend(child.list_tools());
+        }
+        catalog
+    }
+
+    /// Route to the owning child; UNKNOWN names route to child 0
+    /// (the verbatim "unknown MCP tool" error contract — see the
+    /// type doc).
+    fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, String> {
+        let idx = self.routes.get(name).copied().unwrap_or(0);
+        self.children[idx].call_tool(name, arguments)
+    }
+}
+
 // --- D3: the GM loop over the Transport seam --------------------------------
 
 /// The named termination registry (D3, settled: no product vocabulary
@@ -600,19 +718,20 @@ pub fn flatten_transcript(messages: &[Value]) -> Vec<ChatMsg> {
 /// `{content, tool_calls}`; each executed call appends
 /// `{role: "tool", tool_call_id, content}`.
 #[allow(clippy::too_many_arguments)]
-pub async fn gm_loop<J, F>(
+pub async fn gm_loop<J, F, M>(
     transport: &dyn Transport,
     url: &str,
     model: &str,
     tools: &[Value],
     budgets: GmBudgets,
     script: &[String],
-    child: &mut McpChild,
+    child: &mut M,
     mut join: J,
 ) -> GmRunReport
 where
     J: FnMut(usize, GmTurnReport) -> F,
     F: Future<Output = Result<(), String>>,
+    M: GmMcp,
 {
     let mut messages: Vec<Value> = Vec::new();
     let mut turns: Vec<GmTurnReport> = Vec::new();
@@ -674,7 +793,7 @@ where
 /// the tool budget stops the turn (ToolBudgetExhausted). Returns
 /// `(tool_trace, narration, termination, degradations)`.
 #[allow(clippy::too_many_arguments)]
-async fn gm_turn(
+async fn gm_turn<M: GmMcp>(
     transport: &dyn Transport,
     url: &str,
     model: &str,
@@ -682,7 +801,7 @@ async fn gm_turn(
     max_tool_calls: usize,
     messages: &mut Vec<Value>,
     tool_calls_made: &mut usize,
-    child: &mut McpChild,
+    child: &mut M,
 ) -> (
     Vec<ToolTraceEntry>,
     Option<String>,
@@ -1112,4 +1231,195 @@ pub fn seed_story_world(store: &Store) {
     store
         .commit("story loop pins: seed world")
         .expect("commit seeded world");
+}
+
+// --- T5-D4: seed exports (server-side state/dal surfaces only — no raw SQL) --
+
+/// T5-D4: thin wrapper over `calendar::init_play_state` + commit (S3;
+/// keeps the seeding surface uniform). Every seed export COMMITS before
+/// returning (durable on return — the MCP children spawned afterwards
+/// see the rows through the store file; T2 ordering contract).
+pub fn seed_calendar_day(store: &Store, day: i64) {
+    init_play_state(store, day).expect("seed calendar play state");
+    store
+        .commit("story seeds: calendar day")
+        .expect("commit seeded calendar day");
+}
+
+/// T5-D4: the runtime event row for `event.story.caravan-arrival`,
+/// mirroring the fixture pack's `events.json` VERBATIM (D2: pack event
+/// templates are NOT materialized — campaign/story_materialize.rs — so
+/// the test creates the runtime record). The scope anchor is live from
+/// the materialized pack (`scope.town.cairnhold` — the create-time
+/// liveness gate passes). Commits before returning.
+pub fn seed_fair_event(store: &Store) {
+    let scheduled_date = Date::try_from_day_number(101).expect("day 101 is a valid date");
+    create_event(
+        store,
+        &EventRecord {
+            event_id: entity_id("event.story.caravan-arrival"),
+            scope_anchor: entity_id("scope.town.cairnhold"),
+            scheduled_date,
+            window_start: None,
+            window_end: None,
+            player_agreed: false,
+            undecided: false,
+            world_event: false,
+            visibility: Visibility::Player,
+            prereqs: Vec::new(),
+            resource_reqs: Vec::new(),
+        },
+    )
+    .expect("seed event.story.caravan-arrival");
+    store
+        .commit("story seeds: caravan fair event")
+        .expect("commit seeded fair event");
+}
+
+/// T5-D4: the S4 NPC world (D3 seed plan VERBATIM; S5's continuity
+/// story REUSES these as the planted facts). Seeded IN ADDITION to
+/// `seed_story_world` (the base — untouched; T2 pins depend on it).
+///
+/// Ordering: BELIEFS FIRST — `create_edge` gates `belief_ref` against
+/// LIVE belief rows:
+/// 1. two beliefs — `belief.hold.mera-tobin-strict` (Mera holds
+///    "Tobin is strict", stance Held) and `belief.hold.tobin-rule-unfair`
+///    (Tobin holds "Mera's rule is unfair", stance Disbelieved);
+///    scope_anchor None, visibility Player (T1 decision 7).
+/// 2. two edges — `rel.edge.mera-tobin` ("Mera–Tobin rivalry" —
+///    intentional EN DASH U+2013, mera→tobin, directed, kind `rivals`,
+///    strength Some(-2), belief_ref the first belief) and
+///    `rel.edge.mera-guild` ("Mera's guild membership", mera→
+///    org.faction.caravan-guild, directed, kind `member`, no strength,
+///    no belief_ref). Endpoint liveness gates pass: the pack chars/org
+///    are materialized.
+/// 3. two rep records — `rep.char.mera-guild`, `rep.char.tobin-guild`
+///    (both faction `org.faction.caravan-guild`, Player).
+/// 4. the standing-delta seed pair (T1 decision 5: "the derived-standing
+///    projection is exercised by T5 with chronicle-backed deltas"): the
+///    EVIDENCE chronicle record at (story_npc_reaction_seed, 0) FIRST,
+///    then the `rep.standing` delta on `rep.char.mera-guild` (+2,
+///    authored) — `standing_of` sums the deltas and its evidence gate
+///    requires the causing row LIVE at (pass_id, step_seq); evidence-
+///    first is safe regardless of when the gate runs.
+///
+/// Commits before returning.
+pub fn seed_npc_world(store: &Store) {
+    let mera = entity_id("char.npc.mera-vale");
+    let tobin = entity_id("char.npc.tobin-crag");
+    let guild = entity_id("org.faction.caravan-guild");
+
+    // 1. Beliefs FIRST (the edge belief_ref gate needs live rows).
+    create_belief(
+        store,
+        &entity_id("belief.hold.mera-tobin-strict"),
+        &BeliefSubject::Char(entity_id("char.npc.tobin-crag")),
+        &mera,
+        BeliefStance::Held,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed belief.hold.mera-tobin-strict");
+    create_belief(
+        store,
+        &entity_id("belief.hold.tobin-rule-unfair"),
+        &BeliefSubject::Char(entity_id("char.npc.mera-vale")),
+        &tobin,
+        BeliefStance::Disbelieved,
+        None,
+        Visibility::Player,
+    )
+    .expect("seed belief.hold.tobin-rule-unfair");
+
+    // 2. Edges (after beliefs — belief_ref resolves against live rows).
+    create_edge(
+        store,
+        &entity_id("rel.edge.mera-tobin"),
+        "Mera–Tobin rivalry",
+        &mera,
+        &tobin,
+        true,
+        "rivals",
+        Some(-2),
+        "player",
+        None,
+        Some(&entity_id("belief.hold.mera-tobin-strict")),
+        &[],
+    )
+    .expect("seed rel.edge.mera-tobin");
+    create_edge(
+        store,
+        &entity_id("rel.edge.mera-guild"),
+        "Mera's guild membership",
+        &mera,
+        &guild,
+        true,
+        "member",
+        None,
+        "player",
+        None,
+        None,
+        &[],
+    )
+    .expect("seed rel.edge.mera-guild");
+
+    // 3. Rep records (both faction the caravan guild).
+    create_rep(
+        store,
+        &entity_id("rep.char.mera-guild"),
+        &mera,
+        &guild,
+        Visibility::Player,
+    )
+    .expect("seed rep.char.mera-guild");
+    create_rep(
+        store,
+        &entity_id("rep.char.tobin-guild"),
+        &tobin,
+        &guild,
+        Visibility::Player,
+    )
+    .expect("seed rep.char.tobin-guild");
+
+    // 4. Standing-delta seed pair: EVIDENCE row first (the delta's
+    //    evidence gate requires it LIVE at (pass_id, step_seq)), then
+    //    the delta itself (payload EXACTLY the dal parse shape — delta
+    //    nonzero, provenance parses; extra keys tolerated).
+    chronicle::append(
+        store,
+        &ChronicleRecord {
+            pass_id: "story_npc_reaction_seed".to_string(),
+            step_seq: 0,
+            day: 0,
+            scope: "scope.town.cairnhold".to_string(),
+            rtype: "story.seed".to_string(),
+            payload: json!({"note": "T5 seed evidence for the rep.standing delta"}),
+            visibility: Visibility::Player,
+            provenance: chronicle::Provenance::Authored,
+        },
+    )
+    .expect("seed standing-delta evidence record");
+    chronicle::append(
+        store,
+        &ChronicleRecord {
+            pass_id: "story_npc_reaction_seed".to_string(),
+            step_seq: 1,
+            day: 0,
+            scope: "scope.town.cairnhold".to_string(),
+            rtype: "rep.standing".to_string(),
+            payload: json!({
+                "rep": "rep.char.mera-guild",
+                "delta": 2,
+                "evidence": {"pass_id": "story_npc_reaction_seed", "step_seq": 0},
+                "provenance": "authored",
+            }),
+            visibility: Visibility::Player,
+            provenance: chronicle::Provenance::Authored,
+        },
+    )
+    .expect("seed rep.standing delta record");
+
+    store
+        .commit("story seeds: npc world")
+        .expect("commit seeded npc world");
 }

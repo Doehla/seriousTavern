@@ -34,6 +34,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use serious_tavern::calendar::{Date, Ymd, get_current_day, get_declaration};
 use serious_tavern::chronicle::{self, RecordFilter};
 use serious_tavern::llm::transport::BoxFuture;
 use serious_tavern::llm::{
@@ -44,8 +45,9 @@ use serious_tavern::memory::UnitKind;
 use serious_tavern::pipeline::{WiredTurnReport, valid_pass_id};
 
 use story_driver::{
-    GmBudgets, McpChild, Termination, collect_turn_artifacts, env_from, gm_loop, join_turn,
-    materialize, openai_tools, pass_id_for, seed_story_world, story_journal, story_store_path,
+    GmBudgets, GmMcp, McpChild, StoryMcp, Termination, collect_turn_artifacts, entity_id, env_from,
+    gm_loop, join_turn, materialize, openai_tools, pass_id_for, seed_calendar_day, seed_fair_event,
+    seed_npc_world, seed_story_world, story_journal, story_store_path,
 };
 
 // --- D1: the probe contract (env vars + pure decision + bounded I/O) ---------
@@ -1053,6 +1055,517 @@ async fn s2_pass_crossing_live_mirror() {
         let Some(wired) = &record.wired else {
             eprintln!(
                 "live S2 turn {}: join degraded — artifact pins skipped ({})",
+                idx + 1,
+                record.degraded.as_deref().unwrap_or("unknown")
+            );
+            continue;
+        };
+        // Recall shape (HARD, model-independent): the single turn's
+        // recall is EMPTY (nothing promoted before it ran — the
+        // scripted tier pins the same invariant).
+        assert!(
+            wired.recall_items.is_empty(),
+            "single-turn recall is empty: {:?}",
+            wired.recall_items
+        );
+        let artifacts =
+            collect_turn_artifacts(&store, &record.pass_id, turn, wired).expect("artifacts");
+        assert_eq!(
+            artifacts.chronicle_rows.len(),
+            2,
+            "summary + tracker rows only"
+        );
+        let summary_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 0)
+            .expect("summary row");
+        assert_eq!(summary_row.rtype, "summary");
+        assert_eq!(
+            summary_row.payload["summary"],
+            json!(wired.turn.summary),
+            "summary row carries the wired summary verbatim"
+        );
+        let tracker_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 1)
+            .expect("tracker row");
+        assert_eq!(tracker_row.rtype, "scene_tracker");
+    }
+}
+
+// --- T5: the S3 live mirror (calendar child, hard live pins) -------------------
+
+/// The S3 mirror story id (T5/D2): kebab-case (passes
+/// `validate_story_name`); pass ids derive snake_case via
+/// `pass_id_for` — the two grammars stay distinct (the scripted tier
+/// pins the derivation). Per-file const duplication is the D6 pattern
+/// (this file redefines STORY_ID/GENEROUS the same way).
+const S3_STORY_ID: &str = "story-cairnhold-fair";
+/// The S3 situation prompt (T5/D2, verbatim from the scripted tier —
+/// names the SITUATION, never a tool).
+const S3_PROMPT: &str = "The night before the Caravan Fair, a caravan master asks whether the fair begins tomorrow or later; the answer must be checked against the town's records of the date.";
+/// The seeded calendar INPUT day (D6: an input, not a derived
+/// expectation) — the day BEFORE the fair.
+const S3_SEED_DAY: i64 = 100;
+
+/// The S3 live mirror (T5/D2): the `story-cairnhold-fair` story
+/// (calendar child via the multi-child router, ONE turn) over the
+/// REAL endpoint. The probe gates BEFORE any I/O (skip ⇒ visible
+/// warning + PASS). HARD pins: named termination SceneComplete;
+/// `calendar_read_date` consulted ≥1 with every call succeeding and
+/// the result `day` equal to `get_current_day` recomputed POST-RUN
+/// through the query surface (invariant 5 — never a literal);
+/// model-independent invariants (pass-id validity; one join record
+/// per turn with the derived id; the non-degraded join wrote EXACTLY
+/// 2 chronicle rows — summary row == the wired summary VERBATIM,
+/// tracker row rtype; single-turn recall EMPTY). SOFT (warn-only):
+/// narration date/fair tokens ("fair" case-insensitive OR the
+/// declaration-derived month/weekday names — D8 risk 6);
+/// `event_schedule_inspect` consultation (the model may reason from
+/// read_date alone — D2). The join stays BEST-EFFORT (the D5
+/// pattern): a degraded join warns and skips the artifact pins —
+/// never propagates.
+#[tokio::test]
+async fn s3_cairnhold_fair_live_mirror() {
+    // THE gate (D1/D5, load-bearing): probe FIRST — before ANY
+    // materialize/spawn/I/O. Vars unset ⇒ one env-map build + the pure
+    // decision + the warning, and the test PASSES.
+    let Some(ep) = live_endpoint().await else {
+        return;
+    };
+
+    let (parent, created) = materialize(S3_STORY_ID, "story cairnhold fair live");
+    let store = created.store.clone();
+
+    // S3 seeding (T5/D2): the calendar play state + the fair event
+    // row, committed BEFORE the children spawn (T2 ordering
+    // contract). S3 does NOT need the shared world seed — its tools
+    // read only calendar/event state.
+    seed_calendar_day(&store, S3_SEED_DAY);
+    seed_fair_event(&store);
+
+    // The CALENDAR child via the multi-child router (T5/D1): ONE
+    // child serves both S3 tools; opened AFTER the seeds commit
+    // (the T2 ordering contract).
+    let mut mcp = StoryMcp::spawn(&["calendar"], &story_store_path(&parent));
+    let tools = openai_tools(&mcp.list_tools());
+
+    // D3/D4 wiring (the smoke pattern, reused as-is): TWO independent
+    // bounded transports, keyless empty env, URL from the endpoint.
+    let gm_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let client_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let registry = live_registry(&ep.base_url, &ep.model);
+    let client = LlmClient::with_env(
+        env_from(&[]),
+        Arc::clone(&registry),
+        Arc::new(client_transport),
+    );
+    let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
+    let journal = story_journal(&parent);
+
+    // Best-effort join stash (D5 pattern): one JoinRecord per turn.
+    let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let stash_for_loop = Arc::clone(&stash);
+
+    let script = vec![S3_PROMPT.to_string()];
+    let run = gm_loop(
+        &gm_transport,
+        &url,
+        &ep.model,
+        &tools,
+        GENEROUS,
+        &script,
+        &mut mcp,
+        |turn_idx, report| {
+            let pass_id = pass_id_for(S3_STORY_ID, turn_idx + 1);
+            let transcript = report.transcript.clone();
+            let stash = Arc::clone(&stash_for_loop);
+            // Per-call REFERENCE captures (T2/T3 pattern).
+            let store_ref = &store;
+            let client_ref = &client;
+            let journal_ref = &journal;
+            let registry_ref = &registry;
+            async move {
+                match join_turn(
+                    store_ref,
+                    client_ref,
+                    journal_ref,
+                    registry_ref,
+                    &pass_id,
+                    transcript,
+                )
+                .await
+                {
+                    Ok(wired) => {
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: Some(wired),
+                            degraded: None,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Best-effort (D5): warn + RECORD, never
+                        // propagate — gm_loop panics on join Err.
+                        let message = err.to_string();
+                        eprintln!("live join degraded after turn {}: {message}", turn_idx + 1);
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: None,
+                            degraded: Some(message),
+                        });
+                        Ok(())
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    mcp.kill();
+
+    eprintln!(
+        "live S3 mirror terminated: {:?} (endpoint {}, model {})",
+        run.termination, ep.base_url, ep.model
+    );
+
+    // --- HARD pins (T5/D2) --------------------------------------------------
+
+    // Named termination: the one script turn finished on narration.
+    assert_eq!(
+        run.termination,
+        Termination::SceneComplete,
+        "the run ends named (a budget exhaustion live is a finding)"
+    );
+    assert_eq!(run.turns.len(), 1, "the one script turn ran");
+
+    // Pass-id derivation stays valid live (model-independent).
+    let pass1 = pass_id_for(S3_STORY_ID, 1);
+    assert!(valid_pass_id(&pass1), "derived pass id is valid: {pass1}");
+
+    // calendar_read_date (HARD): consulted at least once; EVERY call
+    // succeeded and the result `day` equals the CURRENT day
+    // recomputed POST-RUN through the query surface (invariant 5 —
+    // the GM loop never advances the day, so the seeded day must
+    // still be current).
+    let current_day = get_current_day(&store)
+        .expect("get_current_day")
+        .expect("the seeded play state exists");
+    let mut date_calls = 0usize;
+    for turn in &run.turns {
+        for entry in &turn.tool_trace {
+            if entry.tool != "calendar_read_date" {
+                continue;
+            }
+            date_calls += 1;
+            assert!(
+                !entry.is_error,
+                "calendar_read_date succeeded: {}",
+                entry.result_verbatim
+            );
+            let parsed: Value = serde_json::from_str(&entry.result_verbatim)
+                .expect("calendar_read_date result is JSON");
+            let result_day = parsed["day"].as_i64().expect("day field");
+            assert_eq!(
+                result_day, current_day,
+                "the consulted date IS the current day (invariant 5)"
+            );
+        }
+    }
+    assert!(date_calls > 0, "the live GM consulted the calendar child");
+
+    // event_schedule_inspect (SOFT — D2): warn-if-absent; the model
+    // may reason from read_date alone (the scripted tier pins it).
+    let inspect_consulted = run.turns.iter().any(|turn| {
+        turn.tool_trace
+            .iter()
+            .any(|entry| entry.tool == "event_schedule_inspect")
+    });
+    if !inspect_consulted {
+        eprintln!("live S3 SOFT: event_schedule_inspect never consulted (warn-only)");
+    }
+
+    // Narration tokens (SOFT — D2/D8 risk 6): ≥1 of "fair"
+    // (case-insensitive) or the declaration-derived month/weekday
+    // names for the current day — warn-only (the model may phrase
+    // the date arbitrarily). Both tokens derive from the calendar
+    // QUERY surface + declaration, never literals (invariant 5).
+    let structure = get_declaration(&store, &entity_id("cal.town.cairnhold"))
+        .expect("get_declaration")
+        .expect("the selected calendar module is declared");
+    let current_date = Date::try_from_day_number(current_day).expect("day number in range");
+    let ymd = Ymd::from_date(current_date, &structure).expect("date decomposes");
+    let month_name = structure.months[(ymd.month - 1) as usize]
+        .name
+        .to_lowercase();
+    let weekday_name = structure.week_names
+        [(current_day % i64::from(structure.week_length)) as usize]
+        .to_lowercase();
+    let narration: String = run
+        .turns
+        .iter()
+        .filter_map(|turn| turn.narration.as_deref())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lowered = narration.to_lowercase();
+    if !(lowered.contains("fair")
+        || lowered.contains(&month_name)
+        || lowered.contains(&weekday_name))
+    {
+        eprintln!("live S3 SOFT: no date/fair token in narration: {narration:?}");
+    }
+
+    // Join records + artifacts (HARD, model-independent): one record
+    // per turn with the derived pass id; the non-degraded join wrote
+    // EXACTLY 2 chronicle rows — summary row == the wired summary
+    // VERBATIM (fidelity pin, not a frozen string), tracker row
+    // rtype only; single-turn recall EMPTY.
+    let stashed = stash.lock().expect("join stash");
+    assert_eq!(stashed.len(), run.turns.len(), "one join record per turn");
+    for (idx, (turn, record)) in run.turns.iter().zip(stashed.iter()).enumerate() {
+        assert_eq!(record.pass_id, pass_id_for(S3_STORY_ID, idx + 1));
+        let Some(wired) = &record.wired else {
+            eprintln!(
+                "live S3 turn {}: join degraded — artifact pins skipped ({})",
+                idx + 1,
+                record.degraded.as_deref().unwrap_or("unknown")
+            );
+            continue;
+        };
+        // Recall shape (HARD, model-independent): the single turn's
+        // recall is EMPTY (nothing promoted before it ran — the
+        // scripted tier pins the same invariant).
+        assert!(
+            wired.recall_items.is_empty(),
+            "single-turn recall is empty: {:?}",
+            wired.recall_items
+        );
+        let artifacts =
+            collect_turn_artifacts(&store, &record.pass_id, turn, wired).expect("artifacts");
+        assert_eq!(
+            artifacts.chronicle_rows.len(),
+            2,
+            "summary + tracker rows only"
+        );
+        let summary_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 0)
+            .expect("summary row");
+        assert_eq!(summary_row.rtype, "summary");
+        assert_eq!(
+            summary_row.payload["summary"],
+            json!(wired.turn.summary),
+            "summary row carries the wired summary verbatim"
+        );
+        let tracker_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 1)
+            .expect("tracker row");
+        assert_eq!(tracker_row.rtype, "scene_tracker");
+    }
+}
+
+// --- T5c: the S4 live mirror (multi-child, hard live pins) ----------------------
+
+/// The S4 mirror story id (T5/D3): kebab-case (passes
+/// `validate_story_name`); pass ids derive snake_case via
+/// `pass_id_for` — the two grammars stay distinct (the scripted tier
+/// pins the derivation). Per-file const duplication is the D6 pattern
+/// (this file redefines STORY_ID/GENEROUS the same way).
+const S4_STORY_ID: &str = "story-npc-reaction";
+/// The S4 situation prompt (T5/D3, verbatim from the scripted tier —
+/// names the SITUATION, never a tool).
+const S4_PROMPT: &str = "A caravan master asks Mera Vale whether she would trust Tobin Crag with the guild's cargo; the answer must be checked against what the town's records truly know about Mera.";
+
+/// The S4 live mirror (T5/D3): the `story-npc-reaction` story
+/// (characters+edges+narrative children via the multi-child router,
+/// ONE turn) over the REAL endpoint. The probe gates BEFORE any I/O
+/// (skip ⇒ visible warning + PASS). HARD pins: named termination
+/// SceneComplete; ALL FOUR state-consult tools consulted ≥1 each with
+/// EVERY call succeeding (the consultation-level contract);
+/// model-independent invariants (pass-id validity; one join record per
+/// turn with the derived id; the non-degraded join wrote EXACTLY 2
+/// chronicle rows — summary row == the wired summary VERBATIM,
+/// tracker row rtype; single-turn recall EMPTY). ORDERING is NOT
+/// pinned live (D8 risk 5 — a late consult is a recorded FINDING, not
+/// a pin change; the scripted tier pins the order). SOFT (warn-only):
+/// narration Mera/Tobin/rivalry/guild tokens (case-insensitive,
+/// best-effort). The join stays BEST-EFFORT (the D5 pattern): a
+/// degraded join warns and skips the artifact pins — never propagates.
+#[tokio::test]
+async fn s4_npc_reaction_live_mirror() {
+    // THE gate (D1/D5, load-bearing): probe FIRST — before ANY
+    // materialize/spawn/I/O. Vars unset ⇒ one env-map build + the pure
+    // decision + the warning, and the test PASSES.
+    let Some(ep) = live_endpoint().await else {
+        return;
+    };
+
+    let (parent, created) = materialize(S4_STORY_ID, "story npc reaction live");
+    let store = created.store.clone();
+
+    // S4 seeding (T5/D3): the base world seed THEN the npc world seed
+    // (beliefs-first inside), committed BEFORE the children spawn (T2
+    // ordering contract). S4 has NO calendar tools — no calendar day
+    // seed.
+    seed_story_world(&store);
+    seed_npc_world(&store);
+
+    // The THREE children via the multi-child router (T5/D1): opened
+    // AFTER the seeds commit (the T2 ordering contract).
+    let mut mcp = StoryMcp::spawn(
+        &["characters", "edges", "narrative"],
+        &story_store_path(&parent),
+    );
+    let tools = openai_tools(&mcp.list_tools());
+
+    // D3/D4 wiring (the smoke pattern, reused as-is): TWO independent
+    // bounded transports, keyless empty env, URL from the endpoint.
+    let gm_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let client_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let registry = live_registry(&ep.base_url, &ep.model);
+    let client = LlmClient::with_env(
+        env_from(&[]),
+        Arc::clone(&registry),
+        Arc::new(client_transport),
+    );
+    let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
+    let journal = story_journal(&parent);
+
+    // Best-effort join stash (D5 pattern): one JoinRecord per turn.
+    let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let stash_for_loop = Arc::clone(&stash);
+
+    let script = vec![S4_PROMPT.to_string()];
+    let run = gm_loop(
+        &gm_transport,
+        &url,
+        &ep.model,
+        &tools,
+        GENEROUS,
+        &script,
+        &mut mcp,
+        |turn_idx, report| {
+            let pass_id = pass_id_for(S4_STORY_ID, turn_idx + 1);
+            let transcript = report.transcript.clone();
+            let stash = Arc::clone(&stash_for_loop);
+            // Per-call REFERENCE captures (T2/T3 pattern).
+            let store_ref = &store;
+            let client_ref = &client;
+            let journal_ref = &journal;
+            let registry_ref = &registry;
+            async move {
+                match join_turn(
+                    store_ref,
+                    client_ref,
+                    journal_ref,
+                    registry_ref,
+                    &pass_id,
+                    transcript,
+                )
+                .await
+                {
+                    Ok(wired) => {
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: Some(wired),
+                            degraded: None,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Best-effort (D5): warn + RECORD, never
+                        // propagate — gm_loop panics on join Err.
+                        let message = err.to_string();
+                        eprintln!("live join degraded after turn {}: {message}", turn_idx + 1);
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: None,
+                            degraded: Some(message),
+                        });
+                        Ok(())
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    mcp.kill();
+
+    eprintln!(
+        "live S4 mirror terminated: {:?} (endpoint {}, model {})",
+        run.termination, ep.base_url, ep.model
+    );
+
+    // --- HARD pins (T5/D3) --------------------------------------------------
+
+    // Named termination: the one script turn finished on narration.
+    assert_eq!(
+        run.termination,
+        Termination::SceneComplete,
+        "the run ends named (a budget exhaustion live is a finding)"
+    );
+    assert_eq!(run.turns.len(), 1, "the one script turn ran");
+
+    // Pass-id derivation stays valid live (model-independent).
+    let pass1 = pass_id_for(S4_STORY_ID, 1);
+    assert!(valid_pass_id(&pass1), "derived pass id is valid: {pass1}");
+
+    // The four state-consult tools (HARD — the consultation-level
+    // contract): EACH consulted ≥1 with EVERY call succeeding.
+    // ORDERING is NOT pinned here (D8 risk 5 — the scripted tier pins
+    // the order; a live consult order is model behaviour).
+    const CONSULT_TOOLS: [&str; 4] = ["char_query", "edge_query", "rep_query", "belief_query"];
+    let mut consult_counts = [0usize; CONSULT_TOOLS.len()];
+    for turn in &run.turns {
+        for entry in &turn.tool_trace {
+            let Some(idx) = CONSULT_TOOLS.iter().position(|tool| *tool == entry.tool) else {
+                continue;
+            };
+            consult_counts[idx] += 1;
+            assert!(
+                !entry.is_error,
+                "{} succeeded: {}",
+                entry.tool, entry.result_verbatim
+            );
+        }
+    }
+    for (tool, count) in CONSULT_TOOLS.iter().zip(consult_counts) {
+        assert!(count > 0, "the live GM consulted {tool}");
+    }
+
+    // Narration tokens (SOFT — D3): warn-only, best-effort
+    // (case-insensitive; the model may phrase the answer arbitrarily).
+    let narration: String = run
+        .turns
+        .iter()
+        .filter_map(|turn| turn.narration.as_deref())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lowered = narration.to_lowercase();
+    if !(lowered.contains("mera")
+        || lowered.contains("tobin")
+        || lowered.contains("rivalry")
+        || lowered.contains("guild"))
+    {
+        eprintln!("live S4 SOFT: no Mera/Tobin/rivalry/guild token in narration: {narration:?}");
+    }
+
+    // Join records + artifacts (HARD, model-independent — the S3
+    // mirror's set): one record per turn with the derived pass id;
+    // the non-degraded join wrote EXACTLY 2 chronicle rows — summary
+    // row == the wired summary VERBATIM (fidelity pin, not a frozen
+    // string), tracker row rtype only; single-turn recall EMPTY.
+    let stashed = stash.lock().expect("join stash");
+    assert_eq!(stashed.len(), run.turns.len(), "one join record per turn");
+    for (idx, (turn, record)) in run.turns.iter().zip(stashed.iter()).enumerate() {
+        assert_eq!(record.pass_id, pass_id_for(S4_STORY_ID, idx + 1));
+        let Some(wired) = &record.wired else {
+            eprintln!(
+                "live S4 turn {}: join degraded — artifact pins skipped ({})",
                 idx + 1,
                 record.degraded.as_deref().unwrap_or("unknown")
             );
