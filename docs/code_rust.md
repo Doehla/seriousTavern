@@ -143,7 +143,9 @@ Use the standard Cargo layout, each slot for its purpose:
   exercised: tool selection driven by narrative pressure is the behavior
   under test. A scenario registry (`server/tests/story_registry.rs`)
   declares implemented and placeholder story categories; placeholders
-  must surface visibly, never silently.
+  must surface visibly, never silently. A recorded live run freezes the
+  endpoint and model, and named-termination reds in the live tier are
+  calibration findings rather than gate failures.
 - **Examples** — `server/examples/`, runnable via `cargo run -p
   serious-tavern --example <name>`: demonstrate how to use the modules
   from the outside. Keep them compiling (`cargo check -p serious-tavern

@@ -848,3 +848,23 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   servers, or a publish step in product code; the test-side publish (the
   T2 resolution) is sufficient for the story tier's consultation-level
   assertions — the product question stays OPEN.
+- Live-LLM story calibration data (task 0013 recorded run; endpoint +
+  model frozen per 0013-T4 D8 — llama-swap @ localhost:9931/v1 serving
+  Qwen4-35B-A3B-abliterated-Mix-31G, thinking model): the model
+  OVER-calls tools against run-total budgets — 3 of 6 story mirrors
+  (S1/S4/S5) ended ToolBudgetExhausted instead of the pinned
+  SceneComplete, burning tracker_read calls on guessed invalid
+  three-segment IDs. R-T4-1 predicted tool avoidance; calibration run
+  #1 shows the opposite. The softening path (trace-level pins) requires
+  instability ACROSS calibration runs (0013-T6 D2), so the pins stay as
+  designed on run #1. Candidate mitigations for a future calibration
+  ticket: tracker-ID format guidance in the GM prompt, or budgets
+  calibrated to observed call rates.
+- Endpoint robustness for malformed tool calls (task 0013-T6b S6
+  mirror): the frozen endpoint rejects truncated tool-call JSON with
+  HTTP 500 ("Failed to parse tool call arguments as JSON:
+  parse_error.101 ... unexpected end of input") before the harness's
+  malformed-args synthesis path can see it — the story driver asserts
+  non-2xx as a hard failure by design. Open: should the endpoint pass
+  malformed tool_calls through as a 200 for harness degradation, or
+  should the driver treat 5xx as transport degradation?
