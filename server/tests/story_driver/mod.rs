@@ -1,0 +1,1115 @@
+//! Shared story-driver module for the story-driven integration tier
+//! (task 0013 T2, design D1–D5): test-side ONLY — zero product code,
+//! zero dependency changes. Compiled into every story test binary via
+//! `mod story_driver;` (the `mcp/common/tests` support-module
+//! precedent; cargo does not treat a `tests/<dir>/` subtree as a
+//! target, so the driver compiles once per including binary — hence
+//! the file-level dead-code allowance).
+//!
+//! Pieces (design refs):
+//! - D1: [`TempParent`] / [`materialize`] — the T1 materialization
+//!   pattern (story_pack.rs), reusing `create_story` + the committed
+//!   cairnhold pack. NO separate `Store::open`: `created.store` IS the
+//!   single writer on `<TempParent>/stories.doltlite`; the driver only
+//!   needs that exact path for the MCP children ([`story_store_path`]).
+//! - D2: [`McpChild`] — hand-rolled JSON-RPC 2.0 stdio client (the
+//!   mcp/rules e2e template), binary located at
+//!   `target/<profile>/mcp-<domain>` (profile from `cfg!`
+//!   (debug_assertions); no env dependence).
+//! - D3: [`gm_loop`] + [`Termination`] / [`Degradation`] / [`GmBudgets`]
+//!   — the scripted GM loop over the existing [`Transport`] seam
+//!   (transport-agnostic: T3 reuses it over the product's HTTP
+//!   transport unchanged).
+//!   Zero network: scripted mode passes [`FakeTransport`] with one
+//!   ordered FIFO queue; exhaustion is the named
+//!   `LlmError::Transport("fake transport exhausted")`.
+//! - D5: [`collect_turn_artifacts`] — the pure-data artifact collector.
+//! - D7: the S1-style script fixtures ([`seed_story_world`], prompts,
+//!   canned responses).
+//!
+//! Determinism rules (D6/no wall clock): fixed journal clock, fixed
+//! day constant, no sleeps/retries, no env dependence in the default
+//! path.
+
+// Shared driver module: compiled into every story test binary, so not
+// every binary uses every helper (the mcp/common support precedent).
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::future::Future;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+use serious_tavern::assembly::{AssemblyInputs, RecallItem};
+use serious_tavern::campaign::{CreatedStory, CreationInput, Selections, create_story};
+use serious_tavern::characters;
+use serious_tavern::chronicle::{self, ChronicleRecord, RecordFilter};
+use serious_tavern::compaction::{content_hash_of, summary_id_for};
+use serious_tavern::flow::Journal;
+use serious_tavern::ids::EntityId;
+use serious_tavern::llm::{
+    ChatMsg, EnvFn, FakeTransport, HttpRequest, LlmClient, LlmConfig, Profile, Registry, Role,
+    Transport, WireFormat,
+};
+use serious_tavern::memory::{UnitKind, put_embedding};
+use serious_tavern::pipeline::{PipelineError, WiredTurnReport, run_wired_turn};
+use serious_tavern::rules;
+use serious_tavern::store::Store;
+use serious_tavern::visibility::Visibility;
+
+// --- D1: materialization helpers (the T1 story_pack.rs pattern) -------------
+
+/// Test-scoped temp parent dir: unique per test (pid + counter + label),
+/// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
+pub struct TempParent {
+    path: PathBuf,
+}
+
+impl TempParent {
+    fn new(label: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("st-story-{}-{}-{}", std::process::id(), label, n));
+        fs::create_dir_all(&path).expect("create temp parent");
+        TempParent { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempParent {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The repo fixture baseline FOLDER (bootstrap takes the folder, §1.3).
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/baseline")
+}
+
+/// Parse an entity id or panic (test convenience — all ids here are
+/// well-formed by construction).
+pub fn entity_id(raw: &str) -> EntityId {
+    EntityId::parse(raw).expect("valid entity id")
+}
+
+/// Creation input pinning the committed pack (mirrors T1's
+/// `make_input()`): the two selection pins are the `pack_stage` gates.
+/// `story_id` must pass `validate_story_name` (D7: `story-loop-pins`).
+fn make_input(story_id: &str) -> CreationInput {
+    CreationInput {
+        story_id: story_id.to_string(),
+        name: "Story Loop Pins".to_string(),
+        selections: Selections {
+            game: "cairnhold".to_string(),
+            ruleset: "rule.mod.cairnhold".to_string(),
+            prompt_config: "default".to_string(),
+            calendar_module: "cal.town.cairnhold".to_string(),
+            scene_tracker: "embedded".to_string(),
+        },
+        start_message: "It begins.".to_string(),
+    }
+}
+
+/// Materialize the committed pack into a fresh story store (D1).
+/// `games_dir` is `server/tests/fixtures/` itself (pack_stage only
+/// READS `games_dir/<slug>`). Returns the TempParent (keep it alive —
+/// it owns the store file) and the created story.
+///
+/// PUBLISH step (T2 finding, 2026-12-19): doltlite resolves the current
+/// branch PER CONNECTION — a fresh open lands on `main` (the checkout
+/// state is not persisted in the file) — and MCP children open
+/// READ-ONLY, so children can only ever see `main`. `create_story`
+/// writes the story onto its own branch (§1.3/1.4: story identity =
+/// branch), which a child would never see. The driver therefore
+/// publishes the story content to `main` (checkout main + `dolt_merge`
+/// of the story branch — the merge fast-forwards; the story branch
+/// remains as the creation-time fork handle) and leaves the harness
+/// writer on `main` for the story run. Production visibility for RO
+/// readers is a product decision (HEAD persistence / a `--branch` flag
+/// / a publish step) — recorded as a T2 finding, not fixed here
+/// (zero-product-code scope).
+pub fn materialize(story_id: &str, label: &str) -> (TempParent, CreatedStory) {
+    let parent = TempParent::new(label);
+    let games = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let created = create_story(parent.path(), &fixture_dir(), &games, &make_input(story_id))
+        .expect("committed cairnhold pack materializes");
+    // Publish to main (see the doc comment). `story_id` passed
+    // `validate_story_name` inside create_story's branch stage, so the
+    // literal interpolation follows the codebase's SQL style rule
+    // (validate before interpolation).
+    created
+        .store
+        .checkout("main")
+        .expect("checkout main for the story publish step");
+    created
+        .store
+        .query(&format!("SELECT dolt_merge('{story_id}')"), &[])
+        .expect("story branch merges into main");
+    (parent, created)
+}
+
+/// The single shared store file path the MCP children open read-only
+/// (D1 correction: bootstrap places it at `<TempParent>/stories.doltlite`;
+/// `created.store` is already the single writer — NO re-open).
+pub fn story_store_path(parent: &TempParent) -> PathBuf {
+    parent.path().join("stories.doltlite")
+}
+
+// --- D2: hand-rolled MCP stdio client ---------------------------------------
+
+/// Protocol version the client negotiates (within rmcp's KNOWN_VERSIONS,
+/// so the server echoes it back — the mcp/rules e2e precedent).
+const PROTOCOL: &str = "2025-11-25";
+
+/// Resolve the `mcp-<domain>` binary (D2, settled): the workspace
+/// target dir is the repo root (`CARGO_MANIFEST_DIR` for server tests
+/// is `server/`), and `cfg!(debug_assertions)` is the only env-free
+/// profile signal (cargo sets no `PROFILE` in the integration-test
+/// env; `CARGO_BIN_EXE_*` is per-package). Missing binary ⇒ HARD panic
+/// with an actionable hint.
+pub fn mcp_binary(domain: &str) -> PathBuf {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("server manifest dir has a parent (repo root)")
+        .join("target")
+        .join(profile)
+        .join(format!("mcp-{domain}{}", std::env::consts::EXE_SUFFIX));
+    if !path.exists() {
+        panic!(
+            "mcp binary missing at {} — build it first (`cargo build -p mcp-{domain}`), \
+             or run `cargo test --workspace` (the mcp binary's own e2e test makes cargo \
+             build it in the build phase before any test runs)",
+            path.display()
+        );
+    }
+    path
+}
+
+/// One stdio MCP child + its JSON-RPC plumbing (the mcp/rules e2e
+/// template, generalized): synchronous blocking `read_line` (children
+/// are sequential within a test — no async client needed), monotonic
+/// request ids with id-matched responses, stderr inherited
+/// (diagnostics-by-contract).
+pub struct McpChild {
+    child: Child,
+    writer: std::process::ChildStdin,
+    reader: BufReader<std::process::ChildStdout>,
+    next_id: u64,
+}
+
+impl McpChild {
+    /// Spawn `mcp-<domain> --store <path>` + the full handshake
+    /// (initialize → notifications/initialized). The caller owns
+    /// teardown ([`McpChild::kill`]).
+    pub fn spawn(domain: &str, store_path: &Path) -> Self {
+        let mut child = Command::new(mcp_binary(domain))
+            .arg("--store")
+            .arg(store_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn mcp child");
+        let mut mcp = Self {
+            writer: child.stdin.take().expect("child stdin"),
+            reader: BufReader::new(child.stdout.take().expect("child stdout")),
+            child,
+            next_id: 0,
+        };
+        mcp.handshake();
+        mcp
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        json!({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
+    }
+
+    fn write_message(&mut self, message: &Value) {
+        serde_json::to_writer(&mut self.writer, message).expect("serialize JSON-RPC request");
+        self.writer
+            .write_all(b"\n")
+            .expect("newline after JSON-RPC request");
+        self.writer.flush().expect("flush JSON-RPC request");
+    }
+
+    /// Write one request and read exactly one response line, returning
+    /// the RAW line (callers panic on protocol errors with it — D2).
+    fn rpc_roundtrip(&mut self, message: &Value) -> String {
+        self.write_message(message);
+        let mut line = String::new();
+        let n = self
+            .reader
+            .read_line(&mut line)
+            .expect("read JSON-RPC response");
+        assert!(n > 0, "mcp child closed the connection before responding");
+        line
+    }
+
+    /// Assert a response is a successful JSON-RPC reply for `id` and
+    /// hand back its `result` object. A protocol-level JSON-RPC `error`
+    /// object is a named test failure: panic with the raw line (D2).
+    fn expect_result(&self, raw_line: &str, id: u64) -> Value {
+        let response: Value = serde_json::from_str(raw_line)
+            .unwrap_or_else(|e| panic!("malformed JSON-RPC response {raw_line:?}: {e}"));
+        assert_eq!(
+            response.get("jsonrpc").and_then(Value::as_str),
+            Some("2.0"),
+            "missing jsonrpc marker: {raw_line}"
+        );
+        assert_eq!(
+            response.get("id"),
+            Some(&json!(id)),
+            "id mismatch: {raw_line}"
+        );
+        if let Some(error) = response.get("error") {
+            panic!("protocol-level JSON-RPC error (id {id}): {raw_line} (error: {error})");
+        }
+        assert!(
+            response.get("result").is_some(),
+            "response carries neither error nor result: {raw_line}"
+        );
+        response["result"].clone()
+    }
+
+    /// The handshake (D2): `initialize` (assert the echoed
+    /// protocolVersion + presence of capabilities/serverInfo) then
+    /// `notifications/initialized` (write-only notification).
+    fn handshake(&mut self) {
+        let init = self.request(
+            "initialize",
+            json!({
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": {"name": "story-driver", "version": "0.0.0"},
+            }),
+        );
+        let id = self.next_id;
+        let raw = self.rpc_roundtrip(&init);
+        let result = self.expect_result(&raw, id);
+        assert_eq!(
+            result.get("protocolVersion").and_then(Value::as_str),
+            Some(PROTOCOL),
+            "server must speak the negotiated protocol version: {result}"
+        );
+        assert!(
+            result
+                .get("capabilities")
+                .and_then(|c| c.get("tools"))
+                .is_some(),
+            "server must advertise the tools capability: {result}"
+        );
+        assert!(
+            result.get("serverInfo").is_some(),
+            "server must advertise serverInfo: {result}"
+        );
+        // A notification: no id, no response — write-only.
+        self.write_message(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    }
+
+    /// The LIVE tool catalog (`tools/list`) — the GM loop's `tools`
+    /// array is built from this, never hardcoded test-side (D2/D3).
+    pub fn list_tools(&mut self) -> Vec<Value> {
+        let req = self.request("tools/list", json!({}));
+        let id = self.next_id;
+        let raw = self.rpc_roundtrip(&req);
+        let result = self.expect_result(&raw, id);
+        result
+            .get("tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| panic!("tools/list result has no tools array: {result}"))
+    }
+
+    /// One `tools/call`: `Ok(verbatim content text)` on success (the
+    /// text is contract-pinned to be compact JSON — D2), `Err(verbatim
+    /// McpError text)` on a tool-level failure (`isError == true`; rmcp
+    /// OMITS the field on success). Tool failures are NEVER JSON-RPC
+    /// `error` objects — those panic inside [`McpChild::expect_result`].
+    /// The success path hands back the RAW text (D5's tool trace pins
+    /// verbatim results); callers parse it when they need fields.
+    pub fn call_tool(&mut self, name: &str, arguments: Value) -> Result<String, String> {
+        let req = self.request("tools/call", json!({"name": name, "arguments": arguments}));
+        let id = self.next_id;
+        let raw = self.rpc_roundtrip(&req);
+        let result = self.expect_result(&raw, id);
+        let is_error = result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let content = result
+            .get("content")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("tools/call result has no content array: {result}"));
+        assert_eq!(
+            content.len(),
+            1,
+            "exactly one content block expected: {result}"
+        );
+        let block = &content[0];
+        assert_eq!(
+            block.get("type").and_then(Value::as_str),
+            Some("text"),
+            "text content block expected: {block}"
+        );
+        let text = block
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("text field missing: {block}"));
+        if is_error {
+            return Err(text.to_string());
+        }
+        // D2 contract pin: the success payload is compact JSON.
+        serde_json::from_str::<Value>(text)
+            .unwrap_or_else(|e| panic!("success payload must be compact JSON ({text:?}): {e}"));
+        Ok(text.to_string())
+    }
+
+    /// Teardown (D2 contract): kill the child WITHOUT asserting its
+    /// exit status (stdio servers exit on EOF; the exit code is not
+    /// part of the contract).
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// --- D3: the GM loop over the Transport seam --------------------------------
+
+/// The named termination registry (D3, settled: no product vocabulary
+/// exists — grep-verified). Every GM-loop run ends in EXACTLY ONE
+/// named termination.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Termination {
+    /// Narration (assistant message without tool_calls) — the normal
+    /// end of a GM turn.
+    SceneComplete,
+    /// The script's turn count reached the run budget
+    /// ([`GmBudgets::max_turns`]) — remaining script turns are dropped
+    /// and the run ends there.
+    TurnBudgetExhausted,
+    /// Every tool call issued (executed or degraded) reached the tool
+    /// budget ([`GmBudgets::max_tool_calls`]).
+    ToolBudgetExhausted,
+}
+
+/// S6-style degradation artifacts (D3): recorded per turn while the
+/// loop CONTINUES (the error tool-result rides back per protocol);
+/// NOT terminations — the run still ends in a named termination.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Degradation {
+    /// A tool call's `arguments` string did not parse as JSON.
+    MalformedToolArgs,
+    /// A tool call named a tool outside the LIVE catalog (the child
+    /// still answers with the verbatim "unknown MCP tool" McpError,
+    /// which rides back as the tool result).
+    UnknownTool,
+}
+
+/// Explicit driver budgets (D3): generous in S1-style scripts; the
+/// exhaustion paths are exercised by T6's stories. Budgets are
+/// RUN-TOTAL (the loop owns the whole story run): the tool budget
+/// counts every tool call the model issues (executed OR degraded —
+/// malformed-args calls count too, so a runaway script cannot spin);
+/// the turn budget caps how many script turns may start.
+#[derive(Clone, Copy, Debug)]
+pub struct GmBudgets {
+    /// Max GM turns that may start ⇒ [`Termination::TurnBudgetExhausted`]
+    /// (remaining script turns are dropped; the run ends there).
+    pub max_turns: usize,
+    /// Max individual tool calls for the whole run ⇒
+    /// [`Termination::ToolBudgetExhausted`] (checked before EACH call;
+    /// the call that would exceed it is not executed).
+    pub max_tool_calls: usize,
+}
+
+/// One executed `tools/call` in order, with the VERBATIM result text
+/// (success) or verbatim error text (failure) — D5's tool-trace entry.
+#[derive(Clone, PartialEq, Debug)]
+pub struct ToolTraceEntry {
+    pub tool: String,
+    pub arguments: Value,
+    pub result_verbatim: String,
+    pub is_error: bool,
+}
+
+/// One GM turn's artifacts (D3/D5): the trace, the final narration
+/// (SceneComplete), the EXACT named termination, this turn's
+/// degradations, the flattened ChatMsg transcript for the D4 join
+/// (user prompts + assistant text, tool observations folded into
+/// assistant text — the pipeline has no tool role), and `messages`:
+/// the accumulated RAW wire-format history (the conversation grows
+/// across GM turns; D3 transcript accumulation).
+#[derive(Clone, Debug)]
+pub struct GmTurnReport {
+    pub tool_trace: Vec<ToolTraceEntry>,
+    pub narration: Option<String>,
+    pub termination: Termination,
+    pub degradations: Vec<Degradation>,
+    /// Flattened whole-run history for [`run_wired_turn`] (D4 join).
+    pub transcript: Vec<ChatMsg>,
+    /// Raw wire-format message history (accumulated across turns).
+    pub messages: Vec<Value>,
+}
+
+/// The whole-story run report (D3's `GmRunReport`): one per-turn
+/// report per turn that started, plus the run-level termination —
+/// EXACTLY ONE named termination per run (D3): [`Termination::SceneComplete`]
+/// when every script turn finished on narration;
+/// [`Termination::TurnBudgetExhausted`] when [`GmBudgets::max_turns`]
+/// dropped remaining turns; [`Termination::ToolBudgetExhausted`] when
+/// the tool budget stopped a turn mid-flight (the stopped turn's own
+/// [`GmTurnReport::termination`] carries the same variant).
+#[derive(Clone, Debug)]
+pub struct GmRunReport {
+    pub turns: Vec<GmTurnReport>,
+    pub termination: Termination,
+}
+
+/// Per-turn pass id (D3): story id with dashes→underscores + `_t{n}`
+/// (1-based turn number) — passes `valid_pass_id` (no dashes, ascii
+/// lowercase/digit/underscore). Unique per turn: chronicle writes are
+/// `INSERT OR REPLACE` keyed `{pass_id}#{step_seq}` — shared ids would
+/// clobber earlier turns' rows.
+pub fn pass_id_for(story_id: &str, turn: usize) -> String {
+    let slug = story_id.replace('-', "_");
+    format!("{slug}_t{turn}")
+}
+
+/// Build the OpenAI chat-completions-with-tools `tools` array FROM the
+/// child's live `tools/list` result (D3): name/description/schema
+/// passed THROUGH — no test-side schema invention.
+pub fn openai_tools(catalog: &[Value]) -> Vec<Value> {
+    catalog
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["inputSchema"],
+                },
+            })
+        })
+        .collect()
+}
+
+/// The catalog's tool names (for the [`Degradation::UnknownTool`]
+/// check — the live catalog is the authority, never a hardcoded list).
+fn catalog_names(tools: &[Value]) -> Vec<String> {
+    tools
+        .iter()
+        .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Flatten the raw wire history into the D4 join transcript (D3): user
+/// messages pass through; EACH assistant message becomes one assistant
+/// ChatMsg with its tool observations folded in (`[tool name(args) =>
+/// result]` lines) — the pipeline has no tool role. Deterministic:
+/// same history ⇒ same transcript.
+pub fn flatten_transcript(messages: &[Value]) -> Vec<ChatMsg> {
+    let mut out = Vec::new();
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or_default();
+        match role {
+            "user" => out.push(ChatMsg::user(
+                msg.get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )),
+            "assistant" => {
+                let mut text = msg
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                    for call in calls {
+                        let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let name = call["function"]["name"].as_str().unwrap_or_default();
+                        let args = call["function"]["arguments"].as_str().unwrap_or_default();
+                        let result = messages
+                            .iter()
+                            .find_map(|m| {
+                                (m.get("role").and_then(Value::as_str) == Some("tool")
+                                    && m.get("tool_call_id").and_then(Value::as_str) == Some(id))
+                                .then(|| {
+                                    m.get("content")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string()
+                                })
+                            })
+                            .unwrap_or_default();
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&format!("[tool {name}({args}) => {result}]"));
+                    }
+                }
+                out.push(ChatMsg::assistant(&text));
+            }
+            // System/tool messages never surface: tools were folded
+            // into their issuing assistant message above.
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The GM loop over the [`Transport`] seam (D3): runs the WHOLE
+/// scripted story — one GM turn per script entry, each turn a round
+/// loop (model call → tool calls → model call → … → narration or
+/// budget) — with the D4 join hook invoked after EVERY completed turn
+/// (turn index 0-based). Transport-agnostic and config-injected: T3's
+/// live tier reuses this over the product's HTTP transport unchanged
+/// (scripted mode
+/// passes placeholder URL/model — [`FakeTransport`] ignores the URL;
+/// scripted queue exhaustion surfaces as the named
+/// `LlmError::Transport("fake transport exhausted")` panic, never
+/// silent).
+///
+/// Tool execution is REAL: every non-degraded call executes against
+/// the spawned child + real store (`child`), so the tool trace is live
+/// data. Degradations ([`Degradation`]) are recorded per turn while
+/// the loop CONTINUES (the error tool-result rides back per protocol).
+/// The join hook's `Err` is a hard test failure (panic) — it carries
+/// the wired turn + embedding write (D4), which must succeed for the
+/// run to be meaningful.
+///
+/// Wire format: OpenAI chat-completions-with-tools, built test-side
+/// (LlmClient stays text-only): `{model, messages, tools,
+/// tool_choice: "auto"}`; response parsed as `choices[0].message` →
+/// `{content, tool_calls}`; each executed call appends
+/// `{role: "tool", tool_call_id, content}`.
+#[allow(clippy::too_many_arguments)]
+pub async fn gm_loop<J, F>(
+    transport: &dyn Transport,
+    url: &str,
+    model: &str,
+    tools: &[Value],
+    budgets: GmBudgets,
+    script: &[String],
+    child: &mut McpChild,
+    mut join: J,
+) -> GmRunReport
+where
+    J: FnMut(usize, GmTurnReport) -> F,
+    F: Future<Output = Result<(), String>>,
+{
+    let mut messages: Vec<Value> = Vec::new();
+    let mut turns: Vec<GmTurnReport> = Vec::new();
+    let mut tool_calls_made = 0usize;
+    let mut run_termination = Termination::SceneComplete;
+
+    for (turn_idx, prompt) in script.iter().enumerate() {
+        // Turn budget (D3): GM turns reaching the budget end the run —
+        // remaining script turns are dropped.
+        if turn_idx >= budgets.max_turns {
+            run_termination = Termination::TurnBudgetExhausted;
+            break;
+        }
+        messages.push(json!({"role": "user", "content": prompt}));
+        let turn = gm_turn(
+            transport,
+            url,
+            model,
+            tools,
+            budgets.max_tool_calls,
+            &mut messages,
+            &mut tool_calls_made,
+            child,
+        )
+        .await;
+
+        let report = GmTurnReport {
+            transcript: flatten_transcript(&messages),
+            messages: messages.clone(),
+            tool_trace: turn.0,
+            narration: turn.1,
+            termination: turn.2,
+            degradations: turn.3,
+        };
+
+        // The D4 join: runs AFTER this GM turn and BEFORE the next
+        // turn's GM loop starts (ordering is load-bearing for the
+        // recall-continuity pin). `Err` ⇒ hard failure.
+        if let Err(e) = join(turn_idx, report.clone()).await {
+            panic!("story join failed after GM turn {}: {e}", turn_idx + 1);
+        }
+
+        let stopped = turn.2 == Termination::ToolBudgetExhausted;
+        turns.push(report);
+        if stopped {
+            run_termination = Termination::ToolBudgetExhausted;
+            break;
+        }
+    }
+
+    GmRunReport {
+        turns,
+        termination: run_termination,
+    }
+}
+
+/// ONE GM turn's round loop (inside [`gm_loop`]): model call → execute
+/// tool calls (real child) → repeat until narration (SceneComplete) or
+/// the tool budget stops the turn (ToolBudgetExhausted). Returns
+/// `(tool_trace, narration, termination, degradations)`.
+#[allow(clippy::too_many_arguments)]
+async fn gm_turn(
+    transport: &dyn Transport,
+    url: &str,
+    model: &str,
+    tools: &[Value],
+    max_tool_calls: usize,
+    messages: &mut Vec<Value>,
+    tool_calls_made: &mut usize,
+    child: &mut McpChild,
+) -> (
+    Vec<ToolTraceEntry>,
+    Option<String>,
+    Termination,
+    Vec<Degradation>,
+) {
+    let mut tool_trace: Vec<ToolTraceEntry> = Vec::new();
+    let mut degradations: Vec<Degradation> = Vec::new();
+    let known = catalog_names(tools);
+
+    loop {
+        // OpenAI chat-completions-with-tools request, built test-side
+        // (D3): name/schema passed THROUGH from the live catalog.
+        let body = json!({
+            "model": model,
+            "messages": messages,
+            "tools": tools,
+            "tool_choice": "auto",
+        });
+        let req = HttpRequest {
+            url: url.to_string(),
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body: body.to_string(),
+        };
+        let resp = transport.post(req).await.unwrap_or_else(|e| {
+            panic!(
+                "GM transport call failed (scripted queue exhaustion \
+                 surfaces here as the named error): {e}"
+            )
+        });
+        let resp_body = resp.body.clone();
+        assert_eq!(resp.status, 200, "non-2xx GM response: {resp_body}");
+        let parsed: Value = serde_json::from_str(&resp_body)
+            .unwrap_or_else(|e| panic!("GM response must be JSON ({resp_body}): {e}"));
+        let message = parsed
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+            .and_then(|choice| choice.get("message"))
+            .cloned()
+            .unwrap_or_else(|| panic!("GM response has no choices[0].message: {resp_body}"));
+        // The assistant message rides the history VERBATIM (raw shape
+        // resubmitted on the next round — OpenAI protocol).
+        messages.push(message.clone());
+
+        let content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let tool_calls = message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        // Narration (no tool_calls) ⇒ SceneComplete (D3).
+        if tool_calls.is_empty() {
+            return (
+                tool_trace,
+                content,
+                Termination::SceneComplete,
+                degradations,
+            );
+        }
+
+        let mut stopped = false;
+        for call in &tool_calls {
+            let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = call["function"]["name"].as_str().unwrap_or_default();
+            let args_raw = call["function"]["arguments"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+
+            // Tool budget (D3): checked before EACH call; the call
+            // that would exceed it is not executed. Every issued call
+            // counts (executed OR degraded) — no runaway loops.
+            if *tool_calls_made >= max_tool_calls {
+                stopped = true;
+                break;
+            }
+            *tool_calls_made += 1;
+
+            match serde_json::from_str::<Value>(&args_raw) {
+                Ok(args) => {
+                    if !known.iter().any(|n| n == name) {
+                        degradations.push(Degradation::UnknownTool);
+                    }
+                    // The CHILD is the authority on tool existence:
+                    // unknown names still ride to it and come back as
+                    // the verbatim "unknown MCP tool" McpError.
+                    let (text, is_error) = match child.call_tool(name, args) {
+                        Ok(text) => (text, false),
+                        Err(err) => (err, true),
+                    };
+                    tool_trace.push(ToolTraceEntry {
+                        tool: name.to_string(),
+                        arguments: serde_json::from_str(&args_raw)
+                            .unwrap_or_else(|_| Value::String(args_raw.clone())),
+                        result_verbatim: text.clone(),
+                        is_error,
+                    });
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": text,
+                    }));
+                }
+                Err(e) => {
+                    // Malformed args: no child call possible — the
+                    // driver synthesizes the error text (deterministic)
+                    // and the loop CONTINUES (D3: degradation is NOT a
+                    // termination).
+                    degradations.push(Degradation::MalformedToolArgs);
+                    let text = format!("invalid tool arguments for {name}: {e}");
+                    tool_trace.push(ToolTraceEntry {
+                        tool: name.to_string(),
+                        arguments: Value::String(args_raw.clone()),
+                        result_verbatim: text.clone(),
+                        is_error: true,
+                    });
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": text,
+                    }));
+                }
+            }
+        }
+        if stopped {
+            return (
+                tool_trace,
+                None,
+                Termination::ToolBudgetExhausted,
+                degradations,
+            );
+        }
+        // Otherwise: next model round (the loop continues).
+    }
+}
+
+// --- D4: the §9 join side (wired-turn helpers) --------------------------------
+
+/// Test env lookup (mirrors wiring.rs `env_from`): a fixed map — the
+/// default path never touches the process environment (D6).
+pub fn env_from(vars: &[(&'static str, &'static str)]) -> EnvFn {
+    let vars: Vec<(String, String)> = vars
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    Arc::new(move |name: &str| {
+        vars.iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .ok_or(std::env::VarError::NotPresent)
+    })
+}
+
+/// One profile "p" wired to BOTH pipeline roles (summary + tracker) —
+/// the wiring.rs registry fixture mirrored for the story tier.
+/// FakeTransport ignores the URL, so the endpoint is a placeholder.
+pub fn story_registry() -> Arc<Registry> {
+    let mut config = LlmConfig::default();
+    config.profiles.insert(
+        "p".to_string(),
+        Profile {
+            base_url: "http://x/v1".to_string(),
+            model: "m".to_string(),
+            format: WireFormat::Chat,
+            api_key_env: Some("TEST_KEY".to_string()),
+            source: None,
+            fallback: vec![],
+            params: None,
+        },
+    );
+    config.roles.insert(Role::Summarization, "p".to_string());
+    config.roles.insert(Role::SceneTracker, "p".to_string());
+    Arc::new(Registry::new(config).expect("registry"))
+}
+
+/// The wired-turn LlmClient over the shared scripted transport (D4):
+/// env fixture + registry fixture + the ONE [`FakeTransport`] the GM
+/// loop and the pipeline share (the driver controls operation order,
+/// so FIFO serving is deterministic).
+pub fn test_client(transport: Arc<FakeTransport>) -> LlmClient {
+    LlmClient::with_env(
+        env_from(&[("TEST_KEY", "secret")]),
+        story_registry(),
+        transport,
+    )
+}
+
+/// The wired-turn inputs (D4): mirrors wiring.rs `wired_inputs` with
+/// the story tier's pins — day 7 (pass-injected constant, no wall
+/// clock), frozen scope anchor `scope.town.cairnhold`, the
+/// `scene_tracker` + `pc_state` slots, no queued tracker, no
+/// authoritative items, empty recall (recall_phase fills).
+pub fn wired_inputs() -> AssemblyInputs {
+    let mut slot_values = BTreeMap::new();
+    slot_values.insert(
+        "scene_tracker".to_string(),
+        "dusk, the gate, rain".to_string(),
+    );
+    slot_values.insert(
+        "pc_state".to_string(),
+        "healthy, carrying a cargo manifest".to_string(),
+    );
+    AssemblyInputs {
+        config_name: "narration".to_string(),
+        role: Role::Summarization,
+        audience: Visibility::Gm,
+        day: 7,
+        scope: Some("scope.town.cairnhold".to_string()),
+        slot_values,
+        queued_tracker: None,
+        authoritative: vec![],
+        recall_items: vec![],
+    }
+}
+
+/// The shared journal: ONE constant-clock journal root per story run
+/// (D3/D6 — sidecars are per-pass-id; the fixed "t0" clock removes
+/// wall time). The root is created on demand; a subdir of the TempParent
+/// keeps teardown automatic.
+pub fn story_journal(parent: &TempParent) -> Journal {
+    let root = parent.path().join("journal");
+    fs::create_dir_all(&root).expect("create journal root");
+    Journal::with_clock(&root, || "t0".to_string())
+}
+
+/// The canned summary text for one wired turn (1-based) — the chronicle
+/// verbatim pin asserts THIS string, and the canned pipeline response
+/// below serves it: one source of truth.
+pub fn summary_text(turn: usize) -> String {
+    format!("The gatekeeper weighs the wagon train's manifest at the Cairnhold gate, turn {turn}.")
+}
+
+/// A schema-conforming tracker model output (as a JSON string) —
+/// mirrors wiring.rs `tracker_value()`'s shape (time/location/weather/
+/// topics/characters); the tracker stage schema-validates it.
+pub fn tracker_value() -> Value {
+    json!({
+        "time": "dusk",
+        "location": "the gate",
+        "weather": "rain",
+        "topics": {
+            "primaryTopic": "the cargo manifest",
+            "emotionalTone": "wary",
+            "interactionTheme": "inspection"
+        },
+        "characters": [
+            {
+                "name": "gate-keeper",
+                "outfit": "oiled leather",
+                "postureAndInteraction": "keeps the ledger close"
+            }
+        ]
+    })
+}
+
+/// The TWO canned pipeline responses for one wired turn (1-based), in
+/// step order: summary (step_seq 0), then tracker (step_seq 1) — the
+/// pipeline ALWAYS calls summary then tracker (wiring.rs pin (a):
+/// exactly two transport calls per wired turn).
+pub fn wired_responses(turn: usize) -> Vec<Value> {
+    vec![
+        json!({ "choices": [{ "message": { "content": summary_text(turn) } }] }),
+        json!({
+            "choices": [{ "message": { "content": tracker_value().to_string() } }]
+        }),
+    ]
+}
+
+/// Canned GM model response: ONE tool call (OpenAI
+/// chat-completions-with-tools shape; `arguments` is the JSON STRING
+/// the wire format requires — the driver parses it back).
+pub fn gm_tool_call_response(id: &str, tool: &str, arguments: Value) -> Value {
+    json!({
+        "choices": [{
+            "message": {
+                "content": null,
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {
+                        "name": tool,
+                        "arguments": arguments.to_string(),
+                    },
+                }],
+            },
+        }],
+    })
+}
+
+/// Canned GM model response: narration (no tool_calls) ⇒
+/// [`Termination::SceneComplete`].
+pub fn gm_narration_response(text: &str) -> Value {
+    json!({
+        "choices": [{ "message": { "content": text, "tool_calls": null } }],
+    })
+}
+
+/// The D4 join for ONE GM turn: run the REAL wired turn over the
+/// shared transport seam, then write the promoted summary's embedding
+/// (D4: `promote_turn_summary` writes the tier-1 row but NO embedding
+/// — without this write, recall never surfaces it and the
+/// turn-N+1 recall-continuity pin fails). Ordering contract: the
+/// caller runs this AFTER GM turn N and BEFORE GM turn N+1 starts.
+pub async fn join_turn(
+    store: &Store,
+    client: &LlmClient,
+    journal: &Journal,
+    registry: &Registry,
+    pass_id: &str,
+    transcript: Vec<ChatMsg>,
+) -> Result<WiredTurnReport, PipelineError> {
+    let wired = run_wired_turn(
+        store,
+        client,
+        journal,
+        registry,
+        pass_id,
+        wired_inputs(),
+        transcript,
+    )
+    .await?;
+    put_embedding(
+        store,
+        UnitKind::Summary,
+        &summary_id_for(pass_id, 0),
+        &content_hash_of(&wired.turn.summary),
+        &[0.5, 0.5],
+    )
+    .map_err(|e| {
+        PipelineError::StageFailed(serious_tavern::flow::FlowError::StageFailed {
+            step: "put_embedding",
+            message: e.to_string(),
+        })
+    })?;
+    Ok(wired)
+}
+
+// --- D5: artifact collector (hard assertions) ---------------------------------
+
+/// One turn's collected artifacts (D5): the GM turn's report fields
+/// PLUS the store-side observations — the chronicle rows for this pass
+/// (EXACTLY 2 per pass: `{pass}#0` summary, `{pass}#1` tracker, with
+/// verbatim content) and the wired turn's recall items (the D4
+/// promoted-summary presence pin rides on these). Pure data: the
+/// collector asserts nothing itself — the story file pins.
+pub struct TurnArtifacts {
+    pub pass_id: String,
+    pub tool_trace: Vec<ToolTraceEntry>,
+    pub narration: Option<String>,
+    pub termination: Termination,
+    pub degradations: Vec<Degradation>,
+    pub chronicle_rows: Vec<ChronicleRecord>,
+    pub recall_items: Vec<RecallItem>,
+}
+
+/// Collect one turn's artifacts (D5): queries the chronicle with the
+/// default filter and narrows to `pass_id` client-side (RecordFilter
+/// has no pass_id field — the wiring.rs `all_rows` pattern), then
+/// pairs the GM report with the wired turn's recall items.
+pub fn collect_turn_artifacts(
+    store: &Store,
+    pass_id: &str,
+    report: &GmTurnReport,
+    wired: &WiredTurnReport,
+) -> Result<TurnArtifacts, chronicle::ChronicleError> {
+    let chronicle_rows = chronicle::query(store, &RecordFilter::default(), None)?
+        .into_iter()
+        .filter(|row| row.pass_id == pass_id)
+        .collect();
+    Ok(TurnArtifacts {
+        pass_id: pass_id.to_string(),
+        tool_trace: report.tool_trace.clone(),
+        narration: report.narration.clone(),
+        termination: report.termination,
+        degradations: report.degradations.clone(),
+        chronicle_rows,
+        recall_items: wired.recall_items.clone(),
+    })
+}
+
+// --- D7: canned S1-style story seeding ----------------------------------------
+
+/// Seed the test-side story world (D7): the materialized pack roster
+/// has NO tracker, so the driver seeds through the server dal:
+/// 1. `rule.tracker.readiness` under `rule.mod.cairnhold` (the
+///    `rule.tracker.*` id segment ⇒ Tracker kind),
+/// 2. `char.npc.gate-keeper` — kind "npc" (== the id kind segment),
+///    Campaign provenance, stats `{"rule.tracker.readiness": 3}`
+///    (`validate_stats`-compliant: `rule.tracker.*` keys, numeric
+///    values).
+///
+/// Then `store.commit` (durable on return — the MCP child readers see
+/// the rows through the store file).
+pub fn seed_story_world(store: &Store) {
+    rules::create_entry(
+        store,
+        &entity_id("rule.tracker.readiness"),
+        &entity_id("rule.mod.cairnhold"),
+        &json!({
+            "label": "Gate readiness",
+            "question": "May the wagon train pass the gate?",
+            "procedure": "Weigh the manifest against the gatekeeper's conditions.",
+        }),
+        &[],
+        rules::Provenance::Campaign,
+    )
+    .expect("seed rule.tracker.readiness");
+    characters::create_character(
+        store,
+        &entity_id("char.npc.gate-keeper"),
+        "npc",
+        characters::Provenance::Campaign,
+        None,
+        "Gate Keeper",
+        &json!({"role": "keeper of the Cairnhold gate"}),
+        &json!({"rule.tracker.readiness": 3}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed char.npc.gate-keeper");
+    store
+        .commit("story loop pins: seed world")
+        .expect("commit seeded world");
+}
