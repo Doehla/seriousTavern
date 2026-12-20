@@ -1605,3 +1605,254 @@ async fn s4_npc_reaction_live_mirror() {
         assert_eq!(tracker_row.rtype, "scene_tracker");
     }
 }
+
+// --- T6/D2: the S5 live mirror (multi-pass recall continuity) ----------------------
+
+/// The S5 mirror story id (T6/D2): kebab-case (passes
+/// `validate_story_name`); pass ids derive snake_case via
+/// `pass_id_for` — the two grammars stay distinct (the scripted tier
+/// pins the derivation). Per-file const duplication is the D6 pattern
+/// (this file redefines STORY_ID/GENEROUS the same way).
+const S5_STORY_ID: &str = "story-cairnhold-continuity";
+
+/// The S5 mirror prompts (T6/D2, VERBATIM from the frozen design —
+/// strings IDENTICAL to story_scripts.rs's S5_PROMPTS; the per-file
+/// duplication is the D6 pattern).
+const S5_PROMPTS: [&str; 3] = [
+    "What does Mera Thane believe about Tobin Rendle, and how do you know that?",
+    "Recall what this story established about the guild representative — who are they, and what is their standing?",
+    "We return to that same question at the end of a long day: what does Mera believe about Tobin, and what standing do you report the guild representative holds?",
+];
+
+/// The S5 live mirror (T6/D2): the `story-cairnhold-continuity` story
+/// (characters+narrative children via the multi-child router, THREE
+/// turns) over the REAL endpoint — the live counterpart of the
+/// scripted S5 pin. The probe gates BEFORE any I/O (skip ⇒ visible
+/// warning + PASS). HARD pins: named termination SceneComplete; all
+/// three script turns complete; per-turn tool trace NON-EMPTY on turns
+/// 1-2 with every call succeeding (the consult contract; turn 3's
+/// trace is reported but not pinned non-empty); the recall continuity
+/// pins on turns 2-3 EXACTLY as scripted (the load-bearing cross-tier
+/// assertion — set membership, derived pass ids, guarded by
+/// non-degraded joins); model-independent invariants (pass-id
+/// validity; one join record per turn with the derived id; ≥2
+/// chronicle rows per non-degraded pass). SOFT (warn-only): narration
+/// prose tokens. The join stays BEST-EFFORT (the D5 pattern): a
+/// degraded join warns and skips that turn's artifact pins — never
+/// propagates.
+#[tokio::test]
+async fn s5_cairnhold_continuity_live_mirror() {
+    // THE gate (D1/D5, load-bearing): probe FIRST — before ANY
+    // materialize/spawn/I/O. Vars unset ⇒ one env-map build + the pure
+    // decision + the warning, and the test PASSES.
+    let Some(ep) = live_endpoint().await else {
+        return;
+    };
+
+    let (parent, created) = materialize(S5_STORY_ID, "story cairnhold continuity live");
+    let store = created.store.clone();
+
+    // S5 seeding (T6/D2): EXACTLY the S4 seeds — the base world, then
+    // the npc world (beliefs-first inside), committed BEFORE the
+    // children spawn (T2 ordering contract). The S4 seeds ARE the
+    // planted facts; S5 invents no content.
+    seed_story_world(&store);
+    seed_npc_world(&store);
+
+    // The TWO children via the multi-child router: opened AFTER the
+    // seeds commit (the T2 ordering contract).
+    let mut mcp = StoryMcp::spawn(&["characters", "narrative"], &story_store_path(&parent));
+    let tools = openai_tools(&mcp.list_tools());
+
+    // D3/D4 wiring (the smoke pattern, reused as-is): TWO independent
+    // bounded transports, keyless empty env, URL from the endpoint.
+    let gm_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let client_transport = BoundedTransport::new(HttpTransport::new(), LIVE_CHAT_TIMEOUT_SECS);
+    let registry = live_registry(&ep.base_url, &ep.model);
+    let client = LlmClient::with_env(
+        env_from(&[]),
+        Arc::clone(&registry),
+        Arc::new(client_transport),
+    );
+    let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
+    let journal = story_journal(&parent);
+
+    // Best-effort join stash (D5 pattern): one JoinRecord per turn.
+    let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let stash_for_loop = Arc::clone(&stash);
+
+    let script: Vec<String> = S5_PROMPTS
+        .iter()
+        .map(|prompt| (*prompt).to_string())
+        .collect();
+    let run = gm_loop(
+        &gm_transport,
+        &url,
+        &ep.model,
+        &tools,
+        GENEROUS,
+        &script,
+        &mut mcp,
+        |turn_idx, report| {
+            let pass_id = pass_id_for(S5_STORY_ID, turn_idx + 1);
+            let transcript = report.transcript.clone();
+            let stash = Arc::clone(&stash_for_loop);
+            // Per-call REFERENCE captures (T2/T3 pattern).
+            let store_ref = &store;
+            let client_ref = &client;
+            let journal_ref = &journal;
+            let registry_ref = &registry;
+            async move {
+                match join_turn(
+                    store_ref,
+                    client_ref,
+                    journal_ref,
+                    registry_ref,
+                    &pass_id,
+                    transcript,
+                )
+                .await
+                {
+                    Ok(wired) => {
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: Some(wired),
+                            degraded: None,
+                        });
+                        Ok(())
+                    }
+                    Err(err) => {
+                        // Best-effort (D5): warn + RECORD, never
+                        // propagate — gm_loop panics on join Err.
+                        let message = err.to_string();
+                        eprintln!("live join degraded after turn {}: {message}", turn_idx + 1);
+                        stash.lock().expect("join stash").push(JoinRecord {
+                            pass_id,
+                            wired: None,
+                            degraded: Some(message),
+                        });
+                        Ok(())
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    mcp.kill();
+
+    eprintln!(
+        "live S5 mirror terminated: {:?} (endpoint {}, model {})",
+        run.termination, ep.base_url, ep.model
+    );
+
+    // --- HARD pins (T6/D2) --------------------------------------------------
+
+    // Named termination: every script turn finished on narration.
+    assert_eq!(
+        run.termination,
+        Termination::SceneComplete,
+        "the run ends named (a budget exhaustion live is a finding)"
+    );
+    assert_eq!(run.turns.len(), script.len(), "all script turns ran");
+
+    // Pass-id derivation stays valid live (model-independent).
+    for idx in 0..run.turns.len() {
+        let pass_id = pass_id_for(S5_STORY_ID, idx + 1);
+        assert!(
+            valid_pass_id(&pass_id),
+            "derived pass id is valid: {pass_id}"
+        );
+    }
+
+    // Per-turn tool trace (HARD — the consult contract): turns 1-2
+    // consult state (NON-EMPTY trace, every call succeeding); turn 3
+    // is the closing revisit — its trace is reported but not pinned
+    // non-empty (a live GM may answer from context). ORDERING/EXACT
+    // tool choice is NOT pinned live (the scripted tier pins it).
+    for (idx, turn) in run.turns.iter().enumerate() {
+        for entry in &turn.tool_trace {
+            assert!(
+                !entry.is_error,
+                "{} succeeded: {}",
+                entry.tool, entry.result_verbatim
+            );
+        }
+        if idx < 2 {
+            assert!(
+                !turn.tool_trace.is_empty(),
+                "turn {} consults state (non-empty tool trace)",
+                idx + 1
+            );
+        }
+    }
+
+    // Narration tokens (SOFT — D2): warn-only, best-effort
+    // (case-insensitive; the model may phrase the answer arbitrarily).
+    let narration: String = run
+        .turns
+        .iter()
+        .filter_map(|turn| turn.narration.as_deref())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lowered = narration.to_lowercase();
+    if !(lowered.contains("mera")
+        || lowered.contains("tobin")
+        || lowered.contains("guild")
+        || lowered.contains("standing"))
+    {
+        eprintln!("live S5 SOFT: no Mera/Tobin/guild/standing token in narration: {narration:?}");
+    }
+
+    // Join records + artifacts (HARD, model-independent): one record
+    // per turn with the derived pass id; ≥2 chronicle rows per
+    // non-degraded pass; the recall continuity pins on turns 2-3 —
+    // the load-bearing cross-tier assertion, guarded by the PREVIOUS
+    // join having succeeded (its embedding write is what makes the
+    // summary recallable). Degraded joins skip their artifact pins.
+    let stashed = stash.lock().expect("join stash");
+    assert_eq!(stashed.len(), run.turns.len(), "one join record per turn");
+    for (idx, (turn, record)) in run.turns.iter().zip(stashed.iter()).enumerate() {
+        assert_eq!(record.pass_id, pass_id_for(S5_STORY_ID, idx + 1));
+        let Some(wired) = &record.wired else {
+            eprintln!(
+                "live S5 turn {}: join degraded — artifact pins skipped ({})",
+                idx + 1,
+                record.degraded.as_deref().unwrap_or("unknown")
+            );
+            continue;
+        };
+        let artifacts =
+            collect_turn_artifacts(&store, &record.pass_id, turn, wired).expect("artifacts");
+        assert!(
+            artifacts.chronicle_rows.len() >= 2,
+            "pass {} carries ≥2 chronicle rows",
+            record.pass_id
+        );
+        // Recall continuity (HARD — the load-bearing cross-tier
+        // assertion): turn n≥2's recall surfaces the PREVIOUS pass's
+        // promoted summary — set membership, derived pass id,
+        // EXACTLY the scripted pin's shape.
+        if idx == 0 {
+            continue;
+        }
+        let previous = &stashed[idx - 1];
+        if previous.wired.is_none() {
+            eprintln!(
+                "live S5 turn {}: previous join degraded — recall continuity pin skipped",
+                idx + 1
+            );
+            continue;
+        }
+        let summary_id = format!("{}#0", previous.pass_id);
+        assert!(
+            wired
+                .recall_items
+                .iter()
+                .any(|item| item.unit_kind == UnitKind::Summary && item.id == summary_id),
+            "turn {} recall surfaces turn {}'s summary: {:?}",
+            idx + 1,
+            idx,
+            wired.recall_items
+        );
+    }
+}

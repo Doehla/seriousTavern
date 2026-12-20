@@ -1090,3 +1090,227 @@ async fn s4_npc_reaction_pins_state_consultation() {
         "tracker verbatim"
     );
 }
+
+// --- T6/D1: S5 Cairnhold continuity — multi-pass recall continuity ------------------
+
+/// The S5 story id (T6/D1): kebab-case (passes `validate_story_name`);
+/// pass ids derive snake_case via `pass_id_for` — the two grammars
+/// stay distinct (this tier pins the derivation).
+const S5_STORY_ID: &str = "story-cairnhold-continuity";
+
+/// The S5 story label (T6/D1): the human-readable name of the
+/// materialized story.
+const S5_LABEL: &str = "story cairnhold continuity";
+
+/// The S5 situation prompts (T6/D1, VERBATIM from the frozen design):
+/// three turns revisiting the SAME planted facts across three passes —
+/// prompt 1 (Mera's belief about Tobin), prompt 2 (the guild
+/// representative's identity/standing), prompt 3 (the end-of-day
+/// double recall). Prompts name the SITUATION, never a tool; the GM
+/// chooses from the live catalog.
+const S5_PROMPTS: [&str; 3] = [
+    "What does Mera Thane believe about Tobin Rendle, and how do you know that?",
+    "Recall what this story established about the guild representative — who are they, and what is their standing?",
+    "We return to that same question at the end of a long day: what does Mera believe about Tobin, and what standing do you report the guild representative holds?",
+];
+
+/// T6/D1: S5 multi-pass recall continuity — the S4 seeds ARE the
+/// planted facts (S5 invents NO content): across three turns, each
+/// pass's promoted summary must surface in the NEXT pass's recall.
+/// Hard pins: named termination, three turns, EXACTLY one successful
+/// tool call per turn (turns 1-2 `char_query`, turn 3 `belief_query`
+/// — the design's consult coverage under the one-call-per-turn pin),
+/// pass-id derivation, join order, verbatim summaries, the recall
+/// continuity pins on BOTH the wired and artifact surfaces (turns 2-3,
+/// set membership, derived pass ids), ≥2 chronicle rows per pass +
+/// summary-row presence in passes 2-3. Narration is SOFT (the
+/// test-authored `summary_text`).
+#[tokio::test]
+async fn s5_cairnhold_continuity_pins_recall_across_passes() {
+    let (parent, created) = materialize(S5_STORY_ID, S5_LABEL);
+    let store = created.store.clone();
+
+    // S5 seeding (T6/D1): EXACTLY the S4 seeds — the base world, then
+    // the npc world (beliefs-first inside), committed BEFORE the
+    // children spawn. The S4 seeds ARE the planted facts; S5 invents
+    // no content.
+    seed_story_world(&store);
+    seed_npc_world(&store);
+
+    // S5 FIFO (T6/D1): one consult + narration per turn, then the
+    // wired responses. Tool assignment (the design's coverage — ≥1
+    // `char_query` on turns 1-2 or `belief_query` on turns 1/3, under
+    // the exactly-one-tool-call pin forces ONE call per turn): turn 1
+    // `char_query` (Mera's belief), turn 2 `char_query` (the guild
+    // representative), turn 3 `belief_query` (the closing revisit).
+    // Arguments mirror S4's get/holder modes.
+    let mut queue = vec![
+        gm_tool_call_response(
+            "call_char_t1",
+            "char_query",
+            json!({"char_id": "char.npc.mera-vale"}),
+        ),
+        gm_narration_response(&summary_text(1)),
+    ];
+    queue.extend(wired_responses(1));
+    queue.push(gm_tool_call_response(
+        "call_char_t2",
+        "char_query",
+        json!({"char_id": "char.npc.mera-vale"}),
+    ));
+    queue.push(gm_narration_response(&summary_text(2)));
+    queue.extend(wired_responses(2));
+    queue.push(gm_tool_call_response(
+        "call_belief_t3",
+        "belief_query",
+        json!({"holder": "char.npc.mera-vale"}),
+    ));
+    queue.push(gm_narration_response(&summary_text(3)));
+    queue.extend(wired_responses(3));
+
+    let script: Vec<String> = S5_PROMPTS
+        .iter()
+        .map(|prompt| (*prompt).to_string())
+        .collect();
+    let (run, stashed) = run_scripted_story_multi(
+        &parent,
+        &store,
+        S5_STORY_ID,
+        &["characters", "narrative"],
+        &script,
+        queue,
+    )
+    .await;
+
+    // Run-level pins: one named termination; all three script turns ran.
+    assert_eq!(run.termination, Termination::SceneComplete);
+    assert_eq!(run.turns.len(), 3, "all three script turns ran");
+
+    // Pass-id derivation — kebab story id → snake pass ids, satisfying
+    // the product's `valid_pass_id` grammar (S1 style).
+    let pass1 = pass_id_for(S5_STORY_ID, 1);
+    assert_eq!(pass1, "story_cairnhold_continuity_t1");
+    assert!(valid_pass_id(&pass1));
+    let pass2 = pass_id_for(S5_STORY_ID, 2);
+    assert_eq!(pass2, "story_cairnhold_continuity_t2");
+    assert!(valid_pass_id(&pass2));
+    let pass3 = pass_id_for(S5_STORY_ID, 3);
+    assert_eq!(pass3, "story_cairnhold_continuity_t3");
+    assert!(valid_pass_id(&pass3));
+    let passes = [pass1, pass2, pass3];
+
+    // Per-turn pins: named termination, no degradations, EXACTLY one
+    // successful tool call per turn (the design's per-turn
+    // tool_calls_made == 1 — `tool_trace` carries the tool calls
+    // only), narration ends the turn.
+    let expected_tools = ["char_query", "char_query", "belief_query"];
+    for (idx, turn) in run.turns.iter().enumerate() {
+        assert_eq!(turn.termination, Termination::SceneComplete);
+        assert!(turn.degradations.is_empty(), "no degradations in S5");
+        assert_eq!(
+            turn.tool_trace.len(),
+            1,
+            "turn {} makes exactly one tool call",
+            idx + 1
+        );
+        assert_eq!(
+            turn.tool_trace[0].tool,
+            expected_tools[idx],
+            "turn {} tool pin",
+            idx + 1
+        );
+        assert!(
+            !turn.tool_trace[0].is_error,
+            "{} succeeded on turn {}",
+            expected_tools[idx],
+            idx + 1
+        );
+        assert!(
+            turn.narration.is_some(),
+            "turn {} ends on narration",
+            idx + 1
+        );
+    }
+
+    // The join ran once per turn, in order, with the derived pass ids.
+    assert_eq!(stashed.len(), 3, "one join per turn");
+    for (idx, (pass_id, _)) in stashed.iter().enumerate() {
+        assert_eq!(pass_id, &passes[idx], "join order pin [{idx}]");
+    }
+
+    // Recall continuity (T6/D1 — the S5 acceptance): for each turn
+    // n≥2, the recall set contains the PREVIOUS pass's promoted
+    // summary (`{previous_pass}#0` — the tier-1 row key whose
+    // embedding write `join_turn` performs makes it recallable).
+    // Set membership, never top-item; pass ids derived, never
+    // hardcoded (S1 shape). Turn 1 carries NO recall content pin: no
+    // summaries existed when its recall phase ran; the phase still
+    // runs — the wired report always carries `recall_items`, and the
+    // verbatim summary pin below is the evidence the wired turn
+    // completed.
+    for (idx, (_, wired)) in stashed.iter().enumerate() {
+        assert_eq!(
+            wired.turn.summary,
+            summary_text(idx + 1),
+            "summary verbatim on turn {}",
+            idx + 1
+        );
+        if idx == 0 {
+            continue;
+        }
+        let previous = pass_id_for(S5_STORY_ID, idx);
+        let summary_id = format!("{previous}#0");
+        assert!(
+            wired
+                .recall_items
+                .iter()
+                .any(|item| item.unit_kind == UnitKind::Summary && item.id == summary_id),
+            "turn {} recall surfaces pass {}'s summary: {:?}",
+            idx + 1,
+            idx,
+            wired.recall_items
+        );
+    }
+
+    // Chronicle artifacts: ≥2 rows per pass (the summary + tracker
+    // pair), and the pass-2/pass-3 row sets each contain the summary
+    // row (step_seq 0, rtype "summary") carrying the verbatim driver
+    // summary. (The design's pass-1 absence caveat is a DURING-run
+    // FIFO state, not an end-state absence pin — S1 precedent: the
+    // join for turn N completes before turn N+1's GM loop, so every
+    // pass has its summary row at end of run.) The artifact surface
+    // also carries the recall pin (the collector pairs the wired
+    // turn's recall items — S1 shape).
+    for (idx, turn) in run.turns.iter().enumerate() {
+        let artifacts = collect_turn_artifacts(&store, &passes[idx], turn, &stashed[idx].1)
+            .expect("turn artifacts");
+        assert!(
+            artifacts.chronicle_rows.len() >= 2,
+            "pass {} carries ≥2 chronicle rows",
+            passes[idx]
+        );
+        if idx == 0 {
+            continue;
+        }
+        let summary_row = artifacts
+            .chronicle_rows
+            .iter()
+            .find(|row| row.step_seq == 0 && row.rtype == "summary")
+            .expect("summary row present in passes 2-3");
+        assert_eq!(
+            summary_row.payload["summary"],
+            json!(summary_text(idx + 1)),
+            "summary content verbatim"
+        );
+        let previous = pass_id_for(S5_STORY_ID, idx);
+        let summary_id = format!("{previous}#0");
+        assert!(
+            artifacts
+                .recall_items
+                .iter()
+                .any(|item| item.unit_kind == UnitKind::Summary && item.id == summary_id),
+            "artifact recall carries the continuity pin: {:?}",
+            artifacts.recall_items
+        );
+    }
+}
