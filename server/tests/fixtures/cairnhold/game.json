@@ -1,0 +1,14 @@
+{
+  "slug": "cairnhold",
+  "version": 1,
+  "content": [
+    "calendar.json",
+    "lore.json",
+    "rules.json",
+    "events.json",
+    "scope.json",
+    "characters.json",
+    "orgs.json",
+    "items.json"
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "orgs": [
+    {
+      "id": "org.faction.caravan-guild",
+      "label": "Cairnhold Caravan Guild",
+      "kind": "faction",
+      "body": {},
+      "members": ["char.npc.mera-vale", "char.npc.tobin-crag"],
+      "cohesion_level": "steady",
+      "stock": [
+        {
+          "item_ref": "item.catalog.hemp-rope",
+          "qty": 3
+        }
+      ],
+      "scope_anchor": "scope.town.cairnhold"
+    }
+  ]
+}

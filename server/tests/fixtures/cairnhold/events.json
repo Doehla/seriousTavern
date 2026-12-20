@@ -1,0 +1,17 @@
+{
+  "events": [
+    {
+      "event_id": "event.story.caravan-arrival",
+      "scope_anchor": "scope.town.cairnhold",
+      "scheduled_day": 101,
+      "window_start": null,
+      "window_end": null,
+      "player_agreed": false,
+      "undecided": false,
+      "world_event": false,
+      "visibility": "player",
+      "prereqs": [],
+      "resource_reqs": []
+    }
+  ]
+}

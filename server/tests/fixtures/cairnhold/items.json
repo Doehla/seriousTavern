@@ -1,0 +1,12 @@
+{
+  "items": [
+    {
+      "catalog_id": "item.catalog.hemp-rope",
+      "name": "Hemp Rope",
+      "description": "",
+      "category": "supply",
+      "resclass_ref": null,
+      "properties": {}
+    }
+  ]
+}

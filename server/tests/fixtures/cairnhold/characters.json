@@ -1,0 +1,22 @@
+{
+  "characters": [
+    {
+      "id": "char.npc.mera-vale",
+      "label": "Mera Vale",
+      "kind": "npc",
+      "body": { "role": "caravan master" }
+    },
+    {
+      "id": "char.npc.tobin-crag",
+      "label": "Tobin Crag",
+      "kind": "npc",
+      "body": { "role": "gate warden" }
+    },
+    {
+      "id": "char.npc.sela-brann",
+      "label": "Sela Brann",
+      "kind": "npc",
+      "body": { "role": "innkeeper" }
+    }
+  ]
+}

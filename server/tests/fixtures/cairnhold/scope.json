@@ -1,0 +1,17 @@
+{
+  "kinds": [
+    {
+      "kind": "town",
+      "parent_kind": null,
+      "label": "Town"
+    }
+  ],
+  "instances": [
+    {
+      "id": "scope.town.cairnhold",
+      "kind": "town",
+      "parent": null,
+      "label": "Cairnhold"
+    }
+  ]
+}

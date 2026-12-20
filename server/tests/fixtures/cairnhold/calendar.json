@@ -1,0 +1,41 @@
+{
+  "calendars": [
+    {
+      "cal_id": "cal.town.cairnhold",
+      "structure": {
+        "name": "Cairnhold Reckoning",
+        "epochs": [
+          {
+            "name": "Caravan Age",
+            "start_day": 0
+          }
+        ],
+        "week_length": 6,
+        "week_names": [
+          "firstday",
+          "secondday",
+          "thirdday",
+          "fourthday",
+          "fifthday",
+          "sixthday"
+        ],
+        "months": [
+          { "name": "deepwinter", "length": 30 },
+          { "name": "thaw", "length": 30 },
+          { "name": "greenrise", "length": 30 },
+          { "name": "highsun", "length": 30 },
+          { "name": "goldfall", "length": 30 },
+          { "name": "firstsnow", "length": 30 }
+        ],
+        "day_label": "day",
+        "festivals": [
+          {
+            "name": "Caravan Fair",
+            "month": 4,
+            "day": 12
+          }
+        ]
+      }
+    }
+  ]
+}

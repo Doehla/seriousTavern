@@ -1,0 +1,31 @@
+{
+  "modules": [
+    {
+      "module_id": "rule.mod.cairnhold",
+      "label": "Cairnhold core ruleset",
+      "body": {}
+    }
+  ],
+  "entries": [
+    {
+      "entry_id": "rule.procedure.cargo-load",
+      "module_id": "rule.mod.cairnhold",
+      "kind": "procedure",
+      "refs": [],
+      "body": {
+        "question": "May the wagon train pass the gate?",
+        "unit": "kg",
+        "steps": [
+          {
+            "if": "total_weight <= 4000",
+            "then": "open the gate"
+          },
+          {
+            "if": "total_weight > 4000",
+            "then": "hold the train and redistribute loads"
+          }
+        ]
+      }
+    }
+  ]
+}

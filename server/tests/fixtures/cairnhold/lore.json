@@ -1,0 +1,27 @@
+{
+  "lore": [
+    {
+      "id": "lore.town.pass-surface",
+      "kind": "town",
+      "tier": "static",
+      "scope_anchor": "scope.town.cairnhold",
+      "visibility": "player",
+      "body": {
+        "summary": "The old pass road is closed by winter snow; caravans are told to wait for spring."
+      },
+      "label": "The Old Pass"
+    },
+    {
+      "id": "lore.town.pass-deep",
+      "kind": "town",
+      "tier": "static",
+      "scope_anchor": "scope.town.cairnhold",
+      "visibility": "gm",
+      "body": {
+        "summary": "Town records call the pass simply snowed-in.",
+        "truth": "The flooded mine shaft under Cairnhold reconnects to the pass road below the snowline; a guided wagon can cross underground."
+      },
+      "label": "The Old Pass (deep)"
+    }
+  ]
+}
