@@ -1,9 +1,12 @@
-//! Shared read-side duplications of the server crate's pure/domain
-//! helpers (0011-T2): the §1.6 visibility layer,
-//! the §1.5 chronicle read surface, and the manifest read. Duplicated
-//! minimally so this crate stays self-contained (no server-crate
-//! dependency — the standalone MCP server crates build on it alone).
-//! Message-construction sites are byte-identical to the server's.
+//! Shared read-side modules (0011-T2), kept so this crate stays
+//! self-contained (no server-crate dependency — the standalone MCP server
+//! crates build on it alone). Task 0015-T0b migrated the read-side
+//! duplication into `serious-tavern-shared`: visibility, the calendar
+//! pure core (`calendar_core`), and the event types (`events`) are now
+//! thin re-export shims + named leftovers (store-seam entanglement);
+//! `chronicle`/`manifest` are recorded full leftovers; `ids` is the
+//! task-0015-T0 grammar shim; `search`/`steer` are mcp-local read
+//! surfaces.
 
 pub mod calendar_core;
 pub mod chronicle;

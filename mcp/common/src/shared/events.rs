@@ -1,9 +1,12 @@
-//! Event read surface (§3.5/§3.6) — the read-side duplication of the
-//! server's `store::event` module (0011-T2): the event record types and
-//! the two reads the calendar MCP's `event_schedule_inspect` needs.
-//! Write paths (create/update/delete/dangling report) stay server-side;
-//! MCP only ever reads. Message-construction sites are byte-identical to
-//! the server's.
+//! Event read surface (§3.5/§3.6): the event record types are
+//! re-exported from the shared crate (task 0015-T0b) —
+//! `serious-tavern-shared` is the single source. This shim keeps every
+//! `crate::shared::events::...` path stable (0011 self-containedness: mcp
+//! still never depends on the server crate). Leftovers below (named
+//! entanglement, 0011 read-side split): the crate-local error enum, the
+//! doltlite row parsers, and the two read queries the calendar MCP's
+//! `event_schedule_inspect` needs. Write paths (create/update/delete/
+//! dangling report) stay server-side; MCP only ever reads.
 
 use doltlite::{Row, Value};
 
@@ -11,6 +14,8 @@ use super::calendar_core::Date;
 use super::ids::EntityId;
 use super::visibility::Visibility;
 use crate::store::StoreError;
+
+pub use serious_tavern_shared::events::{EventRecord, EventStatus, ResourceReq};
 
 // --- errors ----------------------------------------------------------------
 
@@ -63,47 +68,6 @@ impl From<StoreError> for EventError {
     fn from(e: StoreError) -> Self {
         EventError::Store(e)
     }
-}
-
-// --- types (§3.5/§3.6) --------------------------------------------------------
-
-/// One resource requirement (§3.6): an `item.*` or `resclass.*` reference
-/// with an optional quantity (≥ 1 when present; code owns resource state,
-/// §1.1). Stored as a JSON object inside the `resource_reqs` array.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct ResourceReq {
-    /// The required resource (`item.*`/`resclass.*`, §1.2 stable id).
-    pub id: EntityId,
-    /// Optional quantity; `None` = unquantified ("some").
-    pub qty: Option<u32>,
-}
-
-/// One authored/planned event (§3.5/§3.6), read-side shape.
-#[derive(Clone, PartialEq, Debug)]
-pub struct EventRecord {
-    /// The event's stable `event.<kind>.<slug>` id (§1.2).
-    pub event_id: EntityId,
-    /// Scope anchor (§3.3/§3.5): a scope-instance id the event belongs
-    /// to.
-    pub scope_anchor: EntityId,
-    /// The target in-game date (§3.6 scheduling field; §3.4 date type).
-    pub scheduled_date: Date,
-    /// Optional earliest acceptable date (§3.6).
-    pub window_start: Option<Date>,
-    /// Optional latest acceptable date (§3.6).
-    pub window_end: Option<Date>,
-    /// _Player-agreed_ flag (§3.5). Mutually exclusive with `undecided`.
-    pub player_agreed: bool,
-    /// _Undecided_ flag (§3.5).
-    pub undecided: bool,
-    /// _World event_ flag (§3.5).
-    pub world_event: bool,
-    /// Visibility tag (§1.6): `Gm` = hidden/storyteller-only.
-    pub visibility: Visibility,
-    /// Prerequisites (§3.6): stable ids, never positional.
-    pub prereqs: Vec<EntityId>,
-    /// Resource requirements (§3.6).
-    pub resource_reqs: Vec<ResourceReq>,
 }
 
 // --- row parsing (strict; corrupt rows refuse loudly) ---------------------------
