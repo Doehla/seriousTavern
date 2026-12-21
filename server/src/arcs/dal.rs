@@ -695,10 +695,7 @@ pub fn retire_arc(store: &Store, id: &EntityId) -> Result<(), ArcError> {
         "DELETE FROM arcs WHERE arc_id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, RETIRE_REASON).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => ArcError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => ArcError::Id(e),
-    })?;
+    tombstone::add(store, id, RETIRE_REASON)?;
     Ok(())
 }
 
@@ -794,10 +791,7 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, ArcE
         }
         // chapter_ref is NOT read: grammar-only seam, excluded (0008-D6).
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => ArcError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => ArcError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }
 

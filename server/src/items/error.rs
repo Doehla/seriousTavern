@@ -8,6 +8,7 @@ use std::fmt;
 
 use crate::ids::IdError;
 use crate::store::StoreError;
+use crate::tombstone::TombstoneError;
 
 /// Why an item operation was refused — named reasons with deterministic
 /// Display.
@@ -169,5 +170,14 @@ impl From<StoreError> for ItemError {
 impl From<IdError> for ItemError {
     fn from(e: IdError) -> Self {
         ItemError::Id(e)
+    }
+}
+
+impl From<TombstoneError> for ItemError {
+    fn from(e: TombstoneError) -> Self {
+        match e {
+            TombstoneError::Store(e) => ItemError::Store(e),
+            TombstoneError::Id(e) => ItemError::Id(e),
+        }
     }
 }

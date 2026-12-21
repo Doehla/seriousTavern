@@ -620,10 +620,7 @@ pub fn retire_edge(store: &Store, id: &EntityId, reason: &str) -> Result<(), Edg
         "DELETE FROM edges WHERE id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, reason).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => EdgeError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => EdgeError::Id(e),
-    })?;
+    tombstone::add(store, id, reason)?;
     Ok(())
 }
 
@@ -768,9 +765,6 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Edge
             refs.push(parse_id(&raw)?);
         }
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => EdgeError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => EdgeError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }

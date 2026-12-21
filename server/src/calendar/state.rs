@@ -290,10 +290,7 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Cale
     )? {
         refs.push(parse_id(&text(&row, 0, "event_id")?)?);
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        tombstone::TombstoneError::Store(e) => CalendarStateError::Store(e),
-        tombstone::TombstoneError::Id(e) => CalendarStateError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(
         refs.iter(),
         &ids::index_ids(live.iter())?,

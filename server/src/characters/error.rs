@@ -8,6 +8,7 @@ use std::fmt;
 
 use crate::ids::IdError;
 use crate::store::StoreError;
+use crate::tombstone::TombstoneError;
 
 /// Why a character operation was refused — named reasons with
 /// deterministic Display.
@@ -182,5 +183,14 @@ impl From<StoreError> for CharacterError {
 impl From<IdError> for CharacterError {
     fn from(e: IdError) -> Self {
         CharacterError::Id(e)
+    }
+}
+
+impl From<TombstoneError> for CharacterError {
+    fn from(e: TombstoneError) -> Self {
+        match e {
+            TombstoneError::Store(e) => CharacterError::Store(e),
+            TombstoneError::Id(e) => CharacterError::Id(e),
+        }
     }
 }

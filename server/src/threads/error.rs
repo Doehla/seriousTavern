@@ -8,6 +8,7 @@ use std::fmt;
 
 use crate::ids::IdError;
 use crate::store::StoreError;
+use crate::tombstone::TombstoneError;
 
 /// Why a thread operation was refused — named reasons with
 /// deterministic Display.
@@ -199,5 +200,14 @@ impl From<StoreError> for ThreadError {
 impl From<IdError> for ThreadError {
     fn from(e: IdError) -> Self {
         ThreadError::Id(e)
+    }
+}
+
+impl From<TombstoneError> for ThreadError {
+    fn from(e: TombstoneError) -> Self {
+        match e {
+            TombstoneError::Store(e) => ThreadError::Store(e),
+            TombstoneError::Id(e) => ThreadError::Id(e),
+        }
     }
 }

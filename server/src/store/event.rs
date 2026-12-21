@@ -163,6 +163,15 @@ impl From<IdError> for EventError {
     }
 }
 
+impl From<tombstone::TombstoneError> for EventError {
+    fn from(e: tombstone::TombstoneError) -> Self {
+        match e {
+            tombstone::TombstoneError::Store(e) => EventError::Store(e),
+            tombstone::TombstoneError::Id(e) => EventError::Id(e),
+        }
+    }
+}
+
 // --- types (§3.5/§3.6) --------------------------------------------------------
 //
 // The event record types are single-sourced in serious-tavern-shared (task
@@ -648,10 +657,7 @@ pub fn delete_event(store: &Store, event_id: &EntityId, reason: &str) -> Result<
         "DELETE FROM events WHERE event_id = ?",
         &[Value::Text(event_id.as_str().to_string())],
     )?;
-    tombstone::add(store, event_id, reason).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => EventError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => EventError::Id(e),
-    })?;
+    tombstone::add(store, event_id, reason)?;
     Ok(())
 }
 
@@ -725,10 +731,7 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Even
                 .map(|req| req.id),
         );
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => EventError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => EventError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     // Two live sets, ONE report: anchors/prereqs resolve against the
     // event/scope set, item refs against the item set. The id domains
     // are disjoint, so the two resolutions cannot collide; the merge

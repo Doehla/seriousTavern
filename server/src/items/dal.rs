@@ -636,10 +636,7 @@ pub fn retire_catalog_item(store: &Store, id: &EntityId, reason: &str) -> Result
         "DELETE FROM item_catalog WHERE catalog_id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, reason).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => ItemError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => ItemError::Id(e),
-    })?;
+    tombstone::add(store, id, reason)?;
     Ok(())
 }
 
@@ -656,9 +653,6 @@ pub fn retire_owned_item(store: &Store, id: &EntityId, reason: &str) -> Result<(
         "DELETE FROM item_owned WHERE owned_id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, reason).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => ItemError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => ItemError::Id(e),
-    })?;
+    tombstone::add(store, id, reason)?;
     Ok(())
 }

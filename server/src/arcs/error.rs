@@ -9,6 +9,7 @@ use std::fmt;
 
 use crate::ids::IdError;
 use crate::store::StoreError;
+use crate::tombstone::TombstoneError;
 
 /// Why an arc operation was refused — named reasons with
 /// deterministic Display.
@@ -178,5 +179,14 @@ impl From<StoreError> for ArcError {
 impl From<IdError> for ArcError {
     fn from(e: IdError) -> Self {
         ArcError::Id(e)
+    }
+}
+
+impl From<TombstoneError> for ArcError {
+    fn from(e: TombstoneError) -> Self {
+        match e {
+            TombstoneError::Store(e) => ArcError::Store(e),
+            TombstoneError::Id(e) => ArcError::Id(e),
+        }
     }
 }

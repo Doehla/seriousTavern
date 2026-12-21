@@ -141,12 +141,7 @@ fn org_live(store: &Store, id: &EntityId) -> Result<bool, RepError> {
 /// dead anchor that is TOMBSTONED refuses as retired, named
 /// distinctly from unknown — D1, retired ≠ missing §1.2/§1.8).
 fn is_tombstoned(store: &Store, id: &EntityId) -> Result<bool, RepError> {
-    tombstone::get(store, id)
-        .map(|reason| reason.is_some())
-        .map_err(|e| match e {
-            tombstone::TombstoneError::Store(e) => RepError::Store(e),
-            tombstone::TombstoneError::Id(e) => RepError::Id(e),
-        })
+    Ok(tombstone::get(store, id)?.is_some())
 }
 
 // --- validation gates (grammar first, liveness last) ----------------------------
@@ -363,10 +358,7 @@ pub fn retire_rep(store: &Store, id: &EntityId) -> Result<(), RepError> {
         "DELETE FROM rep WHERE rep_id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, RETIRE_REASON).map_err(|e| match e {
-        tombstone::TombstoneError::Store(e) => RepError::Store(e),
-        tombstone::TombstoneError::Id(e) => RepError::Id(e),
-    })?;
+    tombstone::add(store, id, RETIRE_REASON)?;
     Ok(())
 }
 
@@ -562,9 +554,6 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, RepE
             })?,
         );
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        tombstone::TombstoneError::Store(e) => RepError::Store(e),
-        tombstone::TombstoneError::Id(e) => RepError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }

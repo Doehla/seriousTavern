@@ -747,10 +747,7 @@ pub fn retire_org(store: &Store, id: &EntityId, reason: &str) -> Result<(), OrgE
         "DELETE FROM orgs WHERE org_id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, reason).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => OrgError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => OrgError::Id(e),
-    })?;
+    tombstone::add(store, id, reason)?;
     Ok(())
 }
 
@@ -797,9 +794,6 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, OrgE
         // as Retired, never Missing).
         refs.extend(inputs.rep.iter().cloned());
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => OrgError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => OrgError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }

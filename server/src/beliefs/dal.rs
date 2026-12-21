@@ -309,10 +309,7 @@ fn gate_subject(store: &Store, id: &EntityId, subject: &BeliefSubject) -> Result
             if rep_live(store, anchor)? {
                 return Ok(());
             }
-            let tombstoned = tombstone::get(store, anchor).map_err(|e| match e {
-                crate::tombstone::TombstoneError::Store(e) => BeliefError::Store(e),
-                crate::tombstone::TombstoneError::Id(e) => BeliefError::Id(e),
-            })?;
+            let tombstoned = tombstone::get(store, anchor)?;
             if tombstoned.is_some() {
                 Err(BeliefError::RetiredRepSubject {
                     id: id.as_str().to_string(),
@@ -584,10 +581,7 @@ pub fn retire_belief(store: &Store, id: &EntityId) -> Result<(), BeliefError> {
         "DELETE FROM beliefs WHERE belief_id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, RETIRE_REASON).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => BeliefError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => BeliefError::Id(e),
-    })?;
+    tombstone::add(store, id, RETIRE_REASON)?;
     Ok(())
 }
 
@@ -852,9 +846,6 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Beli
             refs.push(anchor.clone());
         }
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => BeliefError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => BeliefError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }

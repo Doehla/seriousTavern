@@ -749,10 +749,7 @@ pub fn retire_thread(store: &Store, id: &EntityId) -> Result<(), ThreadError> {
         "DELETE FROM threads WHERE thread_id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, RETIRE_REASON).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => ThreadError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => ThreadError::Id(e),
-    })?;
+    tombstone::add(store, id, RETIRE_REASON)?;
     Ok(())
 }
 
@@ -883,10 +880,7 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Thre
         // chronicle pairs are not EntityIds (write-time PK gate) — both
         // excluded, named above (T6).
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => ThreadError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => ThreadError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }
 

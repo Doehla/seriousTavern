@@ -956,10 +956,7 @@ pub fn retire_character(store: &Store, id: &EntityId, reason: &str) -> Result<()
         "DELETE FROM characters WHERE id = ?",
         &[Value::Text(id.as_str().to_string())],
     )?;
-    tombstone::add(store, id, reason).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => CharacterError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => CharacterError::Id(e),
-    })?;
+    tombstone::add(store, id, reason)?;
     Ok(())
 }
 
@@ -991,9 +988,6 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Char
             }
         }
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => CharacterError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => CharacterError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }

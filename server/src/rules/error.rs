@@ -6,6 +6,7 @@ use std::fmt;
 
 use crate::ids::IdError;
 use crate::store::StoreError;
+use crate::tombstone::TombstoneError;
 
 /// Why a rule operation was refused — named reasons with deterministic
 /// Display (scope/lore error convention). Every variant names the
@@ -78,5 +79,14 @@ impl From<StoreError> for RulesError {
 impl From<IdError> for RulesError {
     fn from(e: IdError) -> Self {
         RulesError::Id(e)
+    }
+}
+
+impl From<TombstoneError> for RulesError {
+    fn from(e: TombstoneError) -> Self {
+        match e {
+            TombstoneError::Store(e) => RulesError::Store(e),
+            TombstoneError::Id(e) => RulesError::Id(e),
+        }
     }
 }

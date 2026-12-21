@@ -314,9 +314,6 @@ pub fn dangling_report(store: &Store) -> Result<crate::ids::DanglingReport, Rule
         refs.push(EntityId::parse(&text(&row, 0, "module_id")?)?);
         refs.extend(parse_refs(&text(&row, 1, "refs")?)?);
     }
-    let tombstoned = tombstone::index(store).map_err(|e| match e {
-        crate::tombstone::TombstoneError::Store(e) => RulesError::Store(e),
-        crate::tombstone::TombstoneError::Id(e) => RulesError::Id(e),
-    })?;
+    let tombstoned = tombstone::index(store)?;
     Ok(ids::find_dangling(refs.iter(), &live, &tombstoned))
 }

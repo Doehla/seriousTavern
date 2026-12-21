@@ -93,3 +93,12 @@ impl From<crate::ids::IdError> for CalendarStateError {
         Self::Id(e)
     }
 }
+
+impl From<crate::tombstone::TombstoneError> for CalendarStateError {
+    fn from(e: crate::tombstone::TombstoneError) -> Self {
+        match e {
+            crate::tombstone::TombstoneError::Store(e) => Self::Store(e),
+            crate::tombstone::TombstoneError::Id(e) => Self::Id(e),
+        }
+    }
+}

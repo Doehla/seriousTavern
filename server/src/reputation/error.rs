@@ -8,6 +8,7 @@ use std::fmt;
 
 use crate::ids::IdError;
 use crate::store::StoreError;
+use crate::tombstone::TombstoneError;
 
 /// Why a reputation operation was refused — named reasons with
 /// deterministic Display.
@@ -134,5 +135,14 @@ impl From<StoreError> for RepError {
 impl From<IdError> for RepError {
     fn from(e: IdError) -> Self {
         RepError::Id(e)
+    }
+}
+
+impl From<TombstoneError> for RepError {
+    fn from(e: TombstoneError) -> Self {
+        match e {
+            TombstoneError::Store(e) => RepError::Store(e),
+            TombstoneError::Id(e) => RepError::Id(e),
+        }
     }
 }

@@ -8,6 +8,7 @@ use std::fmt;
 
 use crate::ids::IdError;
 use crate::store::StoreError;
+use crate::tombstone::TombstoneError;
 
 /// Why an edge operation was refused — named reasons with
 /// deterministic Display.
@@ -143,5 +144,14 @@ impl From<StoreError> for EdgeError {
 impl From<IdError> for EdgeError {
     fn from(e: IdError) -> Self {
         EdgeError::Id(e)
+    }
+}
+
+impl From<TombstoneError> for EdgeError {
+    fn from(e: TombstoneError) -> Self {
+        match e {
+            TombstoneError::Store(e) => EdgeError::Store(e),
+            TombstoneError::Id(e) => EdgeError::Id(e),
+        }
     }
 }
