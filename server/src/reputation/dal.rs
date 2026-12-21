@@ -28,16 +28,11 @@ use super::types::{Rep, StandingDelta, StandingSegment, StandingView};
 
 // --- DDL (additive only; existing tables untouched) --------------------------------
 
-/// The rep table (task 0008-T4). Idempotent (`IF NOT EXISTS`), re-run
-/// on every create/open by [`ensure_tables`] (beliefs/dal.rs precedent).
-/// NO standing column — standing is derived, never stored (0008-D3;
-/// the DDL-const test proves the absence of standing/score/value).
-pub const REP_TABLE_DDL: [&str; 1] = ["CREATE TABLE IF NOT EXISTS rep (
-        rep_id TEXT PRIMARY KEY,
-        holder TEXT NOT NULL,
-        faction TEXT NOT NULL,
-        visibility TEXT NOT NULL
-    )"];
+// The rep table (task 0008-T4). Idempotent (`IF NOT EXISTS`), re-run
+// on every create/open by [`ensure_tables`] (beliefs/dal.rs precedent).
+// NO standing column — standing is derived, never stored (0008-D3;
+// the DDL-const test proves the absence of standing/score/value).
+pub use serious_tavern_shared::schema::REP_TABLE_DDL;
 
 /// Column list shared by every SELECT (row indices are positional).
 const REP_SELECT_COLUMNS: &str = "rep_id, holder, faction, visibility";

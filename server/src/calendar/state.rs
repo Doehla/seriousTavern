@@ -18,26 +18,12 @@ use super::structure::CalendarStructure;
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// Calendar state table statements (task 0006-T7). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (OQ-2 ruling B pattern, cf. the rules/events convergence steps). One
-/// statement per entry — the surface reaches the store through the public
-/// query channel, which prepares a single statement per call.
-pub(super) const CAL_TABLE_DDL: [&str; 3] = [
-    "CREATE TABLE IF NOT EXISTS cal_declarations (
-        cal_id TEXT PRIMARY KEY,
-        structure TEXT NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS calendar_state (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        current_day INTEGER NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS calendar_entries (
-        entry_day INTEGER NOT NULL,
-        event_id TEXT NOT NULL,
-        PRIMARY KEY (entry_day, event_id)
-    )",
-];
+// Calendar state table statements (task 0006-T7). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (OQ-2 ruling B pattern, cf. the rules/events convergence steps). One
+// statement per entry — the surface reaches the store through the public
+// query channel, which prepares a single statement per call.
+use serious_tavern_shared::schema::CAL_TABLE_DDL;
 
 /// Converge the calendar-state tables (idempotent; safe on every open).
 pub fn ensure_tables(store: &Store) -> Result<(), CalendarStateError> {

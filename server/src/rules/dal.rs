@@ -13,31 +13,12 @@ use super::types::{Provenance, RuleEntry, RuleKind, RuleModule};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// Rule table + access-path index statements (task 0006-T5). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (OQ-2 ruling B pattern, cf. the lore/scope convergence steps). One
-/// statement per entry — the rules surface reaches the store through the
-/// public query channel, which prepares a single statement per call.
-pub(super) const RULE_TABLE_DDL: [&str; 4] = [
-    "CREATE TABLE IF NOT EXISTS rule_modules (
-        module_id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        body JSON TEXT NOT NULL DEFAULT '{}',
-        provenance TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS rule_entries (
-        entry_id TEXT PRIMARY KEY,
-        module_id TEXT NOT NULL REFERENCES rule_modules(module_id),
-        kind TEXT NOT NULL CHECK(kind IN ('check','tracker','procedure')),
-        refs JSON TEXT NOT NULL DEFAULT '[]',
-        body JSON TEXT NOT NULL DEFAULT '{}',
-        provenance TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    )",
-    "CREATE INDEX IF NOT EXISTS rule_entries_module ON rule_entries (module_id)",
-    "CREATE INDEX IF NOT EXISTS rule_entries_kind ON rule_entries (kind)",
-];
+// Rule table + access-path index statements (task 0006-T5). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (OQ-2 ruling B pattern, cf. the lore/scope convergence steps). One
+// statement per entry — the rules surface reaches the store through the
+// public query channel, which prepares a single statement per call.
+use serious_tavern_shared::schema::RULE_TABLE_DDL;
 
 // --- row helpers --------------------------------------------------------------
 

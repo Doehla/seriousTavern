@@ -17,19 +17,12 @@ use super::types::{Embedding, Salience, SoulRecord, SummaryRecord, UnitKind};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// The four §6.3 memory tables + access-path indexes. Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (OQ-2 ruling B additive-convergence pattern — no schema-version
-/// bump, D-6). One statement per entry — the query channel prepares a
-/// single statement per call.
-pub(super) const MEMORY_TABLE_DDL: [&str; 6] = [
-    "CREATE TABLE IF NOT EXISTS unit_embeddings (unit_kind TEXT NOT NULL, unit_id TEXT NOT NULL, content_hash TEXT NOT NULL, dim INTEGER NOT NULL, embedding TEXT NOT NULL, PRIMARY KEY (unit_kind, unit_id))",
-    "CREATE INDEX IF NOT EXISTS unit_embeddings_hash ON unit_embeddings (content_hash)",
-    "CREATE TABLE IF NOT EXISTS unit_salience (unit_kind TEXT NOT NULL, unit_id TEXT NOT NULL, score REAL NOT NULL, scored_day INTEGER NOT NULL, PRIMARY KEY (unit_kind, unit_id))",
-    "CREATE TABLE IF NOT EXISTS summaries (summary_id TEXT PRIMARY KEY, tier INTEGER NOT NULL, scope TEXT, content TEXT NOT NULL, content_hash TEXT NOT NULL, source_ids TEXT NOT NULL, day INTEGER NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS summaries_tier_scope ON summaries (tier, scope)",
-    "CREATE TABLE IF NOT EXISTS soul_records (char_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, payload TEXT NOT NULL, updated_day INTEGER NOT NULL)",
-];
+// The four §6.3 memory tables + access-path indexes. Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (OQ-2 ruling B additive-convergence pattern — no schema-version
+// bump, D-6). One statement per entry — the query channel prepares a
+// single statement per call.
+use serious_tavern_shared::schema::MEMORY_TABLE_DDL;
 
 /// Column lists shared by every SELECT (row indices are positional —
 /// must match the DDL column order).

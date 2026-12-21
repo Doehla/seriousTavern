@@ -32,25 +32,11 @@ use super::types::{CharacterRecord, Provenance};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// The `characters` table statement (task 0007-T2). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (rules/dal.rs precedent). One statement per entry — the public query
-/// channel prepares a single statement per call.
-pub(super) const CHARACTER_TABLE_DDL: [&str; 1] = ["CREATE TABLE IF NOT EXISTS characters (
-        id            TEXT PRIMARY KEY,
-        label         TEXT NOT NULL,
-        kind          TEXT NOT NULL,
-        provenance    TEXT NOT NULL,
-        archetype_ref TEXT,
-        body          TEXT NOT NULL,
-        location      TEXT,
-        health        TEXT,
-        status_flags  TEXT,
-        stats         TEXT NOT NULL,
-        avatar_ref    TEXT,
-        portrait_ref  TEXT,
-        voice_refs    TEXT NOT NULL DEFAULT '[]'
-    )"];
+// The `characters` table statement (task 0007-T2). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (rules/dal.rs precedent). One statement per entry — the public query
+// channel prepares a single statement per call.
+use serious_tavern_shared::schema::CHARACTER_TABLE_DDL;
 
 /// Column list shared by every SELECT (row indices are positional).
 /// The three asset columns (task 0007-T6) are appended LAST — matching

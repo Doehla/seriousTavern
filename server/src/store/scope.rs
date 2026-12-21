@@ -54,25 +54,11 @@ use super::writes::{StoreWrite, WriteOp, text_at};
 
 // --- DDL (additive only; existing tables untouched) -------------------------
 
-/// Scope-hierarchy tables + access-path indexes (task 0006-T3). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by
-/// [`Store::ensure_scope_tables`] so stores created before the tables
-/// existed converge without a migration framework (OQ-2 ruling B pattern).
-pub(super) const SCOPE_TABLE_DDL: &str = "
-CREATE TABLE IF NOT EXISTS scope_kinds (
-    kind TEXT PRIMARY KEY,
-    parent_kind TEXT,
-    label TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS scope_instances (
-    instance_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    parent_instance TEXT,
-    label TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS scope_instances_kind ON scope_instances (kind);
-CREATE INDEX IF NOT EXISTS scope_instances_parent ON scope_instances (parent_instance);
-";
+// Scope-hierarchy tables + access-path indexes (task 0006-T3). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by
+// [`Store::ensure_scope_tables`] so stores created before the tables
+// existed converge without a migration framework (OQ-2 ruling B pattern).
+use serious_tavern_shared::schema::SCOPE_TABLE_DDL;
 
 // --- errors (hand-rolled; minimal-deps house rule) ---------------------------
 

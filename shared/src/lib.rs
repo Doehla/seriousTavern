@@ -5,3 +5,4 @@
 //! (0011 invariant, docs/architecture.md).
 
 pub mod ids;
+pub mod schema;

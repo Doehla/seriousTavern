@@ -28,14 +28,12 @@ use super::types::{Chapter, ChapterRange};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// The `chapters` table statement (task 0010-T10, §1). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (arcs/dal.rs precedent). One statement per entry — the public query
-/// channel prepares a single statement per call. NO status column —
-/// status is DERIVED from `close_day IS NULL` (NULL = open).
-pub(super) const CHAPTERS_TABLE_DDL: [&str; 1] = [
-    "CREATE TABLE IF NOT EXISTS chapters (chapter_id TEXT PRIMARY KEY, open_day INTEGER NOT NULL, close_day INTEGER)",
-];
+// The `chapters` table statement (task 0010-T10, §1). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (arcs/dal.rs precedent). One statement per entry — the public query
+// channel prepares a single statement per call. NO status column —
+// status is DERIVED from `close_day IS NULL` (NULL = open).
+use serious_tavern_shared::schema::CHAPTERS_TABLE_DDL;
 
 /// Column list shared by every full-row SELECT (row indices are
 /// positional — must match the DDL column order).

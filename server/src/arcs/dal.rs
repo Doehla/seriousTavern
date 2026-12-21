@@ -21,16 +21,14 @@ use super::types::{Arc, ArcStatus, LinkedEventRef};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// The `arcs` table statement (task 0008-T1, §5.1). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (characters/dal.rs precedent). One statement per entry — the public
-/// query channel prepares a single statement per call. No kind
-/// column (kind = id segment 2, 0008-D2); no timestamp/provenance/
-/// tombstone columns (0008-D1/D7; retirement rides the shared
-/// tombstone table).
-pub(super) const ARC_TABLE_DDL: [&str; 1] = [
-    "CREATE TABLE IF NOT EXISTS arcs (arc_id TEXT PRIMARY KEY, status TEXT NOT NULL, stakes TEXT NOT NULL DEFAULT '[]', participants TEXT NOT NULL DEFAULT '[]', linked_events TEXT NOT NULL DEFAULT '[]', scope_anchor TEXT, chapter_ref TEXT, visibility TEXT NOT NULL)",
-];
+// The `arcs` table statement (task 0008-T1, §5.1). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (characters/dal.rs precedent). One statement per entry — the public
+// query channel prepares a single statement per call. No kind
+// column (kind = id segment 2, 0008-D2); no timestamp/provenance/
+// tombstone columns (0008-D1/D7; retirement rides the shared
+// tombstone table).
+use serious_tavern_shared::schema::ARC_TABLE_DDL;
 
 /// Column list shared by every SELECT (row indices are positional —
 /// must match the DDL column order).

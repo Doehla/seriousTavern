@@ -1479,16 +1479,9 @@ pub struct DispositionRecord {
     pub day: i64,
 }
 
-/// The carrier DDL (§8.2, pinned): subject-keyed, one current row per
-/// subject event, OFF the relationship graph (T13 out of scope).
-const DISPOSITION_TABLE_DDL: [&str; 1] = ["CREATE TABLE IF NOT EXISTS event_dispositions (
-        event_id TEXT PRIMARY KEY,
-        decision TEXT NOT NULL,
-        provenance TEXT NOT NULL,
-        reasoning TEXT,
-        evidence_json TEXT NOT NULL,
-        day INTEGER NOT NULL
-    )"];
+// The carrier DDL (§8.2, pinned): subject-keyed, one current row per
+// subject event, OFF the relationship graph (T13 out of scope).
+use serious_tavern_shared::schema::DISPOSITION_TABLE_DDL;
 
 /// Ensure the disposition carrier exists (idempotent; registered beside
 /// the other module ensures in [`crate::store::Store`] create/open).

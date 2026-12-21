@@ -28,37 +28,23 @@ use super::types::{Belief, BeliefEvidenceLink, BeliefStance, BeliefSubject};
 
 // --- DDL (additive only; existing tables untouched) --------------------------------
 
-/// Belief tables (task 0008-T3). Idempotent (`IF NOT EXISTS`), re-run
-/// on every create/open by [`ensure_tables`] (arcs/dal.rs:32
-/// precedent). No evidence column (D3 side table), no derived columns
-/// (0008-D3).
-pub const BELIEFS_TABLE_DDL: [&str; 1] = ["CREATE TABLE IF NOT EXISTS beliefs (
-        belief_id TEXT PRIMARY KEY,
-        subject TEXT NOT NULL,
-        holder TEXT NOT NULL,
-        stance TEXT NOT NULL,
-        scope_anchor TEXT,
-        visibility TEXT NOT NULL
-    )"];
+// Belief tables (task 0008-T3). Idempotent (`IF NOT EXISTS`), re-run
+// on every create/open by [`ensure_tables`] (arcs/dal.rs:32
+// precedent). No evidence column (D3 side table), no derived columns
+// (0008-D3).
+pub use serious_tavern_shared::schema::BELIEFS_TABLE_DDL;
 
-/// The insert-only evidence side table (D3): one row = one chronicle
-/// ref `(pass_id, step_seq)` + its OWN provenance tag (§5.3
-/// L902-905). Order = `(belief_id, seq)` PK; `seq` from the edges
-/// `next_seq` pattern. NO FK (house rule; enforcement = write-time
-/// gates + strict parse, not referential integrity). Append-only by
-/// construction: this module never issues UPDATE/DELETE against it
-/// (grep-level guarantee, asserted by test) — retirement deletes the
-/// belief row and leaves evidence rows orphaned (the `edge_evolution`
-/// precedent: [`crate::edges::retire_edge`] never touches its child
-/// table either).
-pub const BELIEF_EVIDENCE_TABLE_DDL: [&str; 1] = ["CREATE TABLE IF NOT EXISTS belief_evidence (
-        belief_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        pass_id TEXT NOT NULL,
-        step_seq INTEGER NOT NULL,
-        provenance TEXT NOT NULL,
-        PRIMARY KEY (belief_id, seq)
-    )"];
+// The insert-only evidence side table (D3): one row = one chronicle
+// ref `(pass_id, step_seq)` + its OWN provenance tag (§5.3
+// L902-905). Order = `(belief_id, seq)` PK; `seq` from the edges
+// `next_seq` pattern. NO FK (house rule; enforcement = write-time
+// gates + strict parse, not referential integrity). Append-only by
+// construction: this module never issues UPDATE/DELETE against it
+// (grep-level guarantee, asserted by test) — retirement deletes the
+// belief row and leaves evidence rows orphaned (the `edge_evolution`
+// precedent: [`crate::edges::retire_edge`] never touches its child
+// table either).
+pub use serious_tavern_shared::schema::BELIEF_EVIDENCE_TABLE_DDL;
 
 /// Column lists shared by every SELECT (row indices are positional).
 const BELIEF_SELECT_COLUMNS: &str = "belief_id, subject, holder, stance, scope_anchor, visibility";

@@ -42,26 +42,10 @@ use super::writes::{StoreWrite, WriteOp, text_at};
 
 // --- DDL (additive only; existing tables untouched) -------------------------
 
-/// Lore tables + access-path indexes (task 0006-T4). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by
-/// [`Store::ensure_lore_tables`] (OQ-2 ruling B pattern).
-pub(super) const LORE_TABLE_DDL: &str = "
-CREATE TABLE IF NOT EXISTS lore_kinds (
-    kind TEXT PRIMARY KEY,
-    label TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS lore_records (
-    lore_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    tier TEXT NOT NULL,
-    scope_anchor TEXT NOT NULL,
-    visibility TEXT NOT NULL,
-    body TEXT NOT NULL,
-    label TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS lore_records_tier ON lore_records (tier);
-CREATE INDEX IF NOT EXISTS lore_records_scope ON lore_records (scope_anchor);
-";
+// Lore tables + access-path indexes (task 0006-T4). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by
+// [`Store::ensure_lore_tables`] (OQ-2 ruling B pattern).
+use serious_tavern_shared::schema::LORE_TABLE_DDL;
 
 // --- errors (hand-rolled; minimal-deps house rule) ---------------------------
 

@@ -27,37 +27,11 @@ use super::types::{EdgeFilter, EdgeRecord, EvolutionEntry, TraversalRow};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// Edge tables + access-path index statements (task 0007-T3). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (rules/dal.rs precedent). One statement per entry — the public query
-/// channel prepares a single statement per call.
-pub(super) const EDGE_TABLE_DDL: [&str; 5] = [
-    "CREATE TABLE IF NOT EXISTS edges (
-        id          TEXT PRIMARY KEY,
-        label       TEXT NOT NULL,
-        from_id     TEXT NOT NULL,
-        to_id       TEXT NOT NULL,
-        directed    INTEGER NOT NULL,
-        kind        TEXT NOT NULL,
-        strength    INTEGER,
-        visibility  TEXT NOT NULL,
-        scope_ref   TEXT,
-        belief_ref  TEXT,
-        believed_by TEXT NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS edge_evolution (
-        edge_id  TEXT NOT NULL,
-        seq      INTEGER NOT NULL,
-        day      INTEGER NOT NULL,
-        kind     TEXT,
-        strength INTEGER,
-        note     TEXT,
-        PRIMARY KEY (edge_id, seq)
-    )",
-    "CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id)",
-    "CREATE INDEX IF NOT EXISTS idx_edges_to ON edges(to_id)",
-    "CREATE INDEX IF NOT EXISTS idx_edges_scope ON edges(scope_ref)",
-];
+// Edge tables + access-path index statements (task 0007-T3). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (rules/dal.rs precedent). One statement per entry — the public query
+// channel prepares a single statement per call.
+use serious_tavern_shared::schema::EDGE_TABLE_DDL;
 
 /// Column list shared by every edge SELECT (row indices are positional).
 const SELECT_COLUMNS: &str = "id, label, from_id, to_id, directed, kind, strength, \

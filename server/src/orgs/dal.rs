@@ -15,28 +15,15 @@ use super::types::{CohesionInputs, Org, OrgStructure, Provenance};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// The `orgs` table statement (task 0007-T4). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (characters/edges precedent). One statement per entry — the public
-/// query channel prepares a single statement per call. `structure` /
-/// `membership` / `cohesion_inputs` are JSON TEXT columns with safe
-/// defaults; `label`/`cohesion_level` are NOT NULL with runtime
-/// non-emptiness guards ([`OrgError::EmptyLabel`] /
-/// [`OrgError::EmptyCohesionLevel`]) — T2 NIT-1 lesson.
-pub(super) const ORG_TABLE_DDL: [&str; 1] = ["CREATE TABLE IF NOT EXISTS orgs (
-        org_id TEXT PRIMARY KEY,
-        kind TEXT NOT NULL,
-        label TEXT NOT NULL,
-        purpose TEXT NOT NULL DEFAULT '',
-        provenance TEXT NOT NULL,
-        archetype_ref TEXT,
-        scope_ref TEXT,
-        visibility TEXT NOT NULL,
-        structure TEXT NOT NULL DEFAULT '{}',
-        membership TEXT NOT NULL DEFAULT '[]',
-        cohesion_inputs TEXT NOT NULL DEFAULT '{}',
-        cohesion_level TEXT NOT NULL
-    )"];
+// The `orgs` table statement (task 0007-T4). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (characters/edges precedent). One statement per entry — the public
+// query channel prepares a single statement per call. `structure` /
+// `membership` / `cohesion_inputs` are JSON TEXT columns with safe
+// defaults; `label`/`cohesion_level` are NOT NULL with runtime
+// non-emptiness guards ([`OrgError::EmptyLabel`] /
+// [`OrgError::EmptyCohesionLevel`]) — T2 NIT-1 lesson.
+use serious_tavern_shared::schema::ORG_TABLE_DDL;
 
 /// Column list shared by every SELECT (row indices are positional).
 const SELECT_COLUMNS: &str = "org_id, kind, label, purpose, provenance, \

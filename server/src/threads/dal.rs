@@ -23,17 +23,15 @@ use super::types::{DeadlineStatus, ObjectiveCondition, Thread, ThreadDeadline, T
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// The `threads` table statement (task 0008-T2, §5.2). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (arcs/dal.rs precedent). One statement per entry — the public query
-/// channel prepares a single statement per call. NO `filled` column —
-/// the clock fill is a derived projection, never stored (0008-D3). No
-/// timestamp/provenance/tombstone columns (0008-D1; retirement rides
-/// the shared tombstone table). No `chapter_ref` (0008-D6: the
-/// `chapter.*` seam is arcs-scoped — tension T2).
-pub(super) const THREADS_TABLE_DDL: [&str; 1] = [
-    "CREATE TABLE IF NOT EXISTS threads (thread_id TEXT PRIMARY KEY, status TEXT NOT NULL, objective TEXT NOT NULL DEFAULT '[]', giver TEXT NOT NULL, participants TEXT NOT NULL DEFAULT '[]', clock_size INTEGER NOT NULL, deadline_event TEXT, scheduled_day INTEGER, window_start INTEGER, window_end INTEGER, visibility TEXT NOT NULL)",
-];
+// The `threads` table statement (task 0008-T2, §5.2). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (arcs/dal.rs precedent). One statement per entry — the public query
+// channel prepares a single statement per call. NO `filled` column —
+// the clock fill is a derived projection, never stored (0008-D3). No
+// timestamp/provenance/tombstone columns (0008-D1; retirement rides
+// the shared tombstone table). No `chapter_ref` (0008-D6: the
+// `chapter.*` seam is arcs-scoped — tension T2).
+use serious_tavern_shared::schema::THREADS_TABLE_DDL;
 
 /// Column list shared by every SELECT (row indices are positional —
 /// must match the DDL column order).

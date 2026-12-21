@@ -15,47 +15,17 @@ use super::writes::{
     CheckpointInfo, StoreWrite, WriteOp, is_engine_hash, json_to_value, text_at, valid_ident,
 };
 
-/// Bootstrap DDL: minimal §1.5/§1.8 shape (OQ-7). T4/T5/T6/T7 evolve their
-/// tables; T3 creates, never queries beyond the schema-version row. The
-/// schema version lives IN the manifest table (key-value) — no separate
-/// `schema_version` table (OQ-7 refinement over design §2).
-const BOOTSTRAP_DDL: &str = "
-CREATE TABLE IF NOT EXISTS manifest (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS chronicle (
-    id TEXT PRIMARY KEY,
-    pass_id TEXT NOT NULL,
-    step_seq INTEGER NOT NULL,
-    day INTEGER NOT NULL,
-    scope TEXT NOT NULL,
-    type TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    visibility TEXT NOT NULL,
-    provenance TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tombstone (
-    id TEXT PRIMARY KEY,
-    reason TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS save_refs (
-    name TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    slug TEXT NOT NULL,
-    pass_id TEXT,
-    commit_hash TEXT NOT NULL,
-    content_hashes TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS chronicle_day_scope_type ON chronicle (day, scope, type);
-";
+// Bootstrap DDL: minimal §1.5/§1.8 shape (OQ-7). T4/T5/T6/T7 evolve their
+// tables; T3 creates, never queries beyond the schema-version row. The
+// schema version lives IN the manifest table (key-value) — no separate
+// `schema_version` table (OQ-7 refinement over design §2).
+use serious_tavern_shared::schema::BOOTSTRAP_DDL;
 
-/// T4 convergence index (OQ-2): the `(day, scope, type)` recall access
-/// pattern. Also part of [`BOOTSTRAP_DDL`]; [`Store::ensure_chronicle_index`]
-/// re-runs it idempotently on every open/create so store files created
-/// before the index existed converge without a migration framework.
-const CHRONICLE_INDEX_DDL: &str =
-    "CREATE INDEX IF NOT EXISTS chronicle_day_scope_type ON chronicle (day, scope, type)";
+// T4 convergence index (OQ-2): the `(day, scope, type)` recall access
+// pattern. Also part of [`BOOTSTRAP_DDL`]; [`Store::ensure_chronicle_index`]
+// re-runs it idempotently on every open/create so store files created
+// before the index existed converge without a migration framework.
+use serious_tavern_shared::schema::CHRONICLE_INDEX_DDL;
 
 /// The campaign store: owns one DoltLite connection (single-writer, see the
 /// module docs).

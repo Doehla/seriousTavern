@@ -23,50 +23,33 @@ use super::types::{CatalogItem, OwnedItem, Provenance};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// The item table statements (task 0007-T5). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
-/// (orgs DDL precedent). One statement per entry — the public query
-/// channel prepares a single statement per call. Kind is encoded in the
-/// id prefix (§4.4: catalog ids are `item.catalog.*`, owned ids are
-/// `item.owned.*` — characters `check_entry_id` precedent), so neither
-/// table carries a `kind` column.
-///
-/// # `item_owned.location` removal (D1 note)
-///
-/// The brief's draft DDL carried a `location TEXT NOT NULL DEFAULT ''`
-/// column; it is REMOVED — location is expressed SOLELY by `scope_ref`
-/// (§3.3 "locations are scope instances"; the `loc` id domain stays
-/// registered-but-unused). Final owned DDL: five columns.
-///
-/// # Mutability rationale (D1 — recorded so the resolution is not
-/// relitigated)
-///
-/// §4.4 says baseline entries "never change mid-campaign" AND that the
-/// campaign may add catalog entries ("same pattern as §4.1/§4.3"),
-/// while the ticket acceptance requires catalog CRUD. Resolution: the
-/// update path EXISTS with an [`ItemError::ImmutableBaseline`] guard —
-/// baseline-provenance rows refuse every update (they are materialized
-/// content; edits go through the §9 pipeline proposal lifecycle,
-/// Phase 5+), campaign-native rows are mutable. Provenance gates
-/// mutability — the characters `fetch_mutable` precedent.
-pub(super) const ITEM_TABLE_DDL: [&str; 2] = [
-    "CREATE TABLE IF NOT EXISTS item_catalog (
-        catalog_id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        category TEXT NOT NULL DEFAULT '',
-        resclass_ref TEXT,
-        properties TEXT NOT NULL DEFAULT '{}',
-        provenance TEXT NOT NULL
-    )",
-    "CREATE TABLE IF NOT EXISTS item_owned (
-        owned_id TEXT PRIMARY KEY,
-        catalog_ref TEXT NOT NULL,
-        qty INTEGER NOT NULL,
-        owner_id TEXT NOT NULL,
-        scope_ref TEXT
-    )",
-];
+// The item table statements (task 0007-T5). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by [`ensure_tables`]
+// (orgs DDL precedent). One statement per entry — the public query
+// channel prepares a single statement per call. Kind is encoded in the
+// id prefix (§4.4: catalog ids are `item.catalog.*`, owned ids are
+// `item.owned.*` — characters `check_entry_id` precedent), so neither
+// table carries a `kind` column.
+//
+// # `item_owned.location` removal (D1 note)
+//
+// The brief's draft DDL carried a `location TEXT NOT NULL DEFAULT ''`
+// column; it is REMOVED — location is expressed SOLELY by `scope_ref`
+// (§3.3 "locations are scope instances"; the `loc` id domain stays
+// registered-but-unused). Final owned DDL: five columns.
+//
+// # Mutability rationale (D1 — recorded so the resolution is not
+// relitigated)
+//
+// §4.4 says baseline entries "never change mid-campaign" AND that the
+// campaign may add catalog entries ("same pattern as §4.1/§4.3"),
+// while the ticket acceptance requires catalog CRUD. Resolution: the
+// update path EXISTS with an [`ItemError::ImmutableBaseline`] guard —
+// baseline-provenance rows refuse every update (they are materialized
+// content; edits go through the §9 pipeline proposal lifecycle,
+// Phase 5+), campaign-native rows are mutable. Provenance gates
+// mutability — the characters `fetch_mutable` precedent.
+use serious_tavern_shared::schema::ITEM_TABLE_DDL;
 
 /// Column lists shared by every SELECT (row indices are positional).
 const CATALOG_SELECT_COLUMNS: &str =

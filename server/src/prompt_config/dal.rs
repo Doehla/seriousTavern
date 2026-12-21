@@ -16,11 +16,9 @@ use super::PromptConfigError;
 
 // --- DDL (additive only; idempotent, store-lifecycle convergence) ----------------
 
-/// The `prompt_configs` table statement (§6.2). One statement per entry
-/// — the public query channel prepares a single statement per call.
-pub(super) const PROMPT_CONFIGS_TABLE_DDL: [&str; 1] = [
-    "CREATE TABLE IF NOT EXISTS prompt_configs (config_name TEXT NOT NULL, role TEXT NOT NULL, template TEXT NOT NULL, PRIMARY KEY (config_name, role))",
-];
+// The `prompt_configs` table statement (§6.2). One statement per entry
+// — the public query channel prepares a single statement per call.
+use serious_tavern_shared::schema::PROMPT_CONFIGS_TABLE_DDL;
 
 /// Ensure the `prompt_configs` table exists (store lifecycle convergence;
 /// also re-run by [`super::materialize_defaults`] per the

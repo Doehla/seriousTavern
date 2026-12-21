@@ -53,10 +53,9 @@ pub struct BootstrapInfo {
     pub commit_hash: String,
 }
 
-/// Campaign-layer table DDL (via the query escape hatch, like manifest rows):
-/// the immutable baseline content, committed to `main` once (§1.3).
-const BASELINE_TABLE_DDL: &str =
-    "CREATE TABLE IF NOT EXISTS baseline (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
+// Campaign-layer table DDL (via the query escape hatch, like manifest rows):
+// the immutable baseline content, committed to `main` once (§1.3).
+use serious_tavern_shared::schema::BASELINE_TABLE_DDL;
 
 /// Bootstrap the shared store from a baseline folder (§1.3): the folder holds
 /// `baseline.json` (+ optional `assets/`, ingested into the shared asset root

@@ -54,28 +54,13 @@ use doltlite::{Row, Value};
 
 // --- DDL (additive only; existing tables untouched) --------------------------
 
-/// Event table + access-path index statements (task 0006-T6). Idempotent
-/// (`IF NOT EXISTS`), re-run on every create/open by
-/// [`ensure_event_tables`] (OQ-2 ruling B pattern, cf. the lore/scope/
-/// rules convergence steps). One statement per entry — the event surface
-/// reaches the store through the public query channel, which prepares a
-/// single statement per call.
-pub(super) const EVENT_TABLE_DDL: [&str; 2] = [
-    "CREATE TABLE IF NOT EXISTS events (
-        event_id TEXT PRIMARY KEY,
-        scope_anchor TEXT NOT NULL,
-        scheduled_date INTEGER NOT NULL,
-        window_start INTEGER,
-        window_end INTEGER,
-        player_agreed INTEGER NOT NULL,
-        undecided INTEGER NOT NULL,
-        world_event INTEGER NOT NULL,
-        visibility TEXT NOT NULL,
-        prereqs TEXT NOT NULL DEFAULT '[]',
-        resource_reqs TEXT NOT NULL DEFAULT '[]'
-    )",
-    "CREATE INDEX IF NOT EXISTS events_scheduled_date ON events (scheduled_date)",
-];
+// Event table + access-path index statements (task 0006-T6). Idempotent
+// (`IF NOT EXISTS`), re-run on every create/open by
+// [`ensure_event_tables`] (OQ-2 ruling B pattern, cf. the lore/scope/
+// rules convergence steps). One statement per entry — the event surface
+// reaches the store through the public query channel, which prepares a
+// single statement per call.
+use serious_tavern_shared::schema::EVENT_TABLE_DDL;
 
 // --- errors (hand-rolled; minimal-deps house rule) ---------------------------
 

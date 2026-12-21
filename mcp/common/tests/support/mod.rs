@@ -1,6 +1,7 @@
 //! Shared test support for the `mcp-common` integration suites
-//! (0014-T1): the complete server schema as a DDL mirror, a hand-rolled
-//! temp store, raw-SQL seeding helpers that mirror the server DAL write
+//! (0014-T1): the complete server schema — single-sourced in
+//! `serious_tavern_shared::schema` (0015-T0c) — a hand-rolled temp store,
+//! raw-SQL seeding helpers that mirror the server DAL write
 //! shapes byte-for-byte, and the date-grammar helpers the ported suites
 //! compute expected values through.
 //!
@@ -24,228 +25,7 @@ use mcp_common::shared::calendar_core::{
     CalendarStructure, Date, EpochDecl, FestivalDecl, MonthDecl,
 };
 use mcp_common::store::ReadOnlyStore;
-
-/// The complete server schema as one DDL mirror (0014-T1): every
-/// `CREATE TABLE` / `CREATE INDEX` statement the server DALs run,
-/// verbatim, in the server's own application order (so FK targets —
-/// `rule_modules` before `rule_entries` — come first). The duplicated
-/// `chronicle_day_scope_type` index (server/src/store/db.rs:51 batch +
-/// db.rs:58 literal) appears ONCE — `IF NOT EXISTS` makes the second a
-/// no-op. T2/T3 add seeding helpers on top; the schema itself is final.
-pub const FULL_DDL: &str = r#"
-CREATE TABLE IF NOT EXISTS item_catalog (
-        catalog_id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        category TEXT NOT NULL DEFAULT '',
-        resclass_ref TEXT,
-        properties TEXT NOT NULL DEFAULT '{}',
-        provenance TEXT NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS item_owned (
-        owned_id TEXT PRIMARY KEY,
-        catalog_ref TEXT NOT NULL,
-        qty INTEGER NOT NULL,
-        owner_id TEXT NOT NULL,
-        scope_ref TEXT
-    );
-CREATE TABLE IF NOT EXISTS prompt_configs (config_name TEXT NOT NULL, role TEXT NOT NULL, template TEXT NOT NULL, PRIMARY KEY (config_name, role));
-CREATE TABLE IF NOT EXISTS manifest (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS chronicle (
-    id TEXT PRIMARY KEY,
-    pass_id TEXT NOT NULL,
-    step_seq INTEGER NOT NULL,
-    day INTEGER NOT NULL,
-    scope TEXT NOT NULL,
-    type TEXT NOT NULL,
-    payload TEXT NOT NULL,
-    visibility TEXT NOT NULL,
-    provenance TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tombstone (
-    id TEXT PRIMARY KEY,
-    reason TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS save_refs (
-    name TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    slug TEXT NOT NULL,
-    pass_id TEXT,
-    commit_hash TEXT NOT NULL,
-    content_hashes TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS chronicle_day_scope_type ON chronicle (day, scope, type);
-CREATE TABLE IF NOT EXISTS events (
-        event_id TEXT PRIMARY KEY,
-        scope_anchor TEXT NOT NULL,
-        scheduled_date INTEGER NOT NULL,
-        window_start INTEGER,
-        window_end INTEGER,
-        player_agreed INTEGER NOT NULL,
-        undecided INTEGER NOT NULL,
-        world_event INTEGER NOT NULL,
-        visibility TEXT NOT NULL,
-        prereqs TEXT NOT NULL DEFAULT '[]',
-        resource_reqs TEXT NOT NULL DEFAULT '[]'
-    );
-CREATE INDEX IF NOT EXISTS events_scheduled_date ON events (scheduled_date);
-CREATE TABLE IF NOT EXISTS lore_kinds (
-    kind TEXT PRIMARY KEY,
-    label TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS lore_records (
-    lore_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    tier TEXT NOT NULL,
-    scope_anchor TEXT NOT NULL,
-    visibility TEXT NOT NULL,
-    body TEXT NOT NULL,
-    label TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS lore_records_tier ON lore_records (tier);
-CREATE INDEX IF NOT EXISTS lore_records_scope ON lore_records (scope_anchor);
-CREATE TABLE IF NOT EXISTS scope_kinds (
-    kind TEXT PRIMARY KEY,
-    parent_kind TEXT,
-    label TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS scope_instances (
-    instance_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    parent_instance TEXT,
-    label TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS scope_instances_kind ON scope_instances (kind);
-CREATE INDEX IF NOT EXISTS scope_instances_parent ON scope_instances (parent_instance);
-CREATE TABLE IF NOT EXISTS beliefs (
-        belief_id TEXT PRIMARY KEY,
-        subject TEXT NOT NULL,
-        holder TEXT NOT NULL,
-        stance TEXT NOT NULL,
-        scope_anchor TEXT,
-        visibility TEXT NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS belief_evidence (
-        belief_id TEXT NOT NULL,
-        seq INTEGER NOT NULL,
-        pass_id TEXT NOT NULL,
-        step_seq INTEGER NOT NULL,
-        provenance TEXT NOT NULL,
-        PRIMARY KEY (belief_id, seq)
-    );
-CREATE TABLE IF NOT EXISTS edges (
-        id          TEXT PRIMARY KEY,
-        label       TEXT NOT NULL,
-        from_id     TEXT NOT NULL,
-        to_id       TEXT NOT NULL,
-        directed    INTEGER NOT NULL,
-        kind        TEXT NOT NULL,
-        strength    INTEGER,
-        visibility  TEXT NOT NULL,
-        scope_ref   TEXT,
-        belief_ref  TEXT,
-        believed_by TEXT NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS edge_evolution (
-        edge_id  TEXT NOT NULL,
-        seq      INTEGER NOT NULL,
-        day      INTEGER NOT NULL,
-        kind     TEXT,
-        strength INTEGER,
-        note     TEXT,
-        PRIMARY KEY (edge_id, seq)
-    );
-CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_id);
-CREATE INDEX IF NOT EXISTS idx_edges_to ON edges(to_id);
-CREATE INDEX IF NOT EXISTS idx_edges_scope ON edges(scope_ref);
-CREATE TABLE IF NOT EXISTS event_dispositions (
-        event_id TEXT PRIMARY KEY,
-        decision TEXT NOT NULL,
-        provenance TEXT NOT NULL,
-        reasoning TEXT,
-        evidence_json TEXT NOT NULL,
-        day INTEGER NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS rule_modules (
-        module_id TEXT PRIMARY KEY,
-        label TEXT NOT NULL,
-        body JSON TEXT NOT NULL DEFAULT '{}',
-        provenance TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS rule_entries (
-        entry_id TEXT PRIMARY KEY,
-        module_id TEXT NOT NULL REFERENCES rule_modules(module_id),
-        kind TEXT NOT NULL CHECK(kind IN ('check','tracker','procedure')),
-        refs JSON TEXT NOT NULL DEFAULT '[]',
-        body JSON TEXT NOT NULL DEFAULT '{}',
-        provenance TEXT NOT NULL,
-        created_at TEXT NOT NULL
-    );
-CREATE INDEX IF NOT EXISTS rule_entries_module ON rule_entries (module_id);
-CREATE INDEX IF NOT EXISTS rule_entries_kind ON rule_entries (kind);
-CREATE TABLE IF NOT EXISTS unit_embeddings (unit_kind TEXT NOT NULL, unit_id TEXT NOT NULL, content_hash TEXT NOT NULL, dim INTEGER NOT NULL, embedding TEXT NOT NULL, PRIMARY KEY (unit_kind, unit_id));
-CREATE INDEX IF NOT EXISTS unit_embeddings_hash ON unit_embeddings (content_hash);
-CREATE TABLE IF NOT EXISTS unit_salience (unit_kind TEXT NOT NULL, unit_id TEXT NOT NULL, score REAL NOT NULL, scored_day INTEGER NOT NULL, PRIMARY KEY (unit_kind, unit_id));
-CREATE TABLE IF NOT EXISTS summaries (summary_id TEXT PRIMARY KEY, tier INTEGER NOT NULL, scope TEXT, content TEXT NOT NULL, content_hash TEXT NOT NULL, source_ids TEXT NOT NULL, day INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS summaries_tier_scope ON summaries (tier, scope);
-CREATE TABLE IF NOT EXISTS soul_records (char_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL, payload TEXT NOT NULL, updated_day INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS cal_declarations (
-        cal_id TEXT PRIMARY KEY,
-        structure TEXT NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS calendar_state (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        current_day INTEGER NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS calendar_entries (
-        entry_day INTEGER NOT NULL,
-        event_id TEXT NOT NULL,
-        PRIMARY KEY (entry_day, event_id)
-    );
-CREATE TABLE IF NOT EXISTS rep (
-        rep_id TEXT PRIMARY KEY,
-        holder TEXT NOT NULL,
-        faction TEXT NOT NULL,
-        visibility TEXT NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS chapters (chapter_id TEXT PRIMARY KEY, open_day INTEGER NOT NULL, close_day INTEGER);
-CREATE TABLE IF NOT EXISTS orgs (
-        org_id TEXT PRIMARY KEY,
-        kind TEXT NOT NULL,
-        label TEXT NOT NULL,
-        purpose TEXT NOT NULL DEFAULT '',
-        provenance TEXT NOT NULL,
-        archetype_ref TEXT,
-        scope_ref TEXT,
-        visibility TEXT NOT NULL,
-        structure TEXT NOT NULL DEFAULT '{}',
-        membership TEXT NOT NULL DEFAULT '[]',
-        cohesion_inputs TEXT NOT NULL DEFAULT '{}',
-        cohesion_level TEXT NOT NULL
-    );
-CREATE TABLE IF NOT EXISTS arcs (arc_id TEXT PRIMARY KEY, status TEXT NOT NULL, stakes TEXT NOT NULL DEFAULT '[]', participants TEXT NOT NULL DEFAULT '[]', linked_events TEXT NOT NULL DEFAULT '[]', scope_anchor TEXT, chapter_ref TEXT, visibility TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS characters (
-        id            TEXT PRIMARY KEY,
-        label         TEXT NOT NULL,
-        kind          TEXT NOT NULL,
-        provenance    TEXT NOT NULL,
-        archetype_ref TEXT,
-        body          TEXT NOT NULL,
-        location      TEXT,
-        health        TEXT,
-        status_flags  TEXT,
-        stats         TEXT NOT NULL,
-        avatar_ref    TEXT,
-        portrait_ref  TEXT,
-        voice_refs    TEXT NOT NULL DEFAULT '[]'
-    );
-CREATE TABLE IF NOT EXISTS threads (thread_id TEXT PRIMARY KEY, status TEXT NOT NULL, objective TEXT NOT NULL DEFAULT '[]', giver TEXT NOT NULL, participants TEXT NOT NULL DEFAULT '[]', clock_size INTEGER NOT NULL, deadline_event TEXT, scheduled_day INTEGER, window_start INTEGER, window_end INTEGER, visibility TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS baseline (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-"#;
+use serious_tavern_shared::schema::FULL_DDL;
 
 /// Test-scoped temp store file: unique per test (pid + counter + label),
 /// removed on drop. Hand-rolled — no tempfile dep (minimal-deps rule).
@@ -282,7 +62,8 @@ impl TempStore {
     pub fn open_rw(&self) -> Connection {
         let conn = Connection::open(&self.path).expect("open store file");
         conn.busy_timeout(5_000).expect("busy timeout");
-        conn.execute_batch(FULL_DDL).expect("apply full DDL mirror");
+        conn.execute_batch(FULL_DDL)
+            .expect("apply shared schema DDL (serious_tavern_shared::schema)");
         conn.execute(
             "INSERT OR IGNORE INTO manifest (key, value) VALUES ('schema_version', '1')",
             &[],
