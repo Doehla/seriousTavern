@@ -34,7 +34,7 @@ pub use types::{EdgeFilter, EdgeRecord, EvolutionEntry, TraversalRow};
 use serde_json::{Value, json};
 
 use crate::McpError;
-use crate::shared::ids::EntityId;
+use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -52,6 +52,34 @@ pub fn fetch_tools() -> Vec<FetchTool> {
         summary: "relationship edges and derived views (family trees, \
                   diplomacy webs) via recursive CTEs over the edge table \
                   (§4.2, §6.3)",
+        description: "relationship edges and derived views (family trees, \
+                      diplomacy webs) via recursive CTEs over the edge \
+                      table (§4.2, §6.3) — root/from/to are §1.2 ids \
+                      (domain.kind.slug); no root: list/filter mode (the \
+                      way to discover ids); root present: derived-view \
+                      walk from the root node.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                // §1.2 id grammar (EntityId::parse at runtime —
+                // parse_id); pattern mirrors it.
+                "root": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                "from": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                "to": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                "kind": { "type": "string" },
+                "kinds": { "type": "array", "items": { "type": "string" } },
+                "max_depth": { "type": "integer", "minimum": 0 },
+            },
+            // No required args: `root` present routes to the derived
+            // view, absent to list/filter mode (the discrimination
+            // lives in the tool description + query-time routing).
+            // `from`==`to` degenerates to an endpoint filter; both are
+            // runtime semantics the schema cannot express. Unknown args
+            // keys are ignored at runtime (forward-compatible);
+            // additionalProperties:false is advisory (rmcp never
+            // enforces — get_tool unoverridden).
+            "additionalProperties": false,
+        }),
     }]
 }
 

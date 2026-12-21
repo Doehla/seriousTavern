@@ -4,4 +4,4 @@
 //! `crate::shared::ids::...` path stable (0011 self-containedness: mcp
 //! still never depends on the server crate).
 
-pub use serious_tavern_shared::ids::{EntityId, IdError, MalformedReason};
+pub use serious_tavern_shared::ids::{ENTITY_ID_PATTERN, EntityId, IdError, MalformedReason};

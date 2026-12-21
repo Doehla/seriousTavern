@@ -15,8 +15,9 @@
 //! 3. Hand-written [`ServerHandler`] — NO proc macros (ToolRouter would
 //!    intercept unknown tool names and clobber the pinned
 //!    [`McpError`](mcp_common::McpError) strings): `list_tools` maps the
-//!    domain's `fetch_tools()` catalog plus a hand-mirrored
-//!    `input_schema` per tool; `call_tool` dispatches to the domain
+//!    domain's `fetch_tools()` catalog — surface (description +
+//!    input_schema) single-sourced from `mcp_common::FetchTool`;
+//!    `call_tool` dispatches to the domain
 //!    query fn and answers `CallToolResult::success` with the compact
 //!    JSON result, or `CallToolResult::error` with the VERBATIM
 //!    `McpError` Display text — rmcp's documented caller-visible error
@@ -34,7 +35,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use mcp_common::ReadOnlyStore;
 use rmcp::model::{
@@ -84,7 +85,16 @@ impl ServerHandler for OrgsServer {
         // `..Default::default()`).
         let tools = mcp_common::orgs::fetch_tools()
             .into_iter()
-            .map(|tool| Tool::new(tool.name, description(&tool), input_schema(tool.name)))
+            .map(|tool| {
+                Tool::new(
+                    tool.name,
+                    tool.description,
+                    tool.input_schema
+                        .as_object()
+                        .cloned()
+                        .expect("surface schemas are JSON objects"),
+                )
+            })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -113,46 +123,6 @@ impl ServerHandler for OrgsServer {
         }
         .into())
     }
-}
-
-/// Tool description = the catalog summary. `org_query` carries no
-/// constraint beyond what the JSON-Schema mirror expresses (org_id
-/// optional: absent → the full ordered list; present → get-by-id), so
-/// the summary rides verbatim.
-fn description(tool: &mcp_common::FetchTool) -> std::borrow::Cow<'static, str> {
-    tool.summary.into()
-}
-
-/// Hand-mirrored input schema per tool (mcp_common exports none —
-/// [`FetchTool`](mcp_common::FetchTool) is name+summary only). Mirrors
-/// the query impl's validation in mcp/common/src/orgs/mod.rs — it must
-/// not contradict it (runtime validation stays authoritative).
-/// Returns the JSON-Schema object map (rmcp's `Tool.input_schema` is an
-/// `Arc<serde_json::Map<..>>`; the lockfile carries a single
-/// serde_json 1.0.157, so the types are identical).
-fn input_schema(name: &str) -> serde_json::Map<String, Value> {
-    let schema = match name {
-        "org_query" => json!({
-            "type": "object",
-            "properties": {
-                "org_id": { "type": "string" },
-            },
-            // No required args: org_id absent → the full ordered list;
-            // present → get-by-id. Unknown args keys are ignored at
-            // runtime (forward-compatible); additionalProperties:false
-            // is advisory (rmcp never enforces — get_tool unoverridden).
-            "additionalProperties": false,
-        }),
-        _ => json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false,
-        }),
-    };
-    schema
-        .as_object()
-        .cloned()
-        .expect("hand-mirrored schema literals are JSON objects")
 }
 
 /// Parse CLI arguments (excluding the program name) — hand-rolled per

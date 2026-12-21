@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use crate::shared::calendar_core::{Date, DeclaredCalendar, get_current_day, get_declaration};
 use crate::shared::chronicle::{self, RecordFilter, provenance_to_text};
 use crate::shared::events::{self, EventRecord};
-use crate::shared::ids::EntityId;
+use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::manifest::manifest_get;
 use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
@@ -43,20 +43,77 @@ pub fn fetch_tools() -> Vec<FetchTool> {
             name: "calendar_read_date",
             summary: "current in-game date, formatted per the calendar \
                       module's handle surface (§3.4)",
+            description: "current in-game date, formatted per the calendar \
+                          module's handle surface (§3.4)",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false,
+            }),
         },
         FetchTool {
             name: "event_list_for_day",
             summary: "chronicle events for any day/scope via the \
                       (day, scope, type) index (§3.5)",
+            description: "chronicle events for any day/scope via the \
+                          (day, scope, type) index (§3.5)",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "day": { "type": "integer" },
+                    "scope": { "type": "string" },
+                    "rtype": { "type": "string" },
+                    "visibility": { "type": "string", "enum": ["gm", "player"] },
+                    "limit": { "type": "integer", "minimum": 0 },
+                },
+                "required": ["day"],
+                "additionalProperties": false,
+            }),
         },
         FetchTool {
             name: "event_history_query",
             summary: "cross-day history queries (§3.5)",
+            description: "cross-day history queries (§3.5)",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "from_day": { "type": "integer" },
+                    "to_day": { "type": "integer" },
+                    "scope": { "type": "string" },
+                    "rtype": { "type": "string" },
+                    "visibility": { "type": "string", "enum": ["gm", "player"] },
+                    "limit": { "type": "integer", "minimum": 0 },
+                },
+                // from_day > to_day is mcp_common InvalidArgs — not
+                // duplicated here (the schema cannot order two fields).
+                "required": ["from_day", "to_day"],
+                "additionalProperties": false,
+            }),
         },
         FetchTool {
             name: "event_schedule_inspect",
             summary: "planned events with scheduling fields, \
                       prerequisites, resource requirements (§3.6)",
+            description: "planned events with scheduling fields, \
+                          prerequisites, resource requirements (§3.6) — \
+                          provide event_id (a §1.2 id, domain.kind.slug) \
+                          or a full day range (from_day + to_day); the \
+                          day-range mode lists planned events, so it is \
+                          also the way to discover event ids.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    // §1.2 id grammar (EntityId::parse at runtime —
+                    // schedule_inspect); pattern mirrors it.
+                    "event_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    "from_day": { "type": "integer" },
+                    "to_day": { "type": "integer" },
+                    "scope": { "type": "string" },
+                },
+                // XOR (event_id vs. full day range) lives in the tool
+                // description; mcp_common enforces it at query time.
+                "additionalProperties": false,
+            }),
         },
     ]
 }

@@ -33,7 +33,7 @@ pub use types::{CohesionInputs, CohesionPressure, Org, OrgStructure, Provenance,
 use serde_json::{Value, json};
 
 use crate::McpError;
-use crate::shared::ids::EntityId;
+use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -45,6 +45,23 @@ pub fn fetch_tools() -> Vec<FetchTool> {
     vec![FetchTool {
         name: "org_query",
         summary: "org records, membership lists, cohesion level (§4.3)",
+        description: "org records, membership lists, cohesion level (§4.3) \
+                      — org_id is a §1.2 id (domain.kind.slug); omit it \
+                      to list all orgs (the way to discover ids), or pass \
+                      one to get a single record.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                // §1.2 id grammar (EntityId::parse at runtime —
+                // org_query); pattern mirrors it.
+                "org_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+            },
+            // No required args: org_id absent → the full ordered list;
+            // present → get-by-id. Unknown args keys are ignored at
+            // runtime (forward-compatible); additionalProperties:false
+            // is advisory (rmcp never enforces — get_tool unoverridden).
+            "additionalProperties": false,
+        }),
     }]
 }
 

@@ -35,7 +35,7 @@ pub use types::{Provenance, RuleEntry, RuleKind, RuleModule};
 use serde_json::{Value, json};
 
 use crate::McpError;
-use crate::shared::ids::EntityId;
+use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::manifest::manifest_get;
 use crate::store::ReadOnlyStore;
 
@@ -50,11 +50,43 @@ pub fn fetch_tools() -> Vec<FetchTool> {
             name: "rule_fetch_applicable",
             summary: "fetch rule modules/checks applicable to the current \
                       context (§3.2)",
+            description: "fetch rule modules/checks applicable to the current \
+                          context (§3.2)",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                // No required args; unknown keys ignored (forward-compatible,
+                // mcp_common fetch_applicable). "Applicable" resolves to the
+                // manifest's ruleset selection + its entries — no scene
+                // context exists yet (Phase 2).
+                "additionalProperties": false,
+            }),
         },
         FetchTool {
             name: "tracker_read",
             summary: "hard-stat tracker values keyed by rule.tracker.* \
                       IDs (§3.2, §4.1)",
+            description: "hard-stat tracker values keyed by rule.tracker.* \
+                          IDs (§3.2, §4.1) — character_id and tracker_id \
+                          are both required §1.2 ids (domain.kind.slug); \
+                          tracker_id must be a live rule.tracker.* entry. \
+                          Discover character ids via char_query (omit \
+                          char_id to list) and tracker ids via \
+                          rule_fetch_applicable.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    // §1.2 id grammar (EntityId::parse at runtime —
+                    // query_tracker_read required_id); pattern mirrors it.
+                    "character_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    "tracker_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                },
+                "required": ["character_id", "tracker_id"],
+                // Both args required strings (query_tracker_read:
+                // "missing or non-string '<field>'"); the §1.2 id grammar
+                // and the live-tracker/character checks are runtime-only.
+                "additionalProperties": false,
+            }),
         },
     ]
 }

@@ -15,8 +15,9 @@
 //! 3. Hand-written [`ServerHandler`] — NO proc macros (ToolRouter would
 //!    intercept unknown tool names and clobber the pinned
 //!    [`McpError`](mcp_common::McpError) strings): `list_tools` maps the
-//!    domain's `fetch_tools()` catalog plus a hand-mirrored
-//!    `input_schema` per tool; `call_tool` dispatches to the domain
+//!    domain's `fetch_tools()` catalog — surface (description +
+//!    input_schema) single-sourced from `mcp_common::FetchTool`;
+//!    `call_tool` dispatches to the domain
 //!    query fn and answers `CallToolResult::success` with the compact
 //!    JSON result, or `CallToolResult::error` with the VERBATIM
 //!    `McpError` Display text — rmcp's documented caller-visible error
@@ -43,7 +44,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use mcp_common::ReadOnlyStore;
 use rmcp::model::{
@@ -93,7 +94,16 @@ impl ServerHandler for RulesServer {
         // `..Default::default()`).
         let tools = mcp_common::rules::fetch_tools()
             .into_iter()
-            .map(|tool| Tool::new(tool.name, description(&tool), input_schema(tool.name)))
+            .map(|tool| {
+                Tool::new(
+                    tool.name,
+                    tool.description,
+                    tool.input_schema
+                        .as_object()
+                        .cloned()
+                        .expect("surface schemas are JSON objects"),
+                )
+            })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -124,59 +134,6 @@ impl ServerHandler for RulesServer {
         }
         .into())
     }
-}
-
-/// Tool description = the catalog summary. Neither rules tool carries a
-/// contract beyond what the JSON-Schema mirror expresses
-/// (`tracker_read`'s two required string args are plain schema fields),
-/// so the summary rides verbatim.
-fn description(tool: &mcp_common::FetchTool) -> std::borrow::Cow<'static, str> {
-    tool.summary.into()
-}
-
-/// Hand-mirrored input schema per tool (mcp_common exports none —
-/// [`FetchTool`](mcp_common::FetchTool) is name+summary only). Mirrors
-/// the query impls' validation in mcp/common/src/rules/mod.rs +
-/// mcp/common/src/characters/mod.rs (`query_tracker_read`) — it must
-/// not contradict them (runtime validation stays authoritative: the
-/// §1.2 id grammar, the live-`rule.tracker.*` catalog check, and the
-/// character-existence gate all stay runtime-side). Returns the
-/// JSON-Schema object map (rmcp's `Tool.input_schema` is an
-/// `Arc<serde_json::Map<..>>`; the lockfile carries a single
-/// serde_json 1.0.157, so the types are identical).
-fn input_schema(name: &str) -> serde_json::Map<String, Value> {
-    let schema = match name {
-        "rule_fetch_applicable" => json!({
-            "type": "object",
-            "properties": {},
-            // No required args; unknown keys ignored (forward-compatible,
-            // mcp_common fetch_applicable). "Applicable" resolves to the
-            // manifest's ruleset selection + its entries — no scene
-            // context exists yet (Phase 2).
-            "additionalProperties": false,
-        }),
-        "tracker_read" => json!({
-            "type": "object",
-            "properties": {
-                "character_id": { "type": "string" },
-                "tracker_id": { "type": "string" },
-            },
-            "required": ["character_id", "tracker_id"],
-            // Both args required strings (query_tracker_read:
-            // "missing or non-string '<field>'"); the §1.2 id grammar
-            // and the live-tracker/character checks are runtime-only.
-            "additionalProperties": false,
-        }),
-        _ => json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false,
-        }),
-    };
-    schema
-        .as_object()
-        .cloned()
-        .expect("hand-mirrored schema literals are JSON objects")
 }
 
 /// Parse CLI arguments (excluding the program name) — hand-rolled per

@@ -14,8 +14,9 @@
 //! 3. Hand-written [`ServerHandler`] — NO proc macros (ToolRouter would
 //!    intercept unknown tool names and clobber the pinned
 //!    [`McpError`](mcp_common::McpError) strings): `list_tools` maps the
-//!    domain's `fetch_tools()` catalog plus a hand-mirrored
-//!    `input_schema` per tool; `call_tool` dispatches to the domain
+//!    domain's `fetch_tools()` catalog — surface (description +
+//!    input_schema) single-sourced from `mcp_common::FetchTool`;
+//!    `call_tool` dispatches to the domain
 //!    query fn and answers `CallToolResult::success` with the compact
 //!    JSON result, or `CallToolResult::error` with the VERBATIM
 //!    `McpError` Display text — rmcp's documented caller-visible error
@@ -33,7 +34,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use mcp_common::ReadOnlyStore;
 use rmcp::model::{
@@ -83,7 +84,16 @@ impl ServerHandler for CalendarServer {
         // `..Default::default()`).
         let tools = mcp_common::calendar::fetch_tools()
             .into_iter()
-            .map(|tool| Tool::new(tool.name, description(&tool), input_schema(tool.name)))
+            .map(|tool| {
+                Tool::new(
+                    tool.name,
+                    tool.description,
+                    tool.input_schema
+                        .as_object()
+                        .cloned()
+                        .expect("surface schemas are JSON objects"),
+                )
+            })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -112,84 +122,6 @@ impl ServerHandler for CalendarServer {
         }
         .into())
     }
-}
-
-/// Tool description = the catalog summary, plus the XOR contract for
-/// `event_schedule_inspect` (event_id OR a full day range — the schema
-/// cannot express the XOR; mcp_common enforces it: "provide event_id or
-/// a full day range").
-fn description(tool: &mcp_common::FetchTool) -> std::borrow::Cow<'static, str> {
-    if tool.name == "event_schedule_inspect" {
-        format!("{} — provide event_id or a full day range", tool.summary).into()
-    } else {
-        tool.summary.into()
-    }
-}
-
-/// Hand-mirrored input schema per tool (mcp_common exports none —
-/// [`FetchTool`](mcp_common::FetchTool) is name+summary only; drift is
-/// accepted for T3, T4+ follow-up exports schemas from mcp_common).
-/// Mirrors the query impls' validation in mcp/common/src/calendar.rs —
-/// it must not contradict it (runtime validation stays authoritative).
-/// Returns the JSON-Schema object map (rmcp's `Tool.input_schema` is an
-/// `Arc<serde_json::Map<..>>`; the lockfile carries a single
-/// serde_json 1.0.157, so the types are identical).
-fn input_schema(name: &str) -> serde_json::Map<String, Value> {
-    let schema = match name {
-        "calendar_read_date" => json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false,
-        }),
-        "event_list_for_day" => json!({
-            "type": "object",
-            "properties": {
-                "day": { "type": "integer" },
-                "scope": { "type": "string" },
-                "rtype": { "type": "string" },
-                "visibility": { "type": "string", "enum": ["gm", "player"] },
-                "limit": { "type": "integer", "minimum": 0 },
-            },
-            "required": ["day"],
-            "additionalProperties": false,
-        }),
-        "event_history_query" => json!({
-            "type": "object",
-            "properties": {
-                "from_day": { "type": "integer" },
-                "to_day": { "type": "integer" },
-                "scope": { "type": "string" },
-                "rtype": { "type": "string" },
-                "visibility": { "type": "string", "enum": ["gm", "player"] },
-                "limit": { "type": "integer", "minimum": 0 },
-            },
-            // from_day > to_day is mcp_common InvalidArgs — not
-            // duplicated here (the schema cannot order two fields).
-            "required": ["from_day", "to_day"],
-            "additionalProperties": false,
-        }),
-        "event_schedule_inspect" => json!({
-            "type": "object",
-            "properties": {
-                "event_id": { "type": "string" },
-                "from_day": { "type": "integer" },
-                "to_day": { "type": "integer" },
-                "scope": { "type": "string" },
-            },
-            // XOR (event_id vs. full day range) lives in the tool
-            // description; mcp_common enforces it at query time.
-            "additionalProperties": false,
-        }),
-        _ => json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false,
-        }),
-    };
-    schema
-        .as_object()
-        .cloned()
-        .expect("hand-mirrored schema literals are JSON objects")
 }
 
 /// Parse CLI arguments (excluding the program name) — hand-rolled per

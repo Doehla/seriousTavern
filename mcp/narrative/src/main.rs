@@ -15,8 +15,9 @@
 //! 3. Hand-written [`ServerHandler`] — NO proc macros (ToolRouter would
 //!    intercept unknown tool names and clobber the pinned
 //!    [`McpError`](mcp_common::McpError) strings): `list_tools` maps the
-//!    domain's `fetch_tools()` catalog plus a hand-mirrored
-//!    `input_schema` per tool; `call_tool` dispatches to the domain
+//!    domain's `fetch_tools()` catalog — surface (description +
+//!    input_schema) single-sourced from `mcp_common::FetchTool`;
+//!    `call_tool` dispatches to the domain
 //!    query fn and answers `CallToolResult::success` with the compact
 //!    JSON result, or `CallToolResult::error` with the VERBATIM
 //!    `McpError` Display text — rmcp's documented caller-visible error
@@ -41,7 +42,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use mcp_common::ReadOnlyStore;
 use rmcp::model::{
@@ -91,7 +92,16 @@ impl ServerHandler for NarrativeServer {
         // `..Default::default()`).
         let tools = mcp_common::narrative::fetch_tools()
             .into_iter()
-            .map(|tool| Tool::new(tool.name, description(&tool), input_schema(tool.name)))
+            .map(|tool| {
+                Tool::new(
+                    tool.name,
+                    tool.description,
+                    tool.input_schema
+                        .as_object()
+                        .cloned()
+                        .expect("surface schemas are JSON objects"),
+                )
+            })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -121,103 +131,6 @@ impl ServerHandler for NarrativeServer {
         }
         .into())
     }
-}
-
-/// Tool description = the catalog summary, plus the one-of contract for
-/// `rep_query` (id OR holder OR faction — §5.4 reads are scoped, no
-/// bare list view; the schema stays a flat mirror and the contract rides
-/// here — calendar XOR-contract precedent; mcp_common enforces it:
-/// "rep_query requires one of 'id', 'holder', or 'faction'").
-fn description(tool: &mcp_common::FetchTool) -> std::borrow::Cow<'static, str> {
-    if tool.name == "rep_query" {
-        format!(
-            "{} — one of 'id', 'holder', or 'faction' is required",
-            tool.summary
-        )
-        .into()
-    } else {
-        tool.summary.into()
-    }
-}
-
-/// Hand-mirrored input schema per tool (mcp_common exports none —
-/// [`FetchTool`](mcp_common::FetchTool) is name+summary only). Mirrors
-/// the query impls' validation in mcp/common/src/narrative/mod.rs — it
-/// must not contradict them (runtime validation stays authoritative:
-/// the §1.2 id grammar, the strict `BeliefSubject::from_json` decode,
-/// and the visibility/stance token checks all stay runtime-side).
-/// Returns the JSON-Schema object map (rmcp's `Tool.input_schema` is an
-/// `Arc<serde_json::Map<..>>`; the lockfile carries a single
-/// serde_json 1.0.157, so the types are identical).
-fn input_schema(name: &str) -> serde_json::Map<String, Value> {
-    let schema = match name {
-        "arc_query" => json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" },
-                "status": { "type": "string", "enum": ["proposed", "active", "resolved", "abandoned"] },
-                "audience": { "type": "string", "enum": ["gm", "player"] },
-            },
-            // No required args: `id` absent → list mode (optional
-            // client-side `status` filter); present → get-by-id. Unknown
-            // args keys are ignored at runtime (forward-compatible);
-            // additionalProperties:false is advisory (rmcp never
-            // enforces — get_tool unoverridden).
-            "additionalProperties": false,
-        }),
-        "thread_query" => json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" },
-                "status": { "type": "string", "enum": ["open", "complete", "failed", "abandoned"] },
-                "audience": { "type": "string", "enum": ["gm", "player"] },
-                "current_day": { "type": "integer" },
-            },
-            // `current_day` is the OPTIONAL injected in-game day: with
-            // it every row carries a `deadline_status` face
-            // (`on_track`/`overdue`); without it the face is null (no
-            // wall clock, D3/AC2).
-            "additionalProperties": false,
-        }),
-        "belief_query" => json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" },
-                "holder": { "type": "string" },
-                "subject": { "type": "object" },
-                "stance": { "type": "string", "enum": ["held", "disbelieved", "uncertain"] },
-                "audience": { "type": "string", "enum": ["gm", "player"] },
-            },
-            // `subject` is strict-decoded at runtime by
-            // `BeliefSubject::from_json` (a `kind` tag + per-kind keys;
-            // bad shape is a named InvalidArgs) — object is the only
-            // shape the decoder accepts, so the type is faithful.
-            "additionalProperties": false,
-        }),
-        "rep_query" => json!({
-            "type": "object",
-            "properties": {
-                "id": { "type": "string" },
-                "holder": { "type": "string" },
-                "faction": { "type": "string" },
-                "audience": { "type": "string", "enum": ["gm", "player"] },
-            },
-            // The one-of('id','holder','faction') requirement is
-            // runtime-enforced (the schema stays a flat mirror; the
-            // contract rides the description() note — calendar XOR
-            // precedent). `holder` wins over `faction` when both given.
-            "additionalProperties": false,
-        }),
-        _ => json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false,
-        }),
-    };
-    schema
-        .as_object()
-        .cloned()
-        .expect("hand-mirrored schema literals are JSON objects")
 }
 
 /// Parse CLI arguments (excluding the program name) — hand-rolled per

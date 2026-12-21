@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 
 use crate::McpError;
 use crate::rules::{RuleKind, get_entry};
-use crate::shared::ids::EntityId;
+use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 
@@ -58,6 +58,24 @@ pub fn fetch_tools() -> Vec<FetchTool> {
         name: "char_query",
         summary: "character records and field groups (§4.1); \
                   visibility-filtered on GM-only fields/secrets (§1.6)",
+        description: "character records and field groups (§4.1); \
+                      visibility-filtered on GM-only fields/secrets \
+                      (§1.6) — char_id is a §1.2 id (domain.kind.slug); \
+                      omit it to list all characters (the way to discover \
+                      ids), or pass one to get a single record.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                // §1.2 id grammar (EntityId::parse at runtime —
+                // char_query); pattern mirrors it.
+                "char_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                "audience": { "type": "string", "enum": ["gm", "player"] },
+            },
+            // No required args: char_id absent → full ordered list (id
+            // discovery); present → get-by-id. Runtime validation stays
+            // authoritative.
+            "additionalProperties": false,
+        }),
     }]
 }
 

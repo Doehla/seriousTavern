@@ -15,8 +15,9 @@
 //! 3. Hand-written [`ServerHandler`] — NO proc macros (ToolRouter would
 //!    intercept unknown tool names and clobber the pinned
 //!    [`McpError`](mcp_common::McpError) strings): `list_tools` maps the
-//!    domain's `fetch_tools()` catalog plus a hand-mirrored
-//!    `input_schema` per tool; `call_tool` dispatches to the domain
+//!    domain's `fetch_tools()` catalog — surface (description +
+//!    input_schema) single-sourced from `mcp_common::FetchTool`;
+//!    `call_tool` dispatches to the domain
 //!    query fn and answers `CallToolResult::success` with the compact
 //!    JSON result, or `CallToolResult::error` with the VERBATIM
 //!    `McpError` Display text — rmcp's documented caller-visible error
@@ -34,7 +35,7 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use mcp_common::ReadOnlyStore;
 use rmcp::model::{
@@ -84,7 +85,16 @@ impl ServerHandler for ItemsServer {
         // `..Default::default()`).
         let tools = mcp_common::items::fetch_tools()
             .into_iter()
-            .map(|tool| Tool::new(tool.name, description(&tool), input_schema(tool.name)))
+            .map(|tool| {
+                Tool::new(
+                    tool.name,
+                    tool.description,
+                    tool.input_schema
+                        .as_object()
+                        .cloned()
+                        .expect("surface schemas are JSON objects"),
+                )
+            })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -113,61 +123,6 @@ impl ServerHandler for ItemsServer {
         }
         .into())
     }
-}
-
-/// Tool description = the catalog summary, plus the mode contract for
-/// `inventory_query` (the schedule_inspect precedent: the mode
-/// discrimination lives in the description because the schema cannot
-/// express it — `catalog_id` present routes to catalog lookup, absent
-/// routes to owned mode, which requires EXACTLY ONE of `owner_id` or
-/// `scope_ref`; mcp_common enforces both at query time).
-fn description(tool: &mcp_common::FetchTool) -> std::borrow::Cow<'static, str> {
-    if tool.name == "inventory_query" {
-        format!(
-            "{} — catalog_id present: catalog-entry lookup; owned mode: \
-             exactly one of owner_id or scope_ref",
-            tool.summary
-        )
-        .into()
-    } else {
-        tool.summary.into()
-    }
-}
-
-/// Hand-mirrored input schema per tool (mcp_common exports none —
-/// [`FetchTool`](mcp_common::FetchTool) is name+summary only). Mirrors
-/// the query impl's validation in mcp/common/src/items/mod.rs — it must
-/// not contradict it (runtime validation stays authoritative).
-/// Returns the JSON-Schema object map (rmcp's `Tool.input_schema` is an
-/// `Arc<serde_json::Map<..>>`; the lockfile carries a single
-/// serde_json 1.0.157, so the types are identical).
-fn input_schema(name: &str) -> serde_json::Map<String, Value> {
-    let schema = match name {
-        "inventory_query" => json!({
-            "type": "object",
-            "properties": {
-                "catalog_id": { "type": "string" },
-                "owner_id": { "type": "string" },
-                "scope_ref": { "type": "string" },
-            },
-            // Mode discrimination lives in the tool description
-            // (catalog_id present → catalog lookup; owned mode →
-            // exactly one of owner_id/scope_ref); mcp_common enforces
-            // it at query time. Unknown args keys are ignored at
-            // runtime (forward-compatible); additionalProperties:false
-            // is advisory (rmcp never enforces — get_tool unoverridden).
-            "additionalProperties": false,
-        }),
-        _ => json!({
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false,
-        }),
-    };
-    schema
-        .as_object()
-        .cloned()
-        .expect("hand-mirrored schema literals are JSON objects")
 }
 
 /// Parse CLI arguments (excluding the program name) — hand-rolled per

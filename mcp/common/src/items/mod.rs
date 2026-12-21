@@ -30,7 +30,7 @@ pub use types::{CatalogItem, OwnedItem, Provenance};
 use serde_json::{Value, json};
 
 use crate::McpError;
-use crate::shared::ids::EntityId;
+use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -43,6 +43,32 @@ pub fn fetch_tools() -> Vec<FetchTool> {
         name: "inventory_query",
         summary: "owned items by owner/scope; catalog-entry lookup by \
                   `item.catalog.*` ID (§4.4)",
+        description: "owned items by owner/scope; catalog-entry lookup by \
+                      `item.catalog.*` ID (§4.4) — catalog_id/owner_id/\
+                      scope_ref are §1.2 ids (domain.kind.slug); \
+                      catalog_id present: catalog-entry lookup; owned \
+                      mode: exactly one of owner_id or scope_ref.",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                // §1.2 id grammar (EntityId::parse at runtime —
+                // catalog_id at the boundary, owner_id/scope_ref at the
+                // DAL boundary); pattern mirrors it. The ERROR CLASS
+                // differs between the three (InvalidArgs vs Query) —
+                // T3 territory; the grammar is identical, so the schema
+                // is truthful for all three.
+                "catalog_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                "owner_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                "scope_ref": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+            },
+            // Mode discrimination lives in the tool description
+            // (catalog_id present → catalog lookup; owned mode →
+            // exactly one of owner_id/scope_ref); mcp_common enforces
+            // it at query time. Unknown args keys are ignored at
+            // runtime (forward-compatible); additionalProperties:false
+            // is advisory (rmcp never enforces — get_tool unoverridden).
+            "additionalProperties": false,
+        }),
     }]
 }
 

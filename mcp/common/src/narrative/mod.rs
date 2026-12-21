@@ -65,7 +65,7 @@ use crate::narrative::threads::{
     list_threads, thread_clock,
 };
 use crate::shared::chronicle::provenance_to_text;
-use crate::shared::ids::EntityId;
+use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 
@@ -81,21 +81,107 @@ pub fn fetch_tools() -> Vec<FetchTool> {
             name: "arc_query",
             summary: "arc status/stakes/participants/linked events (§5.1); \
                       visibility-filtered (§1.6)",
+            description: "arc status/stakes/participants/linked events \
+                          (§5.1); visibility-filtered (§1.6) — id is a \
+                          §1.2 id (domain.kind.slug); omit it for list \
+                          mode (optionally filter by status), or pass one \
+                          to get a single arc.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    // §1.2 id grammar (EntityId::parse at runtime —
+                    // arc_query); pattern mirrors it.
+                    "id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    "status": { "type": "string", "enum": ["proposed", "active", "resolved", "abandoned"] },
+                    "audience": { "type": "string", "enum": ["gm", "player"] },
+                },
+                // No required args: `id` absent → list mode (optional
+                // client-side `status` filter); present → get-by-id. Unknown
+                // args keys are ignored at runtime (forward-compatible);
+                // additionalProperties:false is advisory (rmcp never
+                // enforces — get_tool unoverridden).
+                "additionalProperties": false,
+            }),
         },
         FetchTool {
             name: "thread_query",
             summary: "threads, derived clock `filled` values, deadline status \
                       vs the current in-game date (§5.2)",
+            description: "threads, derived clock `filled` values, deadline \
+                          status vs the current in-game date (§5.2) — id \
+                          is a §1.2 id (domain.kind.slug); omit it for \
+                          list mode, or pass one to get a single thread.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    // §1.2 id grammar (EntityId::parse at runtime —
+                    // thread_query); pattern mirrors it.
+                    "id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    "status": { "type": "string", "enum": ["open", "complete", "failed", "abandoned"] },
+                    "audience": { "type": "string", "enum": ["gm", "player"] },
+                    "current_day": { "type": "integer" },
+                },
+                // `current_day` is the OPTIONAL injected in-game day: with
+                // it every row carries a `deadline_status` face
+                // (`on_track`/`overdue`); without it the face is null (no
+                // wall clock, D3/AC2).
+                "additionalProperties": false,
+            }),
         },
         FetchTool {
             name: "belief_query",
             summary: "belief records by holder/subject/stance (§5.3); \
                       believed-by views resolve pointers (§4.2)",
+            description: "belief records by holder/subject/stance (§5.3); \
+                          believed-by views resolve pointers (§4.2) — id \
+                          and holder are §1.2 ids (domain.kind.slug); \
+                          omit id for list mode (filter by holder/subject/\
+                          stance), or pass one to get a single belief.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    // §1.2 id grammar (EntityId::parse at runtime —
+                    // belief_query); pattern mirrors it. `holder` parses
+                    // through the same grammar (fn parse_id).
+                    "id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    "holder": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    // `subject` is strict-decoded at runtime by
+                    // `BeliefSubject::from_json` (a `kind` tag + per-kind
+                    // keys; bad shape is a named InvalidArgs) — object is
+                    // the only shape the decoder accepts, so the type is
+                    // faithful. No pattern: not an id param.
+                    "subject": { "type": "object" },
+                    "stance": { "type": "string", "enum": ["held", "disbelieved", "uncertain"] },
+                    "audience": { "type": "string", "enum": ["gm", "player"] },
+                },
+                "additionalProperties": false,
+            }),
         },
         FetchTool {
             name: "rep_query",
             summary: "rep records by (holder, faction) with standing \
                       projection (§5.4)",
+            description: "rep records by (holder, faction) with standing \
+                          projection (§5.4) — id/holder/faction are §1.2 \
+                          ids (domain.kind.slug); one of 'id', 'holder', \
+                          or 'faction' is required (holder wins over \
+                          faction when both given).",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    // §1.2 id grammar (EntityId::parse at runtime —
+                    // parse_id on each); pattern mirrors it.
+                    "id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    "holder": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    "faction": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    "audience": { "type": "string", "enum": ["gm", "player"] },
+                },
+                // The one-of('id','holder','faction') requirement is
+                // runtime-enforced (the schema stays a flat mirror; the
+                // contract rides the description() note — calendar XOR
+                // precedent). `holder` wins over `faction` when both given.
+                "additionalProperties": false,
+            }),
         },
     ]
 }

@@ -30,12 +30,20 @@ use std::fmt;
 /// Metadata only until the domain state it queries exists; the seam
 /// fixes the shape every MCP speaks: a snake_case name (§1.2 style)
 /// and a one-line purpose mirroring the §8.3 catalog entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)] // Eq dropped: serde_json::Value is not Eq
 pub struct FetchTool {
     /// snake_case tool name (e.g. `lore_query`).
     pub name: &'static str,
-    /// One-line purpose, mirroring the §8.3 catalog entry.
+    /// One-line purpose, mirroring the §8.3 catalog entry (kept:
+    /// existing catalog tests pin it; description starts with it).
     pub summary: &'static str,
+    /// Full model-facing description = summary + §1.2 contract notes
+    /// (format + discovery). Single source for every bin's tools/list.
+    pub description: &'static str,
+    /// Full JSON-Schema object for the tool's args. Advisory: rmcp
+    /// never enforces (get_tool unoverridden); runtime validation in
+    /// the query impls stays authoritative.
+    pub input_schema: serde_json::Value,
 }
 
 /// Error for the MCP seam.
@@ -120,5 +128,164 @@ mod tests {
                 "rep_query",
             ]
         );
+    }
+
+    /// The 18 (tool, field) pairs whose params are §1.2 entity ids
+    /// (0015-T1 design §1/§4.3). Everything else in the 15-tool surface
+    /// is runtime-raw or non-string and must NOT carry a pattern.
+    const ID_FIELDS: &[(&str, &str)] = &[
+        ("tracker_read", "character_id"),
+        ("tracker_read", "tracker_id"),
+        ("char_query", "char_id"),
+        ("event_schedule_inspect", "event_id"),
+        ("edge_query", "root"),
+        ("edge_query", "from"),
+        ("edge_query", "to"),
+        ("org_query", "org_id"),
+        ("inventory_query", "catalog_id"),
+        ("inventory_query", "owner_id"),
+        ("inventory_query", "scope_ref"),
+        ("arc_query", "id"),
+        ("thread_query", "id"),
+        ("belief_query", "id"),
+        ("belief_query", "holder"),
+        ("rep_query", "id"),
+        ("rep_query", "holder"),
+        ("rep_query", "faction"),
+    ];
+
+    /// Every §1.2 id field's schema carries the shared-crate pattern
+    /// constant — and NOTHING else does (exhaustiveness in BOTH
+    /// directions: missing patterns AND accidental pattern-adds on
+    /// non-id params like calendar `scope`/`rtype` or edge `kind`).
+    /// Referencing `serious_tavern_shared::ids::ENTITY_ID_PATTERN`
+    /// (not the mcp shim) pins schema <-> constant equality; T0 pinned
+    /// the constants against the validators, so transitively the schema
+    /// grammar == `EntityId::parse`.
+    #[test]
+    fn every_id_field_schema_carries_the_entity_id_pattern() {
+        let tools = fetch_tools();
+        for (tool_name, field) in ID_FIELDS {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == *tool_name)
+                .unwrap_or_else(|| panic!("catalog missing tool {tool_name}"));
+            assert_eq!(
+                &tool.input_schema["properties"][field]["pattern"],
+                &serde_json::json!(serious_tavern_shared::ids::ENTITY_ID_PATTERN),
+                "{tool_name}.{field} must carry the §1.2 id pattern"
+            );
+        }
+        for tool in &tools {
+            let properties = tool.input_schema["properties"]
+                .as_object()
+                .unwrap_or_else(|| panic!("{}: properties must be a JSON object", tool.name));
+            for (field, spec) in properties {
+                let has_pattern = spec.get("pattern").is_some();
+                let in_table = ID_FIELDS.contains(&(tool.name, field.as_str()));
+                assert_eq!(
+                    has_pattern, in_table,
+                    "{}.{field}: pattern presence must match the id-fields table",
+                    tool.name
+                );
+            }
+        }
+    }
+
+    /// Drift guard + contract pins (§3.1): every id-bearing tool's
+    /// description starts with its summary, states the §1.2 id format,
+    /// and states the tool's real discovery path; the 4 non-id tools
+    /// keep description == summary verbatim (scope discipline).
+    /// lore_query is covered by its own pin below.
+    #[test]
+    fn descriptions_state_format_and_discovery() {
+        let tools = fetch_tools();
+        // (tool, pinned discovery substring from the §3.2 literals)
+        let expectations: &[(&str, &str)] = &[
+            ("event_schedule_inspect", "the way to discover event ids"),
+            ("tracker_read", "rule_fetch_applicable"),
+            ("char_query", "omit it to list"),
+            ("edge_query", "no root: list/filter mode"),
+            ("org_query", "omit it to list"),
+            ("inventory_query", "exactly one of owner_id or scope_ref"),
+            ("arc_query", "omit it for list mode"),
+            ("thread_query", "omit it for list mode"),
+            ("belief_query", "omit id for list mode"),
+            (
+                "rep_query",
+                "one of 'id', 'holder', or 'faction' is required",
+            ),
+        ];
+        for (tool_name, discovery) in expectations {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == *tool_name)
+                .unwrap_or_else(|| panic!("catalog missing tool {tool_name}"));
+            assert!(
+                tool.description.starts_with(tool.summary),
+                "{tool_name}: description must start with the summary"
+            );
+            assert!(
+                tool.description.contains("§1.2 id"),
+                "{tool_name}: description must state the §1.2 id format"
+            );
+            assert!(
+                tool.description.contains(discovery),
+                "{tool_name}: description must state the discovery path ({discovery})"
+            );
+        }
+        for tool_name in [
+            "calendar_read_date",
+            "event_list_for_day",
+            "event_history_query",
+            "rule_fetch_applicable",
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == tool_name)
+                .unwrap_or_else(|| panic!("catalog missing tool {tool_name}"));
+            assert_eq!(
+                tool.description, tool.summary,
+                "{tool_name}: non-id tools keep description == summary"
+            );
+        }
+    }
+
+    /// lore_query's honest availability note (§6.2): pins the note
+    /// against LORE_QUERY_NOT_IMPLEMENTED drift at the surface level
+    /// (the mcp-lore bin quotes the same error text).
+    #[test]
+    fn lore_query_description_states_the_deferral() {
+        let tool = fetch_tools()
+            .into_iter()
+            .find(|t| t.name == "lore_query")
+            .expect("catalog missing lore_query");
+        assert!(tool.description.contains("NOT YET IMPLEMENTED"));
+        assert!(
+            tool.description.contains(
+                "MCP query lore_query failed: not implemented until the §1.6 \
+                 visibility/audience wiring lands (name-only catalog entry)"
+            ),
+            "lore_query: description must quote the guaranteed error text"
+        );
+    }
+
+    /// Data-level twin of the e2e wire assertion: every input_schema
+    /// is a JSON object of type "object".
+    #[test]
+    fn every_input_schema_is_an_object() {
+        for tool in fetch_tools() {
+            assert!(
+                tool.input_schema.is_object(),
+                "{}: input_schema must be a JSON object",
+                tool.name
+            );
+            assert_eq!(
+                tool.input_schema["type"],
+                serde_json::json!("object"),
+                "{}: input_schema type must be \"object\"",
+                tool.name
+            );
+        }
     }
 }
