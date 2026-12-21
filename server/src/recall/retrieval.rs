@@ -3,7 +3,7 @@
 //! scopes ∪ salient anchors), scene bias, and the deterministic
 //! total-order rank. PURE cores + thin stage adapter (A2).
 
-use crate::chronicle::{ChronicleRecord, RecordFilter, query as chronicle_query};
+use crate::chronicle::{ChronicleRecord, RecordFilter, query as chronicle_query, record_id};
 use crate::flow::{Effect, FlowError};
 use crate::memory::{
     UnitKind, cosine_similarity, get_embedding, get_salience, list_salience_at_least,
@@ -127,13 +127,6 @@ fn unit_provenance(
     }
 }
 
-/// Chronicle record id (OQ-1 grammar `{pass_id}#{step_seq}`;
-/// record.rs:16-18 — the module-private `record_id` mirrored here so
-/// hot-window rows can ride provenance).
-fn record_ref_id(record: &ChronicleRecord) -> String {
-    format!("{}#{}", record.pass_id, record.step_seq)
-}
-
 /// Stored salience score (no row yet ⇒ neutral 0.0) — fixed-knowledge
 /// and state buckets score on the stored derived value (never fuzzy).
 fn stored_score(ctx: &RecallContext<'_>, reference: &UnitRef) -> Result<f64, RecallError> {
@@ -229,7 +222,10 @@ pub fn retrieval_stage<'a>(
         let rows = chronicle_query(ctx.store, &hot_window_filter(ctx.day, Some(&scope)), None)
             .map_err(fail)?;
         for row in rows {
-            if !hot.iter().any(|h| record_ref_id(h) == record_ref_id(&row)) {
+            if !hot
+                .iter()
+                .any(|h| record_id(&h.pass_id, h.step_seq) == record_id(&row.pass_id, row.step_seq))
+            {
                 hot.push(row);
             }
         }
@@ -250,7 +246,7 @@ pub fn retrieval_stage<'a>(
         }
         for record in &hot {
             if record.scope == scope {
-                let id = record_ref_id(record);
+                let id = record_id(&record.pass_id, record.step_seq);
                 if !item.provenance.contains(&id) {
                     item.provenance.push(id);
                 }

@@ -215,10 +215,11 @@ fn primitive_inventory_is_pinned() {
 
 #[test]
 fn ddl_source_const_count_is_pinned() {
-    // 46 primitives + 21 group consts + FULL_DDL + APPLICATION_ORDER.
+    // 46 primitives + 21 group consts + FULL_DDL + APPLICATION_ORDER +
+    // CHRONICLE_COLUMNS (the single-source column list, 0016-T3).
     let count = DDL_SOURCE.matches("pub const ").count();
     assert_eq!(
-        count, 69,
+        count, 70,
         "ddl.rs `pub const` count changed — account for the new const in the inventory pins"
     );
 }

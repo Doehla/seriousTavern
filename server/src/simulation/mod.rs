@@ -146,3 +146,11 @@ impl fmt::Display for SimulationError {
 }
 
 impl std::error::Error for SimulationError {}
+
+/// Wrap a named store-level refusal (the protected.rs convention —
+/// every message names the offending raw value verbatim). The ONE
+/// definition (0016-T4): the validation gate and the anchoring resolver
+/// previously carried byte-identical private copies.
+pub(crate) fn named_refusal(message: String) -> SimulationError {
+    SimulationError::Store(StoreError::Sql(message))
+}

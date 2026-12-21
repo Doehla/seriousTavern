@@ -80,7 +80,7 @@ use serde::{Deserialize, Serialize};
 use crate::calendar::Date;
 use crate::characters::get_character;
 use crate::chronicle::{
-    ChronicleError, ChronicleRecord, Provenance, Visibility, append, provenance_to_text,
+    ChronicleError, ChronicleRecord, Provenance, Visibility, append, provenance_to_text, record_id,
 };
 use crate::edges::get_edge;
 use crate::ids::EntityId;
@@ -1666,7 +1666,7 @@ pub fn apply_schedule_adjustment(
         validate_proposal(store, &request.proposal).map_err(ScheduleApplyError::Validation)?;
     }
 
-    let row_id = format!("{}#{}", request.pass_id, request.step_seq);
+    let row_id = record_id(&request.pass_id, request.step_seq);
     store.begin().map_err(ScheduleApplyError::Store)?;
 
     // Run the unit; ANY failure rolls the whole thing back (best-effort
@@ -1865,7 +1865,7 @@ pub fn apply_routed_items(
     }
 
     // 3. ONE transaction: the apply row + the durable commit.
-    let row_id = format!("{}#{}", request.pass_id, request.step_seq);
+    let row_id = record_id(&request.pass_id, request.step_seq);
     // Replay guard (0010-T13): the tick path re-runs a COMMITTED pass
     // (replay without rewind — the bookkeeping "rows replace byte-identically"
     // determinism contract). If the disposition row is already present, the

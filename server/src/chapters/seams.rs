@@ -29,7 +29,7 @@
 
 use crate::arcs::ArcStatus;
 use crate::calendar::{CalendarStructure, Ymd};
-use crate::chronicle::ChronicleRecord;
+use crate::chronicle::{ChronicleRecord, record_id};
 use crate::ids::EntityId;
 use crate::threads::ThreadStatus;
 
@@ -129,7 +129,7 @@ pub struct SeamCandidate {
     pub entities: Vec<EntityId>,
     /// The chronicle record ids proving the seam, in `{pass_id}#
     /// {step_seq}` form (the OQ-1 derived id scheme;
-    /// [`record_id_of`]). Sorted by recall order `(day, pass_id,
+    /// [`crate::chronicle::record_id`]). Sorted by recall order `(day, pass_id,
     /// step_seq)` (canonical; matches chapter_range recall).
     pub record_ids: Vec<String>,
     /// The absolute day numbers proving the seam: the status-event
@@ -140,13 +140,6 @@ pub struct SeamCandidate {
 }
 
 // --- pure helpers ------------------------------------------------------
-
-/// The chronicle record id (`{pass_id}#{step_seq}` — the OQ-1 derived
-/// id scheme; `chronicle::record::record_id` is module-private, so
-/// detection re-derives the same string for evidence).
-fn record_id_of(record: &ChronicleRecord) -> String {
-    format!("{}#{}", record.pass_id, record.step_seq)
-}
 
 /// One payload string field (the mutator payload shapes are flat JSON
 /// objects: `{arc_id|thread_id, from, to}`). Absent/malformed fields
@@ -220,7 +213,10 @@ pub fn arc_resolution(
         candidates.push(SeamCandidate {
             trigger: SeamTrigger::ArcResolved,
             entities: vec![arc.arc_id.clone()],
-            record_ids: matched.iter().map(|r| record_id_of(r)).collect(),
+            record_ids: matched
+                .iter()
+                .map(|r| record_id(&r.pass_id, r.step_seq))
+                .collect(),
             days: matched.iter().map(|r| r.day).collect(),
         });
     }
@@ -288,7 +284,10 @@ pub fn thread_clusters(
     canonicalize(vec![SeamCandidate {
         trigger: SeamTrigger::ThreadCluster,
         entities,
-        record_ids: evidence.iter().map(|(r, _)| record_id_of(r)).collect(),
+        record_ids: evidence
+            .iter()
+            .map(|(r, _)| record_id(&r.pass_id, r.step_seq))
+            .collect(),
         days: evidence.iter().map(|(r, _)| r.day).collect(),
     }])
 }

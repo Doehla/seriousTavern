@@ -45,7 +45,7 @@ use crate::calendar::{Date, advance_day, get_current_day};
 use crate::campaign::sha256_hex;
 use crate::characters::list_characters;
 use crate::chronicle::{
-    ChronicleRecord, Provenance, RecordFilter, Visibility, append_effect, query,
+    ChronicleRecord, Provenance, RecordFilter, Visibility, append_effect, query, record_id,
 };
 use crate::compaction::{CompactionContext, promote_turn_summary, summary_id_for};
 use crate::flow::{Effect, FlowError, Journal, ModelCallEffect, Outcome, Pass, Stage, run};
@@ -970,9 +970,7 @@ pub async fn run_day_tick(
                 record_ids: Vec::new(),
             });
         entry.net_segments += increment.segments;
-        entry
-            .record_ids
-            .push(format!("{}#{}", row.pass_id, row.step_seq));
+        entry.record_ids.push(record_id(&row.pass_id, row.step_seq));
     }
     let window_increments: Vec<WindowIncrement> = window_map.into_values().collect();
     // Chronicle keys referenced by open threads' objective conditions —

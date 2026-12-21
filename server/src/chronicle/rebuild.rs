@@ -98,9 +98,9 @@ pub fn rebuild(
     let mut seen: HashSet<String> = HashSet::new();
     for record in &events {
         validate(record)?;
-        if !seen.insert(record_id(record)) {
+        if !seen.insert(record_id(&record.pass_id, record.step_seq)) {
             return Err(ChronicleError::DuplicateId {
-                id: record_id(record),
+                id: record_id(&record.pass_id, record.step_seq),
             });
         }
     }

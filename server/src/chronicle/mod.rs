@@ -49,4 +49,4 @@ pub use filter::RecordFilter;
 pub use provenance::{Provenance, provenance_to_text};
 pub use query::{history, query};
 pub use rebuild::{RebuildReport, divergent_range, rebuild};
-pub use record::ChronicleRecord;
+pub use record::{ChronicleRecord, record_id};

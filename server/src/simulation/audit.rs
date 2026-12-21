@@ -7,7 +7,7 @@
 //! # Contract (F6(a): read-only drill, zero schema change)
 //!
 //! [`resolve_audit`] takes a chronicle row id (the `{pass_id}#{step_seq}`
-//! grammar — the record_ref_id mirror, recall/retrieval.rs) and resolves:
+//! grammar — the `record_id` derivation, chronicle/record.rs) and resolves:
 //!
 //! * legs 0/1 — the row itself, reporting its stored (pass_id, step_seq),
 //!   day, rtype, and provenance verbatim (the row IS the delta's

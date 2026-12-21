@@ -47,15 +47,9 @@ use crate::beliefs::BeliefSubject;
 use crate::characters::list_characters;
 use crate::chronicle::{RecordFilter, query};
 use crate::ids::EntityId;
-use crate::simulation::SimulationError;
-use crate::store::{Store, StoreError};
+use crate::simulation::{SimulationError, named_refusal};
+use crate::store::Store;
 use doltlite::Value;
-
-/// Wrap a named store-level refusal (the protected.rs convention —
-/// every variant names the offending raw value verbatim).
-fn named(message: String) -> SimulationError {
-    SimulationError::Store(StoreError::Sql(message))
-}
 
 /// The anchored-entity set for `day` — the `LodInputs.anchored` input
 /// (lod.rs:156-159) and the validation gate's anchored set (P5: ONE
@@ -82,10 +76,10 @@ pub fn anchored_entities(
     for row in rows {
         for column in [0usize, 1] {
             let raw = row.get(column).and_then(|v| v.as_str()).ok_or_else(|| {
-                named("anchoring: edge row is missing an endpoint cell".to_string())
+                named_refusal("anchoring: edge row is missing an endpoint cell".to_string())
             })?;
             let id = EntityId::parse(raw).map_err(|e| {
-                named(format!(
+                named_refusal(format!(
                     "anchoring: edge endpoint `{raw}` is not a valid id: {e}"
                 ))
             })?;
@@ -97,7 +91,8 @@ pub fn anchored_entities(
 
     // Source 2: Active-arc co-participants (the pc_attended_events
     // §2c binding at entity level; list_arcs is DAL-deterministic).
-    let arcs = list_arcs(store, None).map_err(|e| named(format!("anchoring arc pre-read: {e}")))?;
+    let arcs = list_arcs(store, None)
+        .map_err(|e| named_refusal(format!("anchoring arc pre-read: {e}")))?;
     for arc in arcs {
         if arc.status != ArcStatus::Active || !arc.participants.contains(pc) {
             continue;
@@ -120,15 +115,16 @@ pub fn anchored_entities(
         .map_err(SimulationError::Store)?;
     for row in rows {
         let raw = row.get(1).and_then(|v| v.as_str()).ok_or_else(|| {
-            named("anchoring: belief row is missing its subject cell".to_string())
+            named_refusal("anchoring: belief row is missing its subject cell".to_string())
         })?;
         let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
-            named(format!(
+            named_refusal(format!(
                 "anchoring: belief subject `{raw}` is not JSON: {e}"
             ))
         })?;
-        let subject = BeliefSubject::from_json(&value)
-            .map_err(|e| named(format!("anchoring: belief subject `{raw}` refused: {e}")))?;
+        let subject = BeliefSubject::from_json(&value).map_err(|e| {
+            named_refusal(format!("anchoring: belief subject `{raw}` refused: {e}"))
+        })?;
         match subject {
             BeliefSubject::Char(id) | BeliefSubject::Org(id) if &id != pc => {
                 anchored.insert(id);
@@ -153,11 +149,11 @@ pub fn anchored_entities(
         },
         None,
     )
-    .map_err(|e| named(format!("anchoring tracker pre-read: {e}")))?;
+    .map_err(|e| named_refusal(format!("anchoring tracker pre-read: {e}")))?;
     if !records.is_empty() {
         let mut labels: BTreeMap<String, EntityId> = BTreeMap::new();
         let characters = list_characters(store, None, None)
-            .map_err(|e| named(format!("anchoring character pre-read: {e}")))?;
+            .map_err(|e| named_refusal(format!("anchoring character pre-read: {e}")))?;
         for record in characters {
             labels.entry(record.label).or_insert(record.id);
         }

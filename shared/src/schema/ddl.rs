@@ -563,6 +563,15 @@ pub const BOOTSTRAP_DDL: &str = concat!(
     ";\n",
 );
 
+/// The chronicle column list — the ONE source of the column order
+/// (0016-T3, beside `BOOTSTRAP_DDL` which embeds [`CHRONICLE_TABLE`]).
+/// Server column lists (the pipeline upsert's positional bind list, the
+/// chronicle SELECT list) reference this const instead of carrying
+/// literals; the `schema_fidelity` pin asserts the order here matches
+/// the DDL, so a reordering on either side fails the gate.
+pub const CHRONICLE_COLUMNS: &str =
+    "id, pass_id, step_seq, day, scope, type, payload, visibility, provenance";
+
 /// T4 convergence index (OQ-2): the `(day, scope, type)` recall access
 /// pattern. Also part of `BOOTSTRAP_DDL`; the server's
 /// `Store::ensure_chronicle_index` re-runs it idempotently on every

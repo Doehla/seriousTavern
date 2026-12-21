@@ -34,7 +34,7 @@ pub fn append_effect(record: &ChronicleRecord) -> Result<Effect, ChronicleError>
 /// error; the pre-check is race-free under the single-writer store contract.
 pub fn append(store: &Store, record: &ChronicleRecord) -> Result<(), ChronicleError> {
     validate(record)?;
-    let id = record_id(record);
+    let id = record_id(&record.pass_id, record.step_seq);
     let existing = store.query(
         "SELECT id FROM chronicle WHERE id = ?",
         &[Value::Text(id.clone())],

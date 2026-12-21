@@ -79,24 +79,7 @@ impl Store {
                 &[],
             )
             .map_err(|e| StoreError::Sql(e.message))?;
-        store.ensure_chronicle_index()?;
-        store.ensure_scope_tables()?;
-        store.ensure_lore_tables()?;
-        crate::rules::ensure_tables(&store)?;
-        crate::store::event::ensure_event_tables(&store)?;
-        crate::calendar::ensure_tables(&store)?;
-        crate::characters::ensure_tables(&store)?;
-        crate::edges::ensure_tables(&store)?;
-        crate::orgs::ensure_tables(&store)?;
-        crate::items::ensure_tables(&store)?;
-        crate::arcs::ensure_tables(&store)?;
-        crate::threads::ensure_tables(&store)?;
-        crate::beliefs::ensure_tables(&store)?;
-        crate::reputation::ensure_tables(&store)?;
-        crate::prompt_config::ensure_tables(&store)?;
-        crate::memory::ensure_tables(&store)?;
-        crate::simulation::ensure_disposition_tables(&store)?;
-        crate::chapters::ensure_tables(&store)?;
+        store.ensure_all()?;
         Ok(store)
     }
 
@@ -116,25 +99,36 @@ impl Store {
         if found > crate::migrations::SUPPORTED_SCHEMA_VERSION {
             return Err(StoreError::SchemaTooNew { found });
         }
-        store.ensure_chronicle_index()?;
-        store.ensure_scope_tables()?;
-        store.ensure_lore_tables()?;
-        crate::rules::ensure_tables(&store)?;
-        crate::store::event::ensure_event_tables(&store)?;
-        crate::calendar::ensure_tables(&store)?;
-        crate::characters::ensure_tables(&store)?;
-        crate::edges::ensure_tables(&store)?;
-        crate::orgs::ensure_tables(&store)?;
-        crate::items::ensure_tables(&store)?;
-        crate::arcs::ensure_tables(&store)?;
-        crate::threads::ensure_tables(&store)?;
-        crate::beliefs::ensure_tables(&store)?;
-        crate::reputation::ensure_tables(&store)?;
-        crate::prompt_config::ensure_tables(&store)?;
-        crate::memory::ensure_tables(&store)?;
-        crate::simulation::ensure_disposition_tables(&store)?;
-        crate::chapters::ensure_tables(&store)?;
+        store.ensure_all()?;
         Ok(store)
+    }
+
+    /// The single ensure-registration path (0016-T1): every `ensure_*`
+    /// DDL convergence step runs exactly here — [`Store::create`] and
+    /// [`Store::open`] both call it; the block previously lived verbatim
+    /// in both constructors. Idempotent per step (`IF NOT EXISTS`), so
+    /// re-running on every create/open converges stores made before a
+    /// table/index existed without a migration framework.
+    fn ensure_all(&self) -> Result<(), StoreError> {
+        self.ensure_chronicle_index()?;
+        self.ensure_scope_tables()?;
+        self.ensure_lore_tables()?;
+        crate::rules::ensure_tables(self)?;
+        crate::store::event::ensure_event_tables(self)?;
+        crate::calendar::ensure_tables(self)?;
+        crate::characters::ensure_tables(self)?;
+        crate::edges::ensure_tables(self)?;
+        crate::orgs::ensure_tables(self)?;
+        crate::items::ensure_tables(self)?;
+        crate::arcs::ensure_tables(self)?;
+        crate::threads::ensure_tables(self)?;
+        crate::beliefs::ensure_tables(self)?;
+        crate::reputation::ensure_tables(self)?;
+        crate::prompt_config::ensure_tables(self)?;
+        crate::memory::ensure_tables(self)?;
+        crate::simulation::ensure_disposition_tables(self)?;
+        crate::chapters::ensure_tables(self)?;
+        Ok(())
     }
 
     /// Idempotent convergence step (OQ-2 ruling B): ensure the chronicle
@@ -441,40 +435,49 @@ impl Store {
         Ok(())
     }
 
-    /// Create a user save tag (`save.tag.<slug>`) pointing at `at` (must be
-    /// the current HEAD — see [`Store::guard_head`]).
-    pub fn create_tag(&self, slug: &str, at: &RefHandle) -> Result<RefHandle, StoreError> {
-        let name = RefName::parse(&format!("save.tag.{slug}"))?;
+    /// Create a registry ref of `kind` (`save.tag.<slug>` /
+    /// `save.branch.<slug>`) pointing at `at` (must be the current HEAD —
+    /// see [`Store::guard_head`]). The shared body behind
+    /// [`Store::create_tag`] / [`Store::create_branch`] (0016-T4): the
+    /// two differ only in kind — the ref prefix follows the kind's
+    /// registry string, and the native primitive is `dolt_branch` for
+    /// branches, `dolt_tag` otherwise (§3 mapping table: checkpoint/tag
+    /// are immutable native tags, branch is a movable native branch).
+    fn create_ref(
+        &self,
+        kind: RefKind,
+        slug: &str,
+        at: &RefHandle,
+    ) -> Result<RefHandle, StoreError> {
+        let name = RefName::parse(&format!("save.{}.{}", kind.as_str(), slug))?;
+        let native = match kind {
+            RefKind::Branch => "dolt_branch",
+            RefKind::Tag | RefKind::Checkpoint => "dolt_tag",
+        };
         self.guard_head(at)?;
         self.conn
-            .execute(&format!("SELECT dolt_tag('{}')", name.as_str()), &[])
+            .execute(&format!("SELECT {}('{}')", native, name.as_str()), &[])
             .map(|_| ())
             .map_err(|e| StoreError::Sql(e.message))?;
-        self.insert_ref_row(&name, RefKind::Tag, slug, None, &at.commit_hash)?;
+        self.insert_ref_row(&name, kind, slug, None, &at.commit_hash)?;
         Ok(RefHandle {
             name,
-            kind: RefKind::Tag,
+            kind,
             slug: slug.to_string(),
             commit_hash: at.commit_hash.clone(),
         })
     }
 
+    /// Create a user save tag (`save.tag.<slug>`) pointing at `at` (must be
+    /// the current HEAD — see [`Store::guard_head`]).
+    pub fn create_tag(&self, slug: &str, at: &RefHandle) -> Result<RefHandle, StoreError> {
+        self.create_ref(RefKind::Tag, slug, at)
+    }
+
     /// Create a what-if fork branch (`save.branch.<slug>`) at `at` (must be
     /// the current HEAD). Branches are movable (§3: `dolt_branch -f` later).
     pub fn create_branch(&self, slug: &str, at: &RefHandle) -> Result<RefHandle, StoreError> {
-        let name = RefName::parse(&format!("save.branch.{slug}"))?;
-        self.guard_head(at)?;
-        self.conn
-            .execute(&format!("SELECT dolt_branch('{}')", name.as_str()), &[])
-            .map(|_| ())
-            .map_err(|e| StoreError::Sql(e.message))?;
-        self.insert_ref_row(&name, RefKind::Branch, slug, None, &at.commit_hash)?;
-        Ok(RefHandle {
-            name,
-            kind: RefKind::Branch,
-            slug: slug.to_string(),
-            commit_hash: at.commit_hash.clone(),
-        })
+        self.create_ref(RefKind::Branch, slug, at)
     }
 
     /// Create a story branch at the current HEAD and switch to it

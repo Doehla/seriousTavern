@@ -35,8 +35,13 @@ pub struct ChronicleRecord {
 /// Canonical record id (OQ-1): `{pass_id}#{step_seq}`. `#` is safe because
 /// pass ids are validated upstream and the separator cannot appear in a
 /// validated id; the PK enforces `(pass_id, step_seq)` pair uniqueness.
-pub(super) fn record_id(record: &ChronicleRecord) -> String {
-    format!("{}#{}", record.pass_id, record.step_seq)
+///
+/// The ONE derivation (0016-T4): record/append/rebuild derive over
+/// [`ChronicleRecord`] fields, and the simulation row-id sites derive
+/// over raw addressing pairs — all through this fn (the step segment is
+/// generic over `Display` so usize and i64 holders format identically).
+pub fn record_id(pass_id: &str, step_seq: impl std::fmt::Display) -> String {
+    format!("{}#{}", pass_id, step_seq)
 }
 
 /// §1.2 word-segment grammar (`^[a-z][a-z0-9_]*$`) — mirrors the store's
@@ -113,7 +118,7 @@ pub(super) fn validate(record: &ChronicleRecord) -> Result<(), ChronicleError> {
 /// Column order matches the `chronicle` DDL; `id` is the derived OQ-1 key.
 pub(super) fn record_row(record: &ChronicleRecord) -> serde_json::Value {
     serde_json::json!({
-        "id": record_id(record),
+        "id": record_id(&record.pass_id, record.step_seq),
         "pass_id": record.pass_id,
         "step_seq": record.step_seq,
         "day": record.day,
@@ -127,9 +132,9 @@ pub(super) fn record_row(record: &ChronicleRecord) -> serde_json::Value {
 }
 
 /// SELECT column order for every chronicle read (fixed; the row mapper
-/// below depends on it).
-pub(super) const SELECT_COLUMNS: &str =
-    "id, pass_id, step_seq, day, scope, type, payload, visibility, provenance";
+/// below depends on it) — the single source is the shared schema
+/// module's `CHRONICLE_COLUMNS` (beside `BOOTSTRAP_DDL`, 0016-T3).
+pub(super) const SELECT_COLUMNS: &str = serious_tavern_shared::schema::CHRONICLE_COLUMNS;
 
 /// Map one SELECT row (in [`SELECT_COLUMNS`] order) back into a record.
 /// Unknown visibility/provenance TEXT is a strict error (OQ-6); the payload

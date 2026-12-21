@@ -113,3 +113,33 @@ fn bootstrapped_store_creates_exactly_the_shared_schema() {
          (DDL hardcoded outside the shared module?)"
     );
 }
+
+/// 0016-T3 pin: the single-source chronicle column list must carry the
+/// DDL's columns IN THE DDL'S ORDER — reordering either side fails here.
+/// The server consumers (`pipeline/wiring.rs` CHRONICLE_COLUMNS,
+/// `chronicle/record.rs` SELECT_COLUMNS) alias the same const, so this
+/// pin covers the whole chain; the column name is the first whitespace
+/// token of each DDL column line (no defaults/generated columns exist in
+/// this schema — a structural drift would surface here or in the
+/// statement-set test above).
+#[test]
+fn chronicle_column_list_matches_ddl_order() {
+    let ddl = serious_tavern_shared::schema::CHRONICLE_TABLE;
+    let open = ddl.find('(').expect("chronicle DDL opens a column list") + 1;
+    let close = ddl.rfind(')').expect("chronicle DDL closes");
+    let ddl_columns: Vec<&str> = ddl[open..close]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_whitespace().next().expect("named column"))
+        .collect();
+    let const_columns: Vec<&str> = serious_tavern_shared::schema::CHRONICLE_COLUMNS
+        .split(',')
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        ddl_columns, const_columns,
+        "chronicle column list drifted from the DDL order \
+         (CHRONICLE_COLUMNS must match CHRONICLE_TABLE column-for-column)"
+    );
+}

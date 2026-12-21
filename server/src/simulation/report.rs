@@ -25,7 +25,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::beliefs::{Belief, BeliefSubject};
-use crate::chronicle::{Provenance, Visibility};
+use crate::chronicle::{Provenance, Visibility, record_id};
 
 // --- digest vocabulary (0010-T13) -----------------------------------------------
 
@@ -94,7 +94,7 @@ pub fn build_awareness_digest(
         //     the chronicle-subject fallback is the no-evidence trace.
         let (trace_ref, provenance) = match last_evidence(belief) {
             Some(link) => (
-                format!("{}#{}", link.pass_id, link.step_seq),
+                record_id(&link.pass_id, link.step_seq),
                 strongest_provenance(belief),
             ),
             None => match &belief.subject {

@@ -204,10 +204,10 @@ async fn invoke_bounded_general(
 
 // --- pipeline commit executor (D3/OQ-1 ruling: chronicle upsert) -----------
 
-/// The chronicle DDL column order (store/db.rs BOOTSTRAP_DDL); the upsert
-/// binds positionally against it.
-const CHRONICLE_COLUMNS: &str =
-    "id, pass_id, step_seq, day, scope, type, payload, visibility, provenance";
+/// The chronicle DDL column order — the single source is the shared
+/// schema module's `CHRONICLE_COLUMNS` (beside `BOOTSTRAP_DDL`, 0016-T3);
+/// the upsert binds positionally against it.
+const CHRONICLE_COLUMNS: &str = serious_tavern_shared::schema::CHRONICLE_COLUMNS;
 
 /// Pipeline-aware [`EffectExecutor`] (D3/OQ-1 ruling, A1): chronicle rows
 /// committed on the PIPELINE-EXECUTOR path use `INSERT OR REPLACE` keyed

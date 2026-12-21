@@ -48,17 +48,11 @@ use crate::chronicle::{ChronicleRecord, Provenance, Visibility, append_effect};
 use crate::flow::{Effect, EffectExecutor, FlowError};
 use crate::ids::EntityId;
 use crate::pipeline::PipelineCommitExecutor;
-use crate::simulation::SimulationError;
+use crate::simulation::{SimulationError, named_refusal};
 use crate::store::Store;
 use doltlite::Value;
 use serde::Serialize;
 use serde_json::json;
-
-/// Wrap a named validation refusal (the protected.rs convention —
-/// every message names the offending raw value verbatim).
-fn named(message: String) -> SimulationError {
-    SimulationError::Store(crate::store::StoreError::Sql(message))
-}
 
 /// The observed-side vocabulary (F1c). `death`/`incident` are terminal
 /// observations; `ownership`/`location` require a `value` EntityId.
@@ -99,35 +93,35 @@ fn parse_fact(
 ) -> Result<AnchoringFact, SimulationError> {
     let obj = raw
         .as_object()
-        .ok_or_else(|| named(format!("{context}: fact is not an object: {raw}")))?;
+        .ok_or_else(|| named_refusal(format!("{context}: fact is not an object: {raw}")))?;
     let entity_raw = obj
         .get("entity")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| named(format!("{context}: fact is missing `entity`: {raw}")))?;
+        .ok_or_else(|| named_refusal(format!("{context}: fact is missing `entity`: {raw}")))?;
     let entity = EntityId::parse(entity_raw).map_err(|e| {
-        named(format!(
+        named_refusal(format!(
             "{context}: fact entity `{entity_raw}` is not a valid id: {e}"
         ))
     })?;
     let kind = obj
         .get("kind")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| named(format!("{context}: fact is missing `kind`: {raw}")))?;
+        .ok_or_else(|| named_refusal(format!("{context}: fact is missing `kind`: {raw}")))?;
     let value = match obj.get("value") {
         None => None,
         Some(v) => {
-            let value_raw = v
-                .as_str()
-                .ok_or_else(|| named(format!("{context}: fact `value` is not a string: {raw}")))?;
+            let value_raw = v.as_str().ok_or_else(|| {
+                named_refusal(format!("{context}: fact `value` is not a string: {raw}"))
+            })?;
             Some(EntityId::parse(value_raw).map_err(|e| {
-                named(format!(
+                named_refusal(format!(
                     "{context}: fact `value` `{value_raw}` is not a valid id: {e}"
                 ))
             })?)
         }
     };
     if value_required(kind, observed) && value.is_none() {
-        return Err(named(format!(
+        return Err(named_refusal(format!(
             "{context}: fact kind `{kind}` requires a `value` EntityId: {raw}"
         )));
     }
@@ -151,7 +145,7 @@ fn parse_facts(
     };
     let arr = arr
         .as_array()
-        .ok_or_else(|| named(format!("{context}: `{key}` is not an array: {arr}")))?;
+        .ok_or_else(|| named_refusal(format!("{context}: `{key}` is not an array: {arr}")))?;
     arr.iter()
         .enumerate()
         .map(|(i, v)| parse_fact(v, &format!("{context}: `{key}`[{i}]"), observed))
