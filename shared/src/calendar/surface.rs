@@ -82,9 +82,12 @@ fn weekday_name(structure: &CalendarStructure, date: Date) -> Result<&str, Calen
 
 /// Data-only calendar surface bound to a declared
 /// [`CalendarStructure`] (§3.4: "declared as data, not hard-coded").
-/// The server's `DeclaredCalendar` wrapper — the runtime-binding seam:
-/// the manifest-chosen calendar module resolves to a stored declaration,
-/// and this wrapper makes it a surface consumers can call.
+/// The runtime-binding seam: the manifest-chosen calendar module
+/// resolves to a stored declaration, and this wrapper makes it a
+/// surface consumers can call. Shared-owned since 0015-T0b; the server
+/// keeps a separate same-named wrapper (server/src/calendar/surface.rs)
+/// that implements the `CalendarSurface` trait over the shared structure
+/// type — import with care.
 #[derive(Debug, Clone)]
 pub struct DeclaredCalendar {
     structure: CalendarStructure,
