@@ -65,10 +65,11 @@ for a single role.
 ## Repository layout
 
 ```text
-Cargo.toml            workspace manifest (members: server + mcp/*); single root Cargo.lock
+Cargo.toml            workspace manifest (members: server + shared + mcp/*); single root Cargo.lock
 Cargo.lock            single workspace lockfile (replaces server/Cargo.lock)
 server/               Rust backend crate (axum; create_app factory in src/lib.rs)
 server/tests/         backend integration tests (cargo test)
+shared/               shared library crate (serious-tavern-shared): §1.2 id grammar, schema DDL
 mcp/common/           shared MCP library crate (query impls, tool catalogs, McpError)
 mcp/<domain>/         one standalone stdio MCP server crate per game domain
 client/               Vite + TypeScript frontend (built to client/dist)
@@ -97,7 +98,7 @@ Detailed conventions live in the living docs — follow them:
   `cargo test --workspace`. Endpoint tests drive `create_app()` directly
   via tower's `oneshot` — no separate process needed. The MCP query
   tests live in `mcp/common/tests/` with self-contained seeding (a
-  shared support module with a DDL mirror of the server schema;
+  shared support module seeding through the single-source shared schema;
   `mcp/` never depends on the server crate). Each `mcp/<domain>` crate
   carries a stdio e2e test that spawns the real binary via
   `CARGO_BIN_EXE`.

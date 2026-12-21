@@ -21,8 +21,9 @@ conventions change. For the development process, see [workflow.md](workflow.md).
 
 - The repo is a Cargo workspace: root `Cargo.toml` + a single root
   `Cargo.lock` (no per-crate lockfiles). Members: `server/` (the backend,
-  package `serious-tavern`) plus `mcp/common` and one `mcp/<domain>/`
-  crate per game domain. Cargo commands run from the repo root
+  package `serious-tavern`), `shared/` (package `serious-tavern-shared`),
+  plus `mcp/common` and one `mcp/<domain>/` crate per game domain. Cargo
+  commands run from the repo root
   (`--workspace` for the gates, `cargo run -p serious-tavern` for the dev
   server); build output lives in the repo-root `target/`.
 - Exact-pin policy: `doltlite` stays exact-pinned (`=0.51.19`) — the pin
@@ -36,8 +37,9 @@ conventions change. For the development process, see [workflow.md](workflow.md).
   never open the store read-write and never run DDL — the harness is the
   single writer; mutations route through the §9 pipeline.
 - The `mcp/` crates are fully self-contained: none depends on the server
-  crate (`mcp/common` deps: doltlite, serde, serde_json; rmcp only in the
-  per-domain server crates). The harness never hosts them — external MCP
+  crate (`mcp/common` deps: doltlite, serde, serde_json,
+  serious-tavern-shared; rmcp only in the per-domain server crates). The
+  harness never hosts them — external MCP
   clients launch the binaries directly (`mcp-<domain> --store <path>`);
   each server dies with its client, not with the harness.
 
@@ -121,10 +123,11 @@ Use the standard Cargo layout, each slot for its purpose:
   network, no wall-clock dependence (tests must be deterministic). Anything
   observable through the API gets an integration test. The MCP query
   tests live in `mcp/common/tests/` with self-contained seeding — a shared
-  support module (hand-rolled TempStore + a DDL mirror of the server
-  schema + raw-SQL fixture helpers); `mcp/` never depends on the server
-  crate. Schema-drift obligation: server schema changes must update the
-  mirror.
+  support module (hand-rolled TempStore + raw-SQL fixture helpers) that
+  seeds through the single-source `serious_tavern_shared::schema::FULL_DDL`;
+  `mcp/` never depends on the server crate. Schema-drift obligation: the
+  server schema is single-sourced in `shared/src/schema/`; the 3-layer
+  fidelity pins (task 0015-T0c) catch any drift — see architecture.md.
 - **MCP stdio e2e tests** — each `mcp/<domain>` crate spawns its real
   binary (`CARGO_BIN_EXE_<name>`), runs `initialize`, lists tools, and
   completes at least one round-trip query; deterministic like the rest.

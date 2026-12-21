@@ -702,7 +702,9 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   store file is shared through a read-only view (the harness stays the
   single writer); there is no harness-hosted MCP registry, no
   mcp-servers.toml, no child-process hosting. Drift obligation: schema
-  changes must update the DDL mirror in `mcp/common/tests/`. The repo's
+  changes must update the DDL mirror in `mcp/common/tests/` (since
+  superseded by task 0015: single-source `shared/src/schema/` + fidelity
+  pins). The repo's
   only gated live-LLM suite (the MCP × LLM suite, `ST_LLM_TEST_BASE_URL`)
   is removed with the seam; task 0013 (planning) re-builds a
   story-driven live-LLM tier, re-planned after the separation. The
@@ -721,9 +723,58 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   e2e reference shape) over a hand-rolled JSON-RPC stdio client — the
   minimal-deps rule (rmcp client features were removed by 0014 and stay
   removed). Zero product-code and zero dependency changes for the tier.
+- **2026-12-21 — Shared workspace crate single-sources ids, schema, and
+  shared domain modules** (task 0015). A new root `shared/` crate
+  (`serious-tavern-shared`) is the single source for the §1.2 entity-id
+  grammar, the full store schema DDL, and the shared
+  calendar/events/visibility domain modules. Dependency direction is
+  `server → shared ← mcp/common`; the 0011 invariant is preserved (`mcp/`
+  never depends on the server crate, and `shared` depends on neither).
+  Rationale: eliminate the two-sources-of-truth drift between `server/`
+  and `mcp/` — the id grammar, schema DDL, and these domain types were
+  each hand-copied on both sides (including a 214-line hand-mirrored DDL
+  in `mcp/common/tests/`), so every change had to be made twice and could
+  diverge silently. Consequences: (1) the id grammar is defined once as
+  `<domain>.<kind>.<slug>` — exactly 3 dot-separated segments, not UUIDs;
+  `domain`/`kind` are lowercase words and `slug` is kebab-case, with the
+  exact segment grammars pinned by the shared crate's `ENTITY_ID_PATTERN`
+  / `WORD_SEGMENT_PATTERN` / `SLUG_SEGMENT_PATTERN` constants. Ids are
+  discovered by name fragment rather than bulk id injection, so lookups
+  scale per-lookup no matter how many ids exist. (2) The schema DDL lives
+  once in `shared/src/schema/` (`FULL_DDL` + `APPLICATION_ORDER`); drift
+  is guarded by 3 permanent fidelity-pin layers instead of a hand mirror —
+  layer 1: shared-module structural pins assert the declared DDL text
+  byte-exactly; layer 2 (writer-side, `server/tests/schema_fidelity.rs`):
+  a server-created store's schema must equal the shared DDL; layer 3
+  (reader-side, `mcp/common/tests/schema_fidelity.rs`): the `FULL_DDL` the
+  MCP readers seed through must equal the shared statement set. Recorded
+  exception (ruling D-5): the 8 per-domain stdio e2e mirrors and the
+  `server/tests/characters.rs` fixture keep inline DDL for now — 0015 left
+  them inline to bound scope; a follow-up may single-source them. (3)
+  `shared` dev-dependency rationale: `regex` is test-only and pins the
+  §1.2 JSON-Schema pattern constants against the runtime validator so the
+  declared patterns cannot drift from the parser; `serde_json` is test-only
+  (the §1.2 id serde round-trip pins) and moved from `[dependencies]` to
+  `[dev-dependencies]`, resolving the pre-existing `unused dependency
+  serde_json` warning — lib code never touches JSON, and `server` +
+  `mcp/common` each declare their own `serde_json`.
 
 ## Open questions
 
+- Narrative true-name search is a stopgap: task 0015-T2's search matches id
+  slugs, not narrative true names; the real fix needs a name-column DDL +
+  server writer work. Follow-up candidate (task 0015-T2).
+- Five domain-local Option-based Provenance enums (items/rules/orgs/
+  characters types.rs, both server and mcp sides) are storage-free but a
+  separate duplication family from the chronicle Provenance; the 0015-T0b
+  design recommends recording them here rather than migrating — decide when
+  a Provenance model lands (task 0015-T0b OQ-1).
+- `server/tests/story_driver/mod.rs` is ~1600 lines (sole file in a
+  directory module) — pre-existing debt (~1350 before task 0015-T4)
+  amplified by design-mandated placement; it violates the code_rust.md
+  file-size convention (T0 F-1 enforced a split at 453 lines). Follow-up
+  candidate: split into siblings (scene_block.rs / seeds.rs / mcp_child.rs)
+  (task 0015-T4 MINOR-1).
 - DoltLite commit hashes are **salted, not content-deterministic**: two
   independent stores bootstrapped from identical inputs produce different
   commit hashes (engine-level `/dev/urandom` in doltlite's VFS; verified

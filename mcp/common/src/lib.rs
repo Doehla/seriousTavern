@@ -8,9 +8,10 @@
 //! [`ReadOnlyStore`], so standalone MCP server crates (later 0011
 //! tickets) can depend on it without dragging the harness along.
 //!
-//! Seam only: no protocol transport yet (rmcp lands with the per-domain
-//! server crates). Per game_system.md §8.2 this module only ever hosts
-//! the READ/QUERY class — pure reads, no side effects.
+//! Seam only: no protocol transport in this crate — rmcp is a workspace
+//! dep of the per-domain server crates, which own the stdio transport.
+//! Per game_system.md §8.2 this module only ever hosts the READ/QUERY
+//! class — pure reads, no side effects.
 
 pub mod calendar;
 pub mod characters;

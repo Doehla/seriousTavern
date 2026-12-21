@@ -5,9 +5,14 @@ edition = "2024"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 
 [dev-dependencies]
+# Test-only: the §1.2 id serde round-trip pins in ids/tests.rs
+# (serialize → parse → equal). Not a runtime dep — lib code never touches
+# JSON, and server + mcp/common each declare their own serde_json. Moving
+# it out of [dependencies] resolves the pre-existing `unused dependency
+# serde_json` warning (task 0015-T0 F-2; rationale in architecture.md).
+serde_json = "1"
 # Test-only: pins the JSON-Schema pattern constants against the validator
 # (§5). Not a runtime dep; rationale recorded in architecture.md at ship.
 regex = "1"
