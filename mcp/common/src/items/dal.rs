@@ -62,7 +62,11 @@ fn opt_text(row: &Row, idx: usize, column: &str) -> Result<Option<String>, ItemE
 }
 
 /// Parse a stored id cell; unparseable = corrupt data (named
-/// [`ItemError::MalformedId`] carrying the raw string).
+/// [`ItemError::MalformedId`] carrying the raw string). 0015-T3:
+/// `inventory_query` dispatch pre-parses owner_id/scope_ref with the
+/// steered grammar reason before reaching the owned-mode fns — this
+/// refusal is an unreachable backstop from dispatch, retained for
+/// direct DAL callers.
 fn parse_id(raw: &str) -> Result<EntityId, ItemError> {
     EntityId::parse(raw).map_err(|_| ItemError::MalformedId {
         raw: raw.to_string(),

@@ -30,8 +30,9 @@ pub use types::{CatalogItem, OwnedItem, Provenance};
 use serde_json::{Value, json};
 
 use crate::McpError;
-use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
+use crate::shared::ids::ENTITY_ID_PATTERN;
 use crate::shared::search::{NAME_FRAGMENT_RESULT_LIMIT, fragment_matches, opt_name_fragment};
+use crate::shared::steer;
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -56,11 +57,12 @@ pub fn fetch_tools() -> Vec<FetchTool> {
             "type": "object",
             "properties": {
                 // §1.2 id grammar (EntityId::parse at runtime —
-                // catalog_id at the boundary, owner_id/scope_ref at the
-                // DAL boundary); pattern mirrors it. The ERROR CLASS
-                // differs between the three (InvalidArgs vs Query) —
-                // T3 territory; the grammar is identical, so the schema
-                // is truthful for all three.
+                // catalog_id and, since 0015-T3, owner_id/scope_ref
+                // all parse at the dispatch boundary via the steer
+                // module; the DAL re-parse is an unreachable
+                // backstop); pattern mirrors it. The grammar is
+                // identical for all three, so the schema is truthful
+                // for all three.
                 "catalog_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
                 "owner_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
                 "scope_ref": { "type": "string", "pattern": ENTITY_ID_PATTERN },
@@ -103,9 +105,10 @@ pub fn query(tool: &str, store: &ReadOnlyStore, args: &Value) -> Result<Value, M
 ///   lookup by `item.catalog.*` id; not-found is a named Query error.
 /// - **owned mode** (no `catalog_id`): owned items for EXACTLY ONE of
 ///   `owner_id` or `scope_ref` (zero or both is a named InvalidArgs —
-///   the mode must be unambiguous). The raw id strings go to the DAL,
-///   which parses them at the boundary (malformed ids surface as
-///   named Query errors).
+///   the mode must be unambiguous). Dispatch pre-parses the anchor ids
+///   at the boundary so malformed ids are steered InvalidArgs like
+///   every other id field (0015-T3); the DAL re-parse is an
+///   unreachable backstop from this path.
 ///
 /// With no id args, `name_fragment` (0015-T2) searches catalog entries
 /// by case-insensitive name substring (bounded); absent both, owned-mode
@@ -128,13 +131,14 @@ fn inventory_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpErro
         })?),
     };
     if let Some(raw_id) = catalog_id_arg {
-        let catalog_id = EntityId::parse(raw_id).map_err(|e| McpError::InvalidArgs {
-            tool: TOOL,
-            message: format!("catalog_id: {e}"),
-        })?;
+        let catalog_id = steer::invalid_id(TOOL, "catalog_id", raw_id)?;
         return match get_catalog_item(store, &catalog_id).map_err(|e| query_err(e.to_string()))? {
             Some(item) => Ok(catalog_item_json(&item)),
-            None => Err(query_err(format!("catalog item {raw_id} not found"))),
+            None => Err(steer::not_found(
+                TOOL,
+                "catalog_id",
+                format!("catalog item {raw_id} not found"),
+            )),
         };
     }
     // Owned mode: exactly one of owner_id / scope_ref.
@@ -159,11 +163,17 @@ fn inventory_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpErro
     }
     match (owner, scope) {
         (Some(raw_owner), None) => {
+            // 0015-T3 (§3.4): dispatch pre-parses the anchor at the
+            // boundary so a malformed id is a steered InvalidArgs like
+            // every other id field; the DAL re-parse below is an
+            // identical backstop for direct callers.
+            steer::invalid_id(TOOL, "owner_id", &raw_owner)?;
             let items =
                 list_owned_by_owner(store, &raw_owner).map_err(|e| query_err(e.to_string()))?;
             Ok(items.iter().map(owned_item_json).collect())
         }
         (None, Some(raw_scope)) => {
+            steer::invalid_id(TOOL, "scope_ref", &raw_scope)?;
             let items =
                 list_owned_by_scope(store, &raw_scope).map_err(|e| query_err(e.to_string()))?;
             Ok(items.iter().map(owned_item_json).collect())

@@ -67,6 +67,7 @@ use crate::narrative::threads::{
 use crate::shared::chronicle::provenance_to_text;
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::search::{bounded, fragment_matches, opt_name_fragment};
+use crate::shared::steer;
 use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 
@@ -235,13 +236,11 @@ fn opt_str(args: &Value, field: &str, tool: &'static str) -> Result<Option<Strin
     }
 }
 
-/// Parse a stable id arg; malformed ids are named InvalidArgs
-/// (`{field}: {e}`, D4).
-fn parse_id(tool: &'static str, field: &str, raw: &str) -> Result<EntityId, McpError> {
-    EntityId::parse(raw).map_err(|e| McpError::InvalidArgs {
-        tool,
-        message: format!("{field}: {e}"),
-    })
+/// Parse a stable id arg; malformed ids are named InvalidArgs carrying
+/// the §8.2 recovery action (`{field}: {e} — {recovery}`, 0015-T3 steer
+/// single-source; D4).
+fn parse_id(tool: &'static str, field: &'static str, raw: &str) -> Result<EntityId, McpError> {
+    steer::invalid_id(tool, field, raw)
 }
 
 /// Audience ceiling (§1.6 visibility grammar): `gm` or `player`;
@@ -314,10 +313,11 @@ fn arc_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
         })?;
         return match arc {
             Some(arc) => Ok(arc_json(&arc)),
-            None => Err(McpError::Query {
-                tool: TOOL,
-                message: format!("arc {raw_id} not found"),
-            }),
+            None => Err(steer::not_found(
+                TOOL,
+                "id",
+                format!("arc {raw_id} not found"),
+            )),
         };
     }
     let status = match opt_str(args, "status", TOOL)? {
@@ -376,10 +376,11 @@ fn thread_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> 
         })?;
         return match thread {
             Some(thread) => Ok(thread_row(store, TOOL, &thread, current_day)?),
-            None => Err(McpError::Query {
-                tool: TOOL,
-                message: format!("thread {raw_id} not found"),
-            }),
+            None => Err(steer::not_found(
+                TOOL,
+                "id",
+                format!("thread {raw_id} not found"),
+            )),
         };
     }
     let status = match opt_str(args, "status", TOOL)? {
@@ -490,10 +491,7 @@ fn belief_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> 
                 tool: TOOL,
                 message: e.to_string(),
             })?
-            .ok_or_else(|| McpError::Query {
-                tool: TOOL,
-                message: format!("belief {raw_id} not found"),
-            })?;
+            .ok_or_else(|| steer::not_found(TOOL, "id", format!("belief {raw_id} not found")))?;
         // Get mode adds the evidence history (D3).
         belief.evidence = evidence_for_belief(store, &id).map_err(|e| McpError::Query {
             tool: TOOL,
@@ -566,10 +564,7 @@ fn rep_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
                 tool: TOOL,
                 message: e.to_string(),
             })?
-            .ok_or_else(|| McpError::Query {
-                tool: TOOL,
-                message: format!("rep {raw_id} not found"),
-            })?;
+            .ok_or_else(|| steer::not_found(TOOL, "id", format!("rep {raw_id} not found")))?;
         let standing = standing_of(store, &id).map_err(|e| McpError::Query {
             tool: TOOL,
             message: e.to_string(),

@@ -288,7 +288,10 @@ fn arc_query_get_status_filter_and_not_found_are_named() {
     match err {
         McpError::Query { tool, message } => {
             assert_eq!(tool, "arc_query");
-            assert_eq!(message, "arc arc.main.missing not found");
+            assert_eq!(
+                message,
+                "arc arc.main.missing not found — discover valid ids with arc_query (omit 'id' for list mode, or search by name_fragment)"
+            );
         }
         other => panic!("expected Query, got {other:?}"),
     }
@@ -616,7 +619,10 @@ fn thread_query_get_mode_and_unknown_id_are_named() {
     match err {
         McpError::Query { tool, message } => {
             assert_eq!(tool, "thread_query");
-            assert_eq!(message, "thread thread.main.missing not found");
+            assert_eq!(
+                message,
+                "thread thread.main.missing not found — discover valid ids with thread_query (omit 'id' for list mode, or search by name_fragment)"
+            );
         }
         other => panic!("expected Query, got {other:?}"),
     }
@@ -941,7 +947,10 @@ fn belief_query_get_carries_evidence_and_bare_list_works() {
     match err {
         McpError::Query { tool, message } => {
             assert_eq!(tool, "belief_query");
-            assert_eq!(message, "belief belief.knowledge.missing not found");
+            assert_eq!(
+                message,
+                "belief belief.knowledge.missing not found — discover valid ids with belief_query (omit id for list mode)"
+            );
         }
         other => panic!("expected Query, got {other:?}"),
     }
@@ -1101,7 +1110,10 @@ fn rep_query_holder_and_get_modes_and_retired_refusal() {
     match err {
         McpError::Query { tool, message } => {
             assert_eq!(tool, "rep_query");
-            assert_eq!(message, "rep rep.fame.z not found");
+            assert_eq!(
+                message,
+                "rep rep.fame.z not found — discover related reps with rep_query by 'holder' or 'faction' (no bare list view)"
+            );
         }
         other => panic!("expected Query, got {other:?}"),
     }

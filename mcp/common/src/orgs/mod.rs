@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 use crate::McpError;
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::search::{bounded, fragment_matches, opt_name_fragment};
+use crate::shared::steer;
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -112,13 +113,14 @@ fn org_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
         })?),
     };
     if let Some(raw_id) = org_id_arg {
-        let org_id = EntityId::parse(raw_id).map_err(|e| McpError::InvalidArgs {
-            tool: TOOL,
-            message: format!("org_id: {e}"),
-        })?;
+        let org_id = steer::invalid_id(TOOL, "org_id", raw_id)?;
         return match get_org(store, &org_id, None).map_err(|e| query_err(e.to_string()))? {
             Some(org) => Ok(org_json(&org)),
-            None => Err(query_err(format!("org {raw_id} not found"))),
+            None => Err(steer::not_found(
+                TOOL,
+                "org_id",
+                format!("org {raw_id} not found"),
+            )),
         };
     }
     let mut orgs = list_orgs(store, None).map_err(|e| query_err(e.to_string()))?;

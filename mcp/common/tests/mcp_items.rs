@@ -207,13 +207,20 @@ fn inventory_query_bad_args_are_named() {
     invalid(json!({ "catalog_id": "not-an-id" }));
     invalid(json!({ "owner_id": 42 }));
     invalid(json!({ "scope_ref": true }));
-    // Malformed owner id: the DAL parses at the boundary — named Query.
+    // 0015-T3: dispatch pre-parses at the boundary (steered InvalidArgs);
+    // the DAL MalformedId path is an unreachable backstop.
     let err = items::query("inventory_query", &ro, &json!({ "owner_id": "not-an-id" }))
         .expect_err("must error");
-    assert!(
-        matches!(&err, McpError::Query { tool, .. } if *tool == "inventory_query"),
-        "expected named Query, got {err:?}"
-    );
+    match &err {
+        McpError::InvalidArgs { tool, message } => {
+            assert_eq!(*tool, "inventory_query");
+            assert_eq!(
+                *message,
+                "owner_id: invalid id \"not-an-id\": expected exactly 3 dot-separated segments — discover owner/scope ids with char_query/org_query (omit 'char_id'/'org_id' to list)"
+            );
+        }
+        other => panic!("expected steered InvalidArgs, got {other:?}"),
+    }
 }
 
 // --- 4. inventory_query: catalog name-fragment search (0015-T2) -----------------------------------------

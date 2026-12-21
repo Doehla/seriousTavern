@@ -46,6 +46,7 @@ use crate::McpError;
 use crate::rules::{RuleKind, get_entry};
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::search::{bounded, fragment_matches, opt_name_fragment};
+use crate::shared::steer;
 use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 
@@ -128,15 +129,16 @@ fn char_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
         })?),
     };
     if let Some(raw_id) = char_id_arg {
-        let char_id = EntityId::parse(raw_id).map_err(|e| McpError::InvalidArgs {
-            tool: TOOL,
-            message: format!("char_id: {e}"),
-        })?;
+        let char_id = steer::invalid_id(TOOL, "char_id", raw_id)?;
         return match get_character(store, &char_id, audience)
             .map_err(|e| query_err(e.to_string()))?
         {
             Some(record) => Ok(character_json(&record)),
-            None => Err(query_err(format!("character {raw_id} not found"))),
+            None => Err(steer::not_found(
+                TOOL,
+                "char_id",
+                format!("character {raw_id} not found"),
+            )),
         };
     }
     let mut records =
@@ -170,7 +172,7 @@ pub fn query_tracker_read(store: &ReadOnlyStore, args: &Value) -> Result<Value, 
         tool: TOOL,
         message,
     };
-    let required_id = |field: &str| -> Result<EntityId, McpError> {
+    let required_id = |field: &'static str| -> Result<EntityId, McpError> {
         let raw =
             args.get(field)
                 .and_then(|v| v.as_str())
@@ -178,26 +180,33 @@ pub fn query_tracker_read(store: &ReadOnlyStore, args: &Value) -> Result<Value, 
                     tool: TOOL,
                     message: format!("missing or non-string '{field}'"),
                 })?;
-        EntityId::parse(raw).map_err(|e| McpError::InvalidArgs {
-            tool: TOOL,
-            message: format!("{field}: {e}"),
-        })
+        steer::invalid_id(TOOL, field, raw)
     };
     let character_id = required_id("character_id")?;
     let tracker_id = required_id("tracker_id")?;
     let record = get_character(store, &character_id, None)
         .map_err(|e| query_err(e.to_string()))?
-        .ok_or_else(|| query_err(format!("character {} not found", character_id.as_str())))?;
+        .ok_or_else(|| {
+            steer::not_found(
+                TOOL,
+                "character_id",
+                format!("character {} not found", character_id.as_str()),
+            )
+        })?;
     // Live-catalog check (§3.2): the tracker id must resolve to a LIVE
     // rule_entries row of kind `tracker` (the characters dangling
     // report resolves stat keys against the same live set).
     let entry = get_entry(store, &tracker_id)
         .map_err(|e| query_err(e.to_string()))?
         .ok_or_else(|| {
-            query_err(format!(
-                "tracker {} not a live rule.tracker.* entry in the rule catalog (§3.2)",
-                tracker_id.as_str()
-            ))
+            steer::not_found(
+                TOOL,
+                "tracker_id",
+                format!(
+                    "tracker {} not a live rule.tracker.* entry in the rule catalog (§3.2)",
+                    tracker_id.as_str()
+                ),
+            )
         })?;
     if entry.kind != RuleKind::Tracker {
         return Err(query_err(format!(

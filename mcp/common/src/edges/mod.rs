@@ -35,6 +35,7 @@ use serde_json::{Value, json};
 
 use crate::McpError;
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
+use crate::shared::steer;
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -238,12 +239,10 @@ fn opt_str(args: &Value, field: &str, tool: &'static str) -> Result<Option<Strin
     }
 }
 
-/// Parse a stable id arg; malformed ids are named InvalidArgs.
-fn parse_id(tool: &'static str, field: &str, raw: &str) -> Result<EntityId, McpError> {
-    EntityId::parse(raw).map_err(|e| McpError::InvalidArgs {
-        tool,
-        message: format!("{field}: {e}"),
-    })
+/// Parse a stable id arg; malformed ids are named InvalidArgs carrying
+/// the §8.2 recovery action (0015-T3 steer single-source).
+fn parse_id(tool: &'static str, field: &'static str, raw: &str) -> Result<EntityId, McpError> {
+    steer::invalid_id(tool, field, raw)
 }
 
 // --- JSON shapes -------------------------------------------------------------------------

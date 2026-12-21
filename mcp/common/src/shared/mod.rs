@@ -11,4 +11,5 @@ pub mod events;
 pub mod ids;
 pub mod manifest;
 pub mod search;
+pub mod steer;
 pub mod visibility;

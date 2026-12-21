@@ -192,6 +192,153 @@ mod tests {
         }
     }
 
+    /// §8.2 enforceability guard (0015-T3 §5.1): the steer recovery
+    /// table is exhaustive in BOTH directions against ID_FIELDS (a new
+    /// id field forces a recovery entry in the same commit), every
+    /// recovery string is pinned verbatim against design §2.3 (a wording
+    /// change must be deliberate and land here in the same commit),
+    /// recoveries keep the imperative "discover …" shape, and the
+    /// template separator is byte-pinned (EM DASH U+2014) so §2.2 can't
+    /// drift. Known limitation: a future 19th id field fails check 1
+    /// here AND must extend the mcp_steer.rs sweep pair tables.
+    #[test]
+    fn steer_recovery_table_is_pinned() {
+        use crate::shared::steer;
+
+        // 1. Exhaustiveness in BOTH directions vs ID_FIELDS (sorted-pair
+        //    comparison — same pattern as the pattern-IFF pin): every id
+        //    field has a recovery entry (no missing) and no non-id field
+        //    has one (no extra).
+        let mut id_fields: Vec<(&str, &str)> = ID_FIELDS.to_vec();
+        let mut recovered: Vec<(&str, &str)> = steer::RECOVERED_PAIRS.to_vec();
+        id_fields.sort_unstable();
+        recovered.sort_unstable();
+        assert_eq!(
+            recovered, id_fields,
+            "steer::RECOVERED_PAIRS must equal ID_FIELDS in both directions"
+        );
+
+        // 2. Exact wording pin — the §2.3 table written out; a wording
+        //    change must be deliberate and land here in the same commit.
+        let expected: &[(&str, &str, &str)] = &[
+            (
+                "char_query",
+                "char_id",
+                "discover valid ids with char_query (omit 'char_id' to list, or search by name_fragment)",
+            ),
+            (
+                "org_query",
+                "org_id",
+                "discover valid ids with org_query (omit 'org_id' to list, or search by name_fragment)",
+            ),
+            (
+                "arc_query",
+                "id",
+                "discover valid ids with arc_query (omit 'id' for list mode, or search by name_fragment)",
+            ),
+            (
+                "thread_query",
+                "id",
+                "discover valid ids with thread_query (omit 'id' for list mode, or search by name_fragment)",
+            ),
+            (
+                "belief_query",
+                "id",
+                "discover valid ids with belief_query (omit id for list mode)",
+            ),
+            (
+                "belief_query",
+                "holder",
+                "discover valid ids with belief_query (omit id for list mode)",
+            ),
+            (
+                "rep_query",
+                "id",
+                "discover related reps with rep_query by 'holder' or 'faction' (no bare list view)",
+            ),
+            (
+                "rep_query",
+                "holder",
+                "discover related reps with rep_query by 'holder' or 'faction' (no bare list view)",
+            ),
+            (
+                "rep_query",
+                "faction",
+                "discover related reps with rep_query by 'holder' or 'faction' (no bare list view)",
+            ),
+            (
+                "inventory_query",
+                "catalog_id",
+                "discover catalog ids with inventory_query (search by name_fragment)",
+            ),
+            (
+                "inventory_query",
+                "owner_id",
+                "discover owner/scope ids with char_query/org_query (omit 'char_id'/'org_id' to list)",
+            ),
+            (
+                "inventory_query",
+                "scope_ref",
+                "discover owner/scope ids with char_query/org_query (omit 'char_id'/'org_id' to list)",
+            ),
+            (
+                "event_schedule_inspect",
+                "event_id",
+                "discover event ids by inspecting a full day range (from_day/to_day) instead",
+            ),
+            (
+                "edge_query",
+                "root",
+                "discover endpoint ids with edge_query (no 'root': list/filter mode)",
+            ),
+            (
+                "edge_query",
+                "from",
+                "discover endpoint ids with edge_query (no 'root': list/filter mode)",
+            ),
+            (
+                "edge_query",
+                "to",
+                "discover endpoint ids with edge_query (no 'root': list/filter mode)",
+            ),
+            (
+                "tracker_read",
+                "character_id",
+                "discover character ids with char_query (omit 'char_id' to list)",
+            ),
+            (
+                "tracker_read",
+                "tracker_id",
+                "discover live tracker ids with rule_fetch_applicable",
+            ),
+        ];
+        for (tool, field, want) in expected {
+            assert_eq!(
+                steer::recovery_for(tool, field),
+                *want,
+                "{tool}.{field}: recovery wording drifted from the §2.3 pin"
+            );
+        }
+        // The expected table covers exactly the recovered pair set (no
+        // pair silently unchecked).
+        let mut expected_pairs: Vec<(&str, &str)> =
+            expected.iter().map(|(t, f, _)| (*t, *f)).collect();
+        expected_pairs.sort_unstable();
+        assert_eq!(expected_pairs, recovered);
+
+        // 3. Style pin: every recovery is an imperative discovery action.
+        for (tool, field) in steer::RECOVERED_PAIRS {
+            assert!(
+                steer::recovery_for(tool, field).starts_with("discover "),
+                "{tool}.{field}: recovery must start with 'discover '"
+            );
+        }
+
+        // 4. Template pin: separator byte-for-byte (EM DASH U+2014).
+        assert_eq!(steer::steered("core", "rec"), "core — rec");
+        assert_eq!(steer::STEER_SEPARATOR, " — ");
+    }
+
     /// Drift guard + contract pins (§3.1): every id-bearing tool's
     /// description starts with its summary, states the §1.2 id format,
     /// and states the tool's real discovery path; the 4 non-id tools

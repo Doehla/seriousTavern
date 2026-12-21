@@ -30,6 +30,7 @@ use crate::shared::chronicle::{self, RecordFilter, provenance_to_text};
 use crate::shared::events::{self, EventRecord};
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::manifest::manifest_get;
+use crate::shared::steer;
 use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 use crate::{FetchTool, McpError};
@@ -238,13 +239,14 @@ fn schedule_inspect(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpErr
         })?),
     };
     if let Some(raw_id) = event_id_arg {
-        let event_id = EntityId::parse(raw_id).map_err(|e| McpError::InvalidArgs {
-            tool: TOOL,
-            message: format!("event_id: {e}"),
-        })?;
+        let event_id = steer::invalid_id(TOOL, "event_id", raw_id)?;
         return match events::get_event(store, &event_id).map_err(|e| query_err(e.to_string()))? {
             Some(record) => Ok(json!([event_json(&record)])),
-            None => Err(query_err(format!("event {raw_id} not found"))),
+            None => Err(steer::not_found(
+                TOOL,
+                "event_id",
+                format!("event {raw_id} not found"),
+            )),
         };
     }
     // No id: a full day range is required (actionable when nothing given).
