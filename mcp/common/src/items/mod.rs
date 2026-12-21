@@ -30,6 +30,7 @@ pub use types::{CatalogItem, OwnedItem, Provenance};
 use serde_json::{Value, json};
 
 use crate::McpError;
+use crate::shared::args::opt_str;
 use crate::shared::ids::ENTITY_ID_PATTERN;
 use crate::shared::search::{NAME_FRAGMENT_RESULT_LIMIT, fragment_matches, opt_name_fragment};
 use crate::shared::steer;
@@ -186,21 +187,6 @@ fn inventory_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpErro
             tool: TOOL,
             message: "owned mode requires exactly one of 'owner_id' or 'scope_ref', not both"
                 .to_string(),
-        }),
-    }
-}
-
-// --- arg parsing ---------------------------------------------------------------------
-
-/// Optional string arg: absent/null → `None`; string → clone; anything
-/// else is a named InvalidArgs (calendar precedent).
-fn opt_str(args: &Value, field: &str, tool: &'static str) -> Result<Option<String>, McpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) => Ok(Some(raw.clone())),
-        _ => Err(McpError::InvalidArgs {
-            tool,
-            message: format!("'{field}' must be a string"),
         }),
     }
 }

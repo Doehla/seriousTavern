@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::baseline::Baseline;
-use super::errors::{CampaignError, io_err, sha256_hex, valid_segment};
+use super::errors::{CampaignError, io_err, sha256_hex};
 use super::manifest::{manifest_get, set_manifest};
 use crate::store::Store;
 
@@ -220,7 +220,7 @@ fn ingest_baseline_assets(baseline_dir: &Path, roots: &SharedRoots) -> Result<()
 /// identical bytes dedupe across stories (hash equality ⇒ content equality).
 pub fn write_content_file(dir: &Path, ext: &str, bytes: &[u8]) -> Result<String, CampaignError> {
     let ext = ext.trim_start_matches('.');
-    if !valid_segment(ext) {
+    if !crate::ids::is_word_segment(ext) {
         return Err(CampaignError::Invalid(format!(
             "asset extension `{ext}` outside grammar"
         )));

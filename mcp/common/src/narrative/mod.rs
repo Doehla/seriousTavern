@@ -29,8 +29,8 @@
 //! NAMED Query error, never null (characters precedent).
 //!
 //! VISIBILITY (§1.6): every tool takes an optional `audience` arg
-//! (`gm`/`player` via [`Visibility::parse`]); absent/null → `None` →
-//! unfiltered GM view (the DAL `visible_to_audience` seam).
+//! (`gm`/`player` via [`Visibility::parse`](crate::shared::visibility::Visibility::parse));
+//! absent/null → `None` → unfiltered GM view (the DAL `visible_to_audience` seam).
 //!
 //! DERIVED reads only (0008-D3/AC2): thread clock `filled`, deadline
 //! status, and rep standing are computed at the read boundary over
@@ -39,7 +39,8 @@
 //! `rep.standing`), so unknown rtypes are never read (D6); a corrupt
 //! payload under a KNOWN rtype propagates loud as `McpError::Query`.
 //!
-//! Id grammar (§1.2): every id arg goes through [`EntityId::parse`] —
+//! Id grammar (§1.2): every id arg goes through
+//! [`EntityId::parse`](crate::shared::ids::EntityId::parse) —
 //! exactly three segments `domain.kind.slug`; malformed ids are named
 //! `InvalidArgs` (D4). Domain restrictions stay at the DAL (e.g. the
 //! belief holder `char|org` gate) — MCP parses, does not re-gate.
@@ -64,11 +65,11 @@ use crate::narrative::threads::{
     ClockView, DeadlineStatus, Thread, ThreadDeadline, ThreadStatus, deadline_status, get_thread,
     list_threads, thread_clock,
 };
+use crate::shared::args::{opt_str, opt_visibility, parse_id};
 use crate::shared::chronicle::provenance_to_text;
-use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
+use crate::shared::ids::ENTITY_ID_PATTERN;
 use crate::shared::search::{bounded, fragment_matches, opt_name_fragment};
 use crate::shared::steer;
-use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -222,53 +223,6 @@ pub fn query(tool: &str, store: &ReadOnlyStore, args: &Value) -> Result<Value, M
 }
 
 // --- arg parsing ---------------------------------------------------------------------
-
-/// Optional string arg: absent/null → `None`; string → clone; anything
-/// else is a named InvalidArgs (edges/calendar precedent).
-fn opt_str(args: &Value, field: &str, tool: &'static str) -> Result<Option<String>, McpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) => Ok(Some(raw.clone())),
-        _ => Err(McpError::InvalidArgs {
-            tool,
-            message: format!("'{field}' must be a string"),
-        }),
-    }
-}
-
-/// Parse a stable id arg; malformed ids are named InvalidArgs carrying
-/// the §8.2 recovery action (`{field}: {e} — {recovery}`, 0015-T3 steer
-/// single-source; D4).
-fn parse_id(tool: &'static str, field: &'static str, raw: &str) -> Result<EntityId, McpError> {
-    steer::invalid_id(tool, field, raw)
-}
-
-/// Audience ceiling (§1.6 visibility grammar): `gm` or `player`;
-/// garbage is a named InvalidArgs (characters precedent). Absent/null
-/// → `None` → unfiltered GM view (D3).
-fn opt_visibility(
-    args: &Value,
-    field: &str,
-    tool: &'static str,
-) -> Result<Option<Visibility>, McpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) => {
-            Visibility::parse(raw)
-                .map(Some)
-                .ok_or_else(|| McpError::InvalidArgs {
-                    tool,
-                    message: format!(
-                        "'{field}': unknown visibility '{raw}' (expected gm or player)"
-                    ),
-                })
-        }
-        _ => Err(McpError::InvalidArgs {
-            tool,
-            message: format!("'{field}' must be a string"),
-        }),
-    }
-}
 
 /// Optional injected in-game day (`current_day`, thread_query only):
 /// absent/null → `None` (deadline face null); integer → the day;

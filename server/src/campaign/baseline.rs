@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::errors::{CampaignError, sha256_hex, valid_segment};
+use super::errors::{CampaignError, sha256_hex};
 use crate::ids::EntityId;
 
 // --- baseline (OQ-1: repo fixture, path-loaded) --------------------------------
@@ -79,7 +79,7 @@ impl Baseline {
             .map_err(|e| CampaignError::Invalid(format!("baseline JSON: {e}")))?;
         for entity in &file.entities {
             EntityId::parse(&entity.id).map_err(CampaignError::Id)?;
-            if !valid_segment(&entity.kind) {
+            if !crate::ids::is_word_segment(&entity.kind) {
                 return Err(CampaignError::Invalid(format!(
                     "entity kind `{}` outside §1.2 grammar",
                     entity.kind

@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::bootstrap::{BootstrapInfo, bootstrap};
 use super::creation::CreationInput;
-use super::errors::{CampaignError, valid_segment};
+use super::errors::CampaignError;
 use super::manifest::{manifest_get, set_manifest};
 use super::story_materialize::materialize_pack;
 use crate::calendar;
@@ -97,7 +97,7 @@ fn pack_stage(ctx: &mut CreationContext) -> Result<Vec<Effect>, FlowError> {
     // Grammar BEFORE the path join (D2 ordering): the slug is a directory
     // segment, so `..`/`/` must not escape games_dir — the word-segment
     // check in `CreationInput::validate` runs later (validate stage).
-    if !valid_segment(&slug) {
+    if !crate::ids::is_word_segment(&slug) {
         return Err(stage_failed(
             step,
             CampaignError::Invalid(format!("selection `game` = `{slug}` invalid")),

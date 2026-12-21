@@ -25,13 +25,13 @@
 
 use serde_json::{Value, json};
 
+use crate::shared::args::{opt_str, opt_visibility};
 use crate::shared::calendar_core::{Date, DeclaredCalendar, get_current_day, get_declaration};
 use crate::shared::chronicle::{self, RecordFilter, provenance_to_text};
 use crate::shared::events::{self, EventRecord};
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::manifest::manifest_get;
 use crate::shared::steer;
-use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 use crate::{FetchTool, McpError};
 
@@ -297,35 +297,6 @@ fn require_i64(args: &Value, field: &str, tool: &'static str) -> Result<i64, Mcp
             tool,
             message: format!("missing or non-integer '{field}'"),
         })
-}
-
-fn opt_str(args: &Value, field: &str, tool: &'static str) -> Result<Option<String>, McpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        _ => Err(McpError::InvalidArgs {
-            tool,
-            message: format!("'{field}' must be a string"),
-        }),
-    }
-}
-
-/// Audience ceiling (§1.6, via [`RecordFilter`]): `player` sees
-/// player-facing records; `gm` sees everything.
-fn opt_visibility(
-    args: &Value,
-    field: &str,
-    tool: &'static str,
-) -> Result<Option<Visibility>, McpError> {
-    match opt_str(args, field, tool)? {
-        None => Ok(None),
-        Some(raw) => Visibility::parse(&raw)
-            .ok_or_else(|| McpError::InvalidArgs {
-                tool,
-                message: format!("'{field}': unknown visibility '{raw}' (expected gm or player)"),
-            })
-            .map(Some),
-    }
 }
 
 fn opt_limit(args: &Value, tool: &'static str) -> Result<Option<usize>, McpError> {

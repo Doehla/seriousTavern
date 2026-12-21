@@ -44,10 +44,10 @@ use serde_json::{Value, json};
 
 use crate::McpError;
 use crate::rules::{RuleKind, get_entry};
+use crate::shared::args::opt_visibility;
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
 use crate::shared::search::{bounded, fragment_matches, opt_name_fragment};
 use crate::shared::steer;
-use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -233,34 +233,6 @@ pub fn query_tracker_read(store: &ReadOnlyStore, args: &Value) -> Result<Value, 
         "label": record.label,
         "kind": record.kind,
     }))
-}
-
-// --- arg parsing ---------------------------------------------------------------------
-
-/// Audience ceiling (§1.6 visibility grammar): `gm` or `player`;
-/// garbage is a named InvalidArgs (calendar precedent).
-fn opt_visibility(
-    args: &Value,
-    field: &str,
-    tool: &'static str,
-) -> Result<Option<Visibility>, McpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) => {
-            Visibility::parse(raw)
-                .map(Some)
-                .ok_or_else(|| McpError::InvalidArgs {
-                    tool,
-                    message: format!(
-                        "'{field}': unknown visibility '{raw}' (expected gm or player)"
-                    ),
-                })
-        }
-        _ => Err(McpError::InvalidArgs {
-            tool,
-            message: format!("'{field}' must be a string"),
-        }),
-    }
 }
 
 // --- JSON shapes -------------------------------------------------------------------------

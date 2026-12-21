@@ -6,8 +6,11 @@
 //! thin re-export shims + named leftovers (store-seam entanglement);
 //! `chronicle`/`manifest` are recorded full leftovers; `ids` is the
 //! task-0015-T0 grammar shim; `search`/`steer` are mcp-local read
-//! surfaces.
+//! surfaces; `args` (task 0016-T6) hoists the duplicated tool-arg
+//! helpers (`opt_str`/`parse_id`/`opt_visibility`) out of the fetch
+//! modules.
 
+pub mod args;
 pub mod calendar_core;
 pub mod chronicle;
 pub mod events;

@@ -34,8 +34,8 @@ pub use types::{EdgeFilter, EdgeRecord, EvolutionEntry, TraversalRow};
 use serde_json::{Value, json};
 
 use crate::McpError;
-use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
-use crate::shared::steer;
+use crate::shared::args::{opt_str, parse_id};
+use crate::shared::ids::ENTITY_ID_PATTERN;
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -222,27 +222,6 @@ fn derived_view(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> 
         }
     })?;
     Ok(rows.iter().map(traversal_row_json).collect())
-}
-
-// --- arg parsing ---------------------------------------------------------------------
-
-/// Optional string arg: absent/null → `None`; string → clone; anything
-/// else is a named InvalidArgs (calendar precedent).
-fn opt_str(args: &Value, field: &str, tool: &'static str) -> Result<Option<String>, McpError> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(raw)) => Ok(Some(raw.clone())),
-        _ => Err(McpError::InvalidArgs {
-            tool,
-            message: format!("'{field}' must be a string"),
-        }),
-    }
-}
-
-/// Parse a stable id arg; malformed ids are named InvalidArgs carrying
-/// the §8.2 recovery action (0015-T3 steer single-source).
-fn parse_id(tool: &'static str, field: &'static str, raw: &str) -> Result<EntityId, McpError> {
-    steer::invalid_id(tool, field, raw)
 }
 
 // --- JSON shapes -------------------------------------------------------------------------

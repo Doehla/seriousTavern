@@ -1,6 +1,8 @@
 //! [`CampaignError`]: the named campaign failure modes (§1.3–1.4). Plus the
-//! small shared helpers (io_err, valid_segment, sha256_hex) the other
-//! campaign files lean on.
+//! small shared helpers (io_err, sha256_hex) the other campaign files lean
+//! on. The §1.2 word-segment grammar is NOT mirrored here — every check
+//! routes through the single source (`crate::ids::is_word_segment`, task
+//! 0016-T5).
 
 use std::fmt;
 use std::path::PathBuf;
@@ -79,19 +81,6 @@ pub(super) fn io_err(path: impl Into<PathBuf>, source: std::io::Error) -> Campai
         path: path.into(),
         source,
     }
-}
-
-/// §1.2 word-segment grammar (`^[a-z][a-z0-9_]*$`) for single-segment ids
-/// (campaign ids, selection values, entity kinds). Mirrors the store's and
-/// chronicle's ident guards without pulling a regex dependency.
-pub(super) fn valid_segment(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_lowercase() => {}
-        _ => return false,
-    }
-    s.chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
 /// sha256 of `bytes`, lowercase hex (OQ-3: content-hash keying for

@@ -1,8 +1,9 @@
 //! Creation input (§1.3): [`CreationInput`] with its validation
-//! (grammar via `valid_segment`; selections ride [`Selections`]).
+//! (grammar via the §1.2 word-segment guard; selections ride
+//! [`Selections`]).
 
 use super::baseline::Selections;
-use super::errors::{CampaignError, valid_segment};
+use super::errors::CampaignError;
 
 // --- creation input (0003-T4: story on the shared store) ------------------------
 
@@ -51,7 +52,7 @@ impl CreationInput {
             if field == "ruleset" || field == "calendar_module" {
                 continue;
             }
-            if value.trim().is_empty() || !valid_segment(value) {
+            if value.trim().is_empty() || !crate::ids::is_word_segment(value) {
                 return Err(CampaignError::Invalid(format!(
                     "selection `{field}` = `{value}` invalid"
                 )));
