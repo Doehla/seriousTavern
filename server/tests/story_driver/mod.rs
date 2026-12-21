@@ -54,7 +54,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use serious_tavern::assembly::{AssemblyInputs, RecallItem};
 use serious_tavern::beliefs::{BeliefStance, BeliefSubject, create_belief};
-use serious_tavern::calendar::{Date, init_play_state};
+use serious_tavern::calendar::{Date, get_current_day, init_play_state};
 use serious_tavern::campaign::{CreatedStory, CreationInput, Selections, create_story};
 use serious_tavern::characters;
 use serious_tavern::chronicle::{self, ChronicleRecord, RecordFilter};
@@ -62,15 +62,16 @@ use serious_tavern::compaction::{content_hash_of, summary_id_for};
 use serious_tavern::edges::create_edge;
 use serious_tavern::flow::Journal;
 use serious_tavern::ids::EntityId;
+use serious_tavern::items;
 use serious_tavern::llm::{
     ChatMsg, EnvFn, FakeTransport, HttpRequest, LlmClient, LlmConfig, Profile, Registry, Role,
     Transport, WireFormat,
 };
 use serious_tavern::memory::{UnitKind, put_embedding};
-use serious_tavern::pipeline::{PipelineError, WiredTurnReport, run_wired_turn};
+use serious_tavern::pipeline::{PipelineError, QueuedTracker, WiredTurnReport, run_wired_turn};
 use serious_tavern::reputation::create_rep;
 use serious_tavern::rules;
-use serious_tavern::store::{EventRecord, Store, create_event};
+use serious_tavern::store::{EventRecord, Store, create_event, list_events_scheduled_between};
 use serious_tavern::visibility::Visibility;
 
 // --- D1: materialization helpers (the T1 story_pack.rs pattern) -------------
@@ -692,6 +693,211 @@ pub fn flatten_transcript(messages: &[Value]) -> Vec<ChatMsg> {
     out
 }
 
+// --- T4 (0015): the bounded §6.6 scene block (test-side config) --------------
+
+/// T4 cap consts — the test-side instantiation of §6.6 "budgets are
+/// config" (`game_system.md:1346-1350`): the driver's only config
+/// record is fixed consts. Overflow truncates at the cap in the
+/// source's own ORDER BY order and appends the fixed overflow marker
+/// (never mid-item — dropped items are named by count).
+const SCENE_BLOCK_MAX_PCS: usize = 4;
+const SCENE_BLOCK_MAX_ITEMS_PER_PC: usize = 6;
+const SCENE_BLOCK_MAX_EVENTS: usize = 8;
+/// Caps the tracker's `characters` VECTOR length (the design's §1.3
+/// "chars" naming; the bound is on the scene's character list).
+const SCENE_BLOCK_MAX_TRACKER_CHARS: usize = 8;
+
+/// T4 fixed rendering chrome (ADJ-2 — deterministic marker consts;
+/// pins assert via THESE constants, never via prose). Rendering
+/// template only, never world content (§2.1 rule 3). The block header
+/// + §1.3 field templates are verbatim from the design.
+pub const SCENE_BLOCK_HEADER: &str = "[scene state — authoritative, verbatim]";
+pub const SCENE_BLOCK_NO_PCS: &str = "(no active PCs)";
+pub const SCENE_BLOCK_NO_DATE: &str = "(unavailable — calendar play state not seeded)";
+pub const SCENE_BLOCK_NO_EVENTS: &str = "(no date — today's events unknown)";
+pub const SCENE_BLOCK_NO_TRACKER: &str = "(no scene tracker yet — first turn)";
+
+/// T4 overflow marker (fixed chrome, ADJ-2): own line, N derived from
+/// the source order — deterministic, no wall clock.
+fn scene_block_overflow(n: usize, noun: &str) -> String {
+    format!("  (+{n} more {noun}, bounded)")
+}
+
+/// T4 §1.3 renderer (the PURE builder): query → filter → cap →
+/// fixed-template format. Every world value is a live typed-DAL read
+/// (ADJ-3: no raw SQL); every list preserves its source's ORDER BY
+/// (characters by id, owned items by owned_id, events by
+/// scheduled_date+event_id — all deterministic, §5 rule 2). The
+/// tracker section comes from the wired-pipeline artifact argument
+/// (never a constant); `None` (turn 1) renders the fixed marker.
+///
+/// DAL errors panic (the driver's established pattern — the signature
+/// returns `String`, not `Result`; a failed read over a seeded world
+/// is a test bug). No script/prompt/day parameter reaches the builder
+/// (§2.1 rule 4): only store state + the tracker argument can
+/// influence the output.
+pub fn render_scene_block(store: &Store, tracker: Option<QueuedTracker>) -> String {
+    let mut out = String::new();
+    out.push_str(SCENE_BLOCK_HEADER);
+    out.push('\n');
+
+    // --- active PCs: list_characters (ORDER BY id), kind-filtered, capped.
+    // The ONLY whole-table read — its RESULT is immediately kind-
+    // filtered + capped (O(active scene), never O(all ids), §1.4).
+    out.push_str("active PCs:\n");
+    let pcs: Vec<_> = characters::list_characters(store, None, None)
+        .expect("list_characters for the scene block")
+        .into_iter()
+        .filter(|record| record.kind == "pc")
+        .collect();
+    if pcs.is_empty() {
+        out.push_str(SCENE_BLOCK_NO_PCS);
+        out.push('\n');
+    } else {
+        for (idx, record) in pcs.iter().enumerate() {
+            if idx == SCENE_BLOCK_MAX_PCS {
+                out.push_str(&scene_block_overflow(
+                    pcs.len() - SCENE_BLOCK_MAX_PCS,
+                    "PCs",
+                ));
+                out.push('\n');
+                break;
+            }
+            out.push_str(&format!("- {} — {}\n", record.id, record.label));
+        }
+    }
+
+    // --- inventory: per rendered PC, list_owned_by_owner (ORDER BY
+    // owned_id), capped per PC. Zero items renders the §1.3 per-PC
+    // empty marker; no PCs rendered ⇒ header only.
+    out.push_str("inventory:\n");
+    for record in pcs.iter().take(SCENE_BLOCK_MAX_PCS) {
+        let owned = items::list_owned_by_owner(store, record.id.as_str())
+            .expect("list_owned_by_owner for the scene block");
+        if owned.is_empty() {
+            out.push_str("  (empty)\n");
+            continue;
+        }
+        for (idx, item) in owned.iter().enumerate() {
+            if idx == SCENE_BLOCK_MAX_ITEMS_PER_PC {
+                out.push_str(&scene_block_overflow(
+                    owned.len() - SCENE_BLOCK_MAX_ITEMS_PER_PC,
+                    "items",
+                ));
+                out.push('\n');
+                break;
+            }
+            out.push_str(&format!(
+                "  - {} (catalog {} ×{})\n",
+                item.owned_id, item.catalog_ref, item.qty
+            ));
+        }
+    }
+
+    // --- time/date: get_current_day is the ONLY date source (§5 rule
+    // 5 — the wired day 7 / seeded event days never feed this field).
+    out.push_str("time/date:\n");
+    let current_day = get_current_day(store).expect("get_current_day for the scene block");
+    match current_day {
+        Some(day) => {
+            out.push_str(&format!("day {day}\n"));
+        }
+        None => {
+            out.push_str(SCENE_BLOCK_NO_DATE);
+            out.push('\n');
+        }
+    }
+
+    // --- today's events: ONLY when play state is Some(day) (the day
+    // is a valid input — a bad day number is a test bug); day-scoped
+    // query (ORDER BY scheduled_date, event_id), capped. None ⇒ the
+    // fixed no-date marker, NO query.
+    out.push_str("today's events:\n");
+    if let Some(day) = current_day {
+        let scheduled = Date::try_from_day_number(day).expect("play-state day is a valid date");
+        let events = list_events_scheduled_between(store, scheduled, scheduled)
+            .expect("list_events_scheduled_between for the scene block");
+        if events.is_empty() {
+            out.push_str(SCENE_BLOCK_NO_EVENTS);
+            out.push('\n');
+        } else {
+            for (idx, event) in events.iter().enumerate() {
+                if idx == SCENE_BLOCK_MAX_EVENTS {
+                    out.push_str(&scene_block_overflow(
+                        events.len() - SCENE_BLOCK_MAX_EVENTS,
+                        "events",
+                    ));
+                    out.push('\n');
+                    break;
+                }
+                out.push_str(&format!(
+                    "- {} (day {}, {:?})\n",
+                    event.event_id,
+                    event.scheduled_date.day_number(),
+                    event.status()
+                ));
+            }
+        }
+    } else {
+        out.push_str(SCENE_BLOCK_NO_EVENTS);
+        out.push('\n');
+    }
+
+    // --- scene tracker: the latest join artifact verbatim (§6.1);
+    // the artifact's `day` (e.g. the wired inputs' 7) renders ONLY
+    // inside this section — never mixed with the calendar day (§5
+    // rule 5). No artifact yet (turn 1) ⇒ the fixed marker.
+    out.push_str("scene tracker:\n");
+    match tracker {
+        None => {
+            out.push_str(SCENE_BLOCK_NO_TRACKER);
+            out.push('\n');
+        }
+        Some(queued) => {
+            out.push_str(&format!(
+                "scene tracker (pass {}, day {}):\n",
+                queued.pass_id, queued.day
+            ));
+            let t = &queued.tracker;
+            out.push_str(&format!("time {}\n", t.time));
+            out.push_str(&format!("location {}\n", t.location));
+            out.push_str(&format!("weather {}\n", t.weather));
+            out.push_str(&format!(
+                "topics: primary={} tone={} theme={}\n",
+                t.topics.primary_topic, t.topics.emotional_tone, t.topics.interaction_theme
+            ));
+            for (idx, character) in t.characters.iter().enumerate() {
+                if idx == SCENE_BLOCK_MAX_TRACKER_CHARS {
+                    out.push_str(&scene_block_overflow(
+                        t.characters.len() - SCENE_BLOCK_MAX_TRACKER_CHARS,
+                        "characters",
+                    ));
+                    out.push('\n');
+                    break;
+                }
+                out.push_str(&format!(
+                    "- {}: outfit {}; {}\n",
+                    character.name, character.outfit, character.posture_and_interaction
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// T4 provider factory (§2.2): each runner supplies a closure over
+/// ITS OWN stash type (scripted: the `(pass_id, WiredTurnReport)`
+/// stash; live: the `JoinRecord` stash); the factory renders the
+/// block FRESH on every call — gm_loop rebuilds it at the top of
+/// every turn (§3.2). One factory, no type coupling between the two
+/// stash shapes.
+pub fn scene_block_provider<L>(store: &Store, latest_tracker: L) -> impl FnMut() -> String
+where
+    L: Fn() -> Option<QueuedTracker>,
+{
+    move || render_scene_block(store, latest_tracker())
+}
+
 /// The GM loop over the [`Transport`] seam (D3): runs the WHOLE
 /// scripted story — one GM turn per script entry, each turn a round
 /// loop (model call → tool calls → model call → … → narration or
@@ -718,7 +924,7 @@ pub fn flatten_transcript(messages: &[Value]) -> Vec<ChatMsg> {
 /// `{content, tool_calls}`; each executed call appends
 /// `{role: "tool", tool_call_id, content}`.
 #[allow(clippy::too_many_arguments)]
-pub async fn gm_loop<J, F, M>(
+pub async fn gm_loop<J, F, M, S>(
     transport: &dyn Transport,
     url: &str,
     model: &str,
@@ -727,11 +933,13 @@ pub async fn gm_loop<J, F, M>(
     script: &[String],
     child: &mut M,
     mut join: J,
+    mut scene_block: S,
 ) -> GmRunReport
 where
     J: FnMut(usize, GmTurnReport) -> F,
     F: Future<Output = Result<(), String>>,
     M: GmMcp,
+    S: FnMut() -> String,
 {
     let mut messages: Vec<Value> = Vec::new();
     let mut turns: Vec<GmTurnReport> = Vec::new();
@@ -744,6 +952,22 @@ where
         if turn_idx >= budgets.max_turns {
             run_termination = Termination::TurnBudgetExhausted;
             break;
+        }
+        // T4 §6.6 scene block: rebuild the bounded block EVERY turn and
+        // keep it as ONE system message at messages[0] (§3.2 — replace
+        // when the head is already system, else insert at 0; the block
+        // is authoritative state, never conversation history, and the
+        // transcript flattener skips system messages).
+        let sys = json!({"role": "system", "content": scene_block()});
+        let head_is_system = messages
+            .first()
+            .and_then(|m| m.get("role"))
+            .and_then(Value::as_str)
+            == Some("system");
+        if head_is_system {
+            messages[0] = sys;
+        } else {
+            messages.insert(0, sys);
         }
         messages.push(json!({"role": "user", "content": prompt}));
         let turn = gm_turn(
@@ -1274,6 +1498,43 @@ pub fn seed_fair_event(store: &Store) {
     store
         .commit("story seeds: caravan fair event")
         .expect("commit seeded fair event");
+}
+
+/// T4: the scene-block world seed — one active PC + one owned item on
+/// that PC (seeded IN ADDITION to `seed_story_world`; the base is
+/// untouched). Ordering: the CHARACTER FIRST — `create_owned_item`
+/// gates `owner_id` against a LIVE `char.*` row. Provenance is
+/// Campaign (a story-tier record, not a baseline pack row); body/stats
+/// are empty objects (the create-time gates are grammar checks only).
+/// Commits before returning (uniform seed contract).
+pub fn seed_scene_block_world(store: &Store) {
+    let pc_id = entity_id("char.pc.test-wagoner");
+    characters::create_character(
+        store,
+        &pc_id,
+        "pc",
+        characters::Provenance::Campaign,
+        None,
+        "Test Wagoner",
+        &json!({}),
+        &json!({}),
+        None,
+        None,
+        None,
+    )
+    .expect("seed the scene-block PC");
+    items::create_owned_item(
+        store,
+        &entity_id("item.owned.hemp-rope-test"),
+        &entity_id("item.catalog.hemp-rope"),
+        1,
+        &pc_id,
+        None,
+    )
+    .expect("seed the scene-block owned item");
+    store
+        .commit("story seeds: scene block world")
+        .expect("commit seeded scene block world");
 }
 
 /// T5-D4: the S4 NPC world (D3 seed plan VERBATIM; S5's continuity

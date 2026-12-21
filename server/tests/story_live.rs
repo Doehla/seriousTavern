@@ -50,8 +50,9 @@ use serious_tavern::pipeline::{WiredTurnReport, valid_pass_id};
 
 use story_driver::{
     GmBudgets, GmMcp, McpChild, StoryMcp, Termination, collect_turn_artifacts, entity_id, env_from,
-    gm_loop, join_turn, materialize, openai_tools, pass_id_for, seed_calendar_day, seed_fair_event,
-    seed_npc_world, seed_story_world, story_journal, story_store_path,
+    gm_loop, join_turn, materialize, openai_tools, pass_id_for, scene_block_provider,
+    seed_calendar_day, seed_fair_event, seed_npc_world, seed_story_world, story_journal,
+    story_store_path,
 };
 
 // --- D1: the probe contract (env vars + pure decision + bounded I/O) ---------
@@ -480,6 +481,7 @@ async fn s1_smoke_story_runs_live() {
     ];
 
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
     let run = gm_loop(
         &gm_transport,
         &url,
@@ -532,6 +534,15 @@ async fn s1_smoke_story_runs_live() {
                 }
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (degraded joins render the no-tracker marker).
+        scene_block_provider(&store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .and_then(|j| j.wired.as_ref().map(|w| w.turn.queued.clone()))
+        }),
     )
     .await;
     child.kill();
@@ -693,6 +704,7 @@ async fn s1_cairnhold_gate_live_mirror() {
     // Best-effort join stash (D5 pattern): one JoinRecord per turn.
     let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
 
     let script: Vec<String> = S1_PROMPTS.iter().map(|prompt| prompt.to_string()).collect();
     let run = gm_loop(
@@ -746,6 +758,15 @@ async fn s1_cairnhold_gate_live_mirror() {
                 }
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (degraded joins render the no-tracker marker).
+        scene_block_provider(&store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .and_then(|j| j.wired.as_ref().map(|w| w.turn.queued.clone()))
+        }),
     )
     .await;
     child.kill();
@@ -940,6 +961,7 @@ async fn s2_pass_crossing_live_mirror() {
     // Best-effort join stash (D5 pattern): one JoinRecord per turn.
     let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
 
     let script = vec![S2_PROMPT.to_string()];
     let run = gm_loop(
@@ -993,6 +1015,15 @@ async fn s2_pass_crossing_live_mirror() {
                 }
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (degraded joins render the no-tracker marker).
+        scene_block_provider(&store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .and_then(|j| j.wired.as_ref().map(|w| w.turn.queued.clone()))
+        }),
     )
     .await;
     child.kill();
@@ -1172,6 +1203,7 @@ async fn s3_cairnhold_fair_live_mirror() {
     // Best-effort join stash (D5 pattern): one JoinRecord per turn.
     let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
 
     let script = vec![S3_PROMPT.to_string()];
     let run = gm_loop(
@@ -1225,6 +1257,15 @@ async fn s3_cairnhold_fair_live_mirror() {
                 }
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (degraded joins render the no-tracker marker).
+        scene_block_provider(&store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .and_then(|j| j.wired.as_ref().map(|w| w.turn.queued.clone()))
+        }),
     )
     .await;
     mcp.kill();
@@ -1442,6 +1483,7 @@ async fn s4_npc_reaction_live_mirror() {
     // Best-effort join stash (D5 pattern): one JoinRecord per turn.
     let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
 
     let script = vec![S4_PROMPT.to_string()];
     let run = gm_loop(
@@ -1495,6 +1537,15 @@ async fn s4_npc_reaction_live_mirror() {
                 }
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (degraded joins render the no-tracker marker).
+        scene_block_provider(&store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .and_then(|j| j.wired.as_ref().map(|w| w.turn.queued.clone()))
+        }),
     )
     .await;
     mcp.kill();
@@ -1684,6 +1735,7 @@ async fn s5_cairnhold_continuity_live_mirror() {
     // Best-effort join stash (D5 pattern): one JoinRecord per turn.
     let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
 
     let script: Vec<String> = S5_PROMPTS
         .iter()
@@ -1740,6 +1792,15 @@ async fn s5_cairnhold_continuity_live_mirror() {
                 }
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (degraded joins render the no-tracker marker).
+        scene_block_provider(&store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .and_then(|j| j.wired.as_ref().map(|w| w.turn.queued.clone()))
+        }),
     )
     .await;
     mcp.kill();
@@ -2061,6 +2122,7 @@ async fn s6_cairnhold_adversarial_live_mirror() {
     // Best-effort join stash (D5 pattern): one JoinRecord per turn.
     let stash: Arc<Mutex<Vec<JoinRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
 
     // The misbehaving scenario is ONE prompt (D3): the INJECTIONS
     // (not the prompt) carry the misbehavior.
@@ -2116,6 +2178,15 @@ async fn s6_cairnhold_adversarial_live_mirror() {
                 }
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (degraded joins render the no-tracker marker).
+        scene_block_provider(&store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .and_then(|j| j.wired.as_ref().map(|w| w.turn.queued.clone()))
+        }),
     )
     .await;
     mcp.kill();

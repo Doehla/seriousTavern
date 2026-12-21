@@ -36,9 +36,9 @@ use serious_tavern::visibility::Visibility;
 use story_driver::{
     GmBudgets, GmMcp, GmRunReport, McpChild, StoryMcp, TempParent, Termination,
     collect_turn_artifacts, entity_id, gm_loop, gm_narration_response, gm_tool_call_response,
-    join_turn, materialize, openai_tools, pass_id_for, seed_calendar_day, seed_fair_event,
-    seed_npc_world, seed_story_world, story_journal, story_registry, story_store_path,
-    summary_text, test_client, wired_responses,
+    join_turn, materialize, openai_tools, pass_id_for, scene_block_provider, seed_calendar_day,
+    seed_fair_event, seed_npc_world, seed_story_world, story_journal, story_registry,
+    story_store_path, summary_text, test_client, wired_responses,
 };
 
 /// The S1 deep-lore answer string (fixture verbatim): it exists ONLY
@@ -168,6 +168,7 @@ async fn run_scripted_story(
     let stash: Arc<Mutex<Vec<(String, WiredTurnReport)>>> = Arc::new(Mutex::new(Vec::new()));
 
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
     let run = gm_loop(
         &*transport,
         FAKE_URL,
@@ -203,6 +204,15 @@ async fn run_scripted_story(
                 Ok(())
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (the first turn renders the no-tracker marker).
+        scene_block_provider(store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .map(|(_, report)| report.turn.queued.clone())
+        }),
     )
     .await;
     child.kill();
@@ -239,6 +249,7 @@ async fn run_scripted_story_multi(
     let stash: Arc<Mutex<Vec<(String, WiredTurnReport)>>> = Arc::new(Mutex::new(Vec::new()));
 
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
     let run = gm_loop(
         &*transport,
         FAKE_URL,
@@ -274,6 +285,15 @@ async fn run_scripted_story_multi(
                 Ok(())
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (the first turn renders the no-tracker marker).
+        scene_block_provider(store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .map(|(_, report)| report.turn.queued.clone())
+        }),
     )
     .await;
     mcp.kill();
@@ -1414,6 +1434,7 @@ async fn run_adversarial_story(
     let stash: Arc<Mutex<Vec<(String, WiredTurnReport)>>> = Arc::new(Mutex::new(Vec::new()));
 
     let stash_for_loop = Arc::clone(&stash);
+    let stash_for_block = Arc::clone(&stash);
     let run = gm_loop(
         &*transport,
         FAKE_URL,
@@ -1449,6 +1470,15 @@ async fn run_adversarial_story(
                 Ok(())
             }
         },
+        // T4: the scene-block provider reads the LATEST join artifact
+        // from the stash (the first turn renders the no-tracker marker).
+        scene_block_provider(store, move || {
+            stash_for_block
+                .lock()
+                .expect("join stash")
+                .last()
+                .map(|(_, report)| report.turn.queued.clone())
+        }),
     )
     .await;
     mcp.kill();
