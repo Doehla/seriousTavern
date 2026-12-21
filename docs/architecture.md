@@ -859,7 +859,11 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   instability ACROSS calibration runs (0013-T6 D2), so the pins stay as
   designed on run #1. Candidate mitigations for a future calibration
   ticket: tracker-ID format guidance in the GM prompt, or budgets
-  calibrated to observed call rates.
+  calibrated to observed call rates. Task 0015 pursues the
+  structured-contract direction for this finding: §1.2 id contract +
+  on-demand discovery + steerable id errors + a bounded §6.6 scene
+  block; zero bulk id injection (target state recorded in
+  game_system.md §6.6/§8.2).
 - Endpoint robustness for malformed tool calls (task 0013-T6b S6
   mirror): the frozen endpoint rejects truncated tool-call JSON with
   HTTP 500 ("Failed to parse tool call arguments as JSON:

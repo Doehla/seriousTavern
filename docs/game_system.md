@@ -1338,6 +1338,11 @@ mid-item silent truncation).
   (§6.1) — queued as the next turn's context, ready when the player
   starts typing. Authoritative state is injected verbatim, never
   fuzzy-retrieved (§6.3).
+- **Scene-bounded GM context.** The GM tier receives the Layer 3
+  authoritative-state slice (active PCs, inventory, time/date, today's
+  events, scene-tracker output) as injected context, bounded by the
+  active scene: O(active scene), never O(all ids) — no bulk id-roster
+  injection.
 - **Budgets are config, not code.** Per-layer and per-block budgets live
   in the prompt-configuration record (§6.2), versioned with the campaign
   and tunable within guardrails; the overflow policy (drop lowest-
@@ -1912,6 +1917,20 @@ disposes):
   path and the § that specifies the data it touches. Tool results
   feeding GM context ride the §6.6 layered assembly; tool errors
   surface as structured findings (named step + reason), never silent.
+- **Id contract (model-facing).** Every id-bearing tool's model-facing
+  contract — description + input schema, single-sourced in the shared
+  MCP library crate `mcp/common` — states the §1.2 id format and a
+  discovery path: list mode (omit the id) and, where supported,
+  name-fragment search.
+- **Discovery extends, never adds tools.** Id-bearing queries accept an
+  optional name-fragment search parameter (deterministic ordering,
+  bounded result count); the 15-name catalog and its pinned order are
+  unchanged — discovery extends existing tools, it does not add tool
+  names.
+- **Id errors steer.** Unknown/malformed id errors surface as structured
+  findings: named reason + recovery action (which tool/mode to call
+  next) — never silent, never dead text. This enforces the "never
+  silent" declaration above on the MCP read path.
 
 ### 8.3 Tool catalog
 
