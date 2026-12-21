@@ -57,8 +57,9 @@ impl TempStore {
 
     /// The writable connection the seeding helpers write through — the
     /// ported counterpart of the server's `Store::create` (server/src/store/db.rs):
-    /// full DDL mirror applied, schema-version manifest row set, all in
-    /// autocommit. The server's `Store::connect` busy timeout matches.
+    /// shared schema DDL applied (0015-T0c single-source), schema-version
+    /// manifest row set, all in autocommit. The server's `Store::connect`
+    /// busy timeout matches.
     pub fn open_rw(&self) -> Connection {
         let conn = Connection::open(&self.path).expect("open store file");
         conn.busy_timeout(5_000).expect("busy timeout");
