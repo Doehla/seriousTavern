@@ -848,22 +848,27 @@ superseded, rewrite the entry in place — decisions are recorded, not essays.
   servers, or a publish step in product code; the test-side publish (the
   T2 resolution) is sufficient for the story tier's consultation-level
   assertions — the product question stays OPEN.
-- Live-LLM story calibration data (task 0013 recorded run; endpoint +
-  model frozen per 0013-T4 D8 — llama-swap @ localhost:9931/v1 serving
-  Qwen4-35B-A3B-abliterated-Mix-31G, thinking model): the model
-  OVER-calls tools against run-total budgets — 3 of 6 story mirrors
-  (S1/S4/S5) ended ToolBudgetExhausted instead of the pinned
-  SceneComplete, burning tracker_read calls on guessed invalid
-  three-segment IDs. R-T4-1 predicted tool avoidance; calibration run
-  #1 shows the opposite. The softening path (trace-level pins) requires
-  instability ACROSS calibration runs (0013-T6 D2), so the pins stay as
-  designed on run #1. Candidate mitigations for a future calibration
-  ticket: tracker-ID format guidance in the GM prompt, or budgets
-  calibrated to observed call rates. Task 0015 pursues the
-  structured-contract direction for this finding: §1.2 id contract +
-  on-demand discovery + steerable id errors + a bounded §6.6 scene
-  block; zero bulk id injection (target state recorded in
-  game_system.md §6.6/§8.2).
+- Live-LLM story calibration (endpoint + model frozen per 0013-T4 D8 —
+  llama-swap @ localhost:9931/v1 serving Qwen4-35B-A3B-abliterated-
+  Mix-31G, thinking model): latest calibration is run #2 (task 0015
+  T5, 2026-12-21, after the structured-ID contract landed). Run #1's
+  failure mode — over-called tools against run-total budgets, 3 of 6
+  mirrors (S1/S4/S5) ending ToolBudgetExhausted on tracker_read calls
+  burned by guessed invalid three-segment IDs — is PARTIALLY
+  eliminated: both S1 mirrors now end SceneComplete (the smoke run
+  logged only two non-fatal tool/ID errors), but S4/S5 still end
+  ToolBudgetExhausted, S6 hit an endpoint-side 500 on a truncated
+  tool-call JSON, and S2 ends named but misses its lore-consult pin.
+  Cross-run instability is demonstrated on record (the exhaustion set
+  moved; failure shapes vary), meeting the 0013-T6 D2 bar for the
+  softening path (trace-level pins) — but a single re-run does not
+  authorize blanket softening, and the persistent S4/S5 exhaustion
+  argues for scenario-level treatment. OPEN: the pin/budget decision
+  (candidates: tracker-ID format guidance in the GM prompt, budgets
+  calibrated to observed call rates, D2 trace-level pins). The
+  structured-contract direction (game_system.md §6.6/§8.2) landed in
+  task 0015. Evidence limit: the run-log surface is termination lines
+  only, so per-mirror tool-call rates are not observable.
 - Endpoint robustness for malformed tool calls (task 0013-T6b S6
   mirror): the frozen endpoint rejects truncated tool-call JSON with
   HTTP 500 ("Failed to parse tool call arguments as JSON:
