@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 
 use crate::McpError;
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
+use crate::shared::search::{bounded, fragment_matches, opt_name_fragment};
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -48,13 +49,20 @@ pub fn fetch_tools() -> Vec<FetchTool> {
         description: "org records, membership lists, cohesion level (§4.3) \
                       — org_id is a §1.2 id (domain.kind.slug); omit it \
                       to list all orgs (the way to discover ids), or pass \
-                      one to get a single record.",
+                      one to get a single record. \
+                      name_fragment narrows the list by case-insensitive \
+                      label substring (bounded).",
         input_schema: json!({
             "type": "object",
             "properties": {
                 // §1.2 id grammar (EntityId::parse at runtime —
                 // org_query); pattern mirrors it.
                 "org_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                // §8.2 name-fragment search (0015-T2): optional case-insensitive
+                // substring filter (labels for char/org, catalog names for inventory,
+                // id slug for narrative); list/search mode only — ignored when an id
+                // arg is present. NOT an id param: no pattern (pattern-IFF pin).
+                "name_fragment": { "type": "string" },
             },
             // No required args: org_id absent → the full ordered list;
             // present → get-by-id. Unknown args keys are ignored at
@@ -83,8 +91,10 @@ pub fn query(tool: &str, store: &ReadOnlyStore, args: &Value) -> Result<Value, M
 
 /// `org_query`: get-by-id when `org_id` is given (single object;
 /// not-found is a named Query error), the full ordered list otherwise
-/// (mirrors the DAL get/list surface, GM view). Unknown args keys are
-/// ignored (forward-compatible).
+/// (mirrors the DAL get/list surface, GM view). In list mode
+/// `name_fragment` narrows the ordered list by case-insensitive label
+/// substring (bounded; 0015-T2) — ignored when `org_id` is given.
+/// Unknown args keys are ignored (forward-compatible).
 fn org_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
     const TOOL: &str = "org_query";
     let query_err = |message: String| McpError::Query {
@@ -111,7 +121,13 @@ fn org_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
             None => Err(query_err(format!("org {raw_id} not found"))),
         };
     }
-    let orgs = list_orgs(store, None).map_err(|e| query_err(e.to_string()))?;
+    let mut orgs = list_orgs(store, None).map_err(|e| query_err(e.to_string()))?;
+    // 0015-T2 name-fragment search (list mode only; gated — the
+    // absent-param path runs byte-identical to today).
+    if let Some(frag) = opt_name_fragment(args, TOOL)? {
+        orgs.retain(|o| fragment_matches(&o.label, &frag));
+        orgs = bounded(orgs);
+    }
     Ok(orgs.iter().map(org_json).collect())
 }
 

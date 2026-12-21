@@ -23,7 +23,7 @@ mod dal;
 mod error;
 mod types;
 
-pub use dal::{get_catalog_item, list_owned_by_owner, list_owned_by_scope};
+pub use dal::{get_catalog_item, list_catalog_items, list_owned_by_owner, list_owned_by_scope};
 pub use error::ItemError;
 pub use types::{CatalogItem, OwnedItem, Provenance};
 
@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 
 use crate::McpError;
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
+use crate::shared::search::{NAME_FRAGMENT_RESULT_LIMIT, fragment_matches, opt_name_fragment};
 use crate::store::ReadOnlyStore;
 
 use super::FetchTool;
@@ -47,7 +48,10 @@ pub fn fetch_tools() -> Vec<FetchTool> {
                       `item.catalog.*` ID (§4.4) — catalog_id/owner_id/\
                       scope_ref are §1.2 ids (domain.kind.slug); \
                       catalog_id present: catalog-entry lookup; owned \
-                      mode: exactly one of owner_id or scope_ref.",
+                      mode: exactly one of owner_id or scope_ref. \
+                      With no id args, name_fragment searches catalog \
+                      entries by case-insensitive name substring \
+                      (bounded).",
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -60,6 +64,11 @@ pub fn fetch_tools() -> Vec<FetchTool> {
                 "catalog_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
                 "owner_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
                 "scope_ref": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                // §8.2 name-fragment search (0015-T2): optional case-insensitive
+                // substring filter (labels for char/org, catalog names for inventory,
+                // id slug for narrative); list/search mode only — ignored when an id
+                // arg is present. NOT an id param: no pattern (pattern-IFF pin).
+                "name_fragment": { "type": "string" },
             },
             // Mode discrimination lives in the tool description
             // (catalog_id present → catalog lookup; owned mode →
@@ -98,7 +107,10 @@ pub fn query(tool: &str, store: &ReadOnlyStore, args: &Value) -> Result<Value, M
 ///   which parses them at the boundary (malformed ids surface as
 ///   named Query errors).
 ///
-/// Unknown args keys are ignored (forward-compatible).
+/// With no id args, `name_fragment` (0015-T2) searches catalog entries
+/// by case-insensitive name substring (bounded); absent both, owned-mode
+/// validation applies as before. Unknown args keys are ignored
+/// (forward-compatible).
 fn inventory_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
     const TOOL: &str = "inventory_query";
     let query_err = |message: String| McpError::Query {
@@ -128,6 +140,23 @@ fn inventory_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpErro
     // Owned mode: exactly one of owner_id / scope_ref.
     let owner = opt_str(args, "owner_id", TOOL)?;
     let scope = opt_str(args, "scope_ref", TOOL)?;
+    // 0015-T2 catalog search (no id args + fragment): the only
+    // reachable combination that was an ERROR before T2, so every
+    // pre-T2 arg combination keeps its byte-identical behavior.
+    // (let-chain form of the design's nested if — identical
+    // short-circuit semantics, required by clippy -D warnings.)
+    if owner.is_none()
+        && scope.is_none()
+        && let Some(frag) = opt_name_fragment(args, TOOL)?
+    {
+        let items = list_catalog_items(store).map_err(|e| query_err(e.to_string()))?;
+        let items: Vec<_> = items
+            .into_iter()
+            .filter(|c| fragment_matches(&c.name, &frag))
+            .take(NAME_FRAGMENT_RESULT_LIMIT)
+            .collect();
+        return Ok(Value::Array(items.iter().map(catalog_item_json).collect()));
+    }
     match (owner, scope) {
         (Some(raw_owner), None) => {
             let items =

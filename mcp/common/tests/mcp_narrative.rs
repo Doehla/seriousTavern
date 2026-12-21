@@ -1191,3 +1191,135 @@ fn dispatch_refuses_the_w_siblings_as_unknown_tool() {
         }
     }
 }
+
+// --- 16. name-fragment search (0015-T2) ------------------------------------------------
+
+/// `arc_query` list mode: `name_fragment` narrows by case-insensitive
+/// substring of the id SLUG (never the whole id — narrative tables
+/// carry no name column; 0015-T2 §3/§6.4), composes with the `status`
+/// filter (AND), and is IGNORED in get-by-id mode.
+#[test]
+fn arc_query_name_fragment_search() {
+    let tmp = TempStore::new("arc-search");
+    let rw = tmp.open_rw();
+    let ro = tmp.open_ro();
+    seed_arc(
+        &rw,
+        "narrative.arc.smuggler-routes",
+        "active",
+        &[],
+        &[],
+        &json!([]),
+        None,
+        None,
+        "player",
+    )
+    .expect("create smuggler arc");
+    seed_arc(
+        &rw,
+        "narrative.arc.border-war",
+        "proposed",
+        &[],
+        &[],
+        &json!([]),
+        None,
+        None,
+        "player",
+    )
+    .expect("create border-war arc");
+
+    let search =
+        |args: serde_json::Value| narrative::query("arc_query", &ro, &args).expect("search");
+
+    // Slug substring match (single row).
+    let out = search(json!({ "name_fragment": "smuggler" }));
+    assert_eq!(ids_of(&out), vec!["narrative.arc.smuggler-routes"]);
+
+    // Case-insensitive slug match.
+    let out = search(json!({ "name_fragment": "WAR" }));
+    assert_eq!(ids_of(&out), vec!["narrative.arc.border-war"]);
+
+    // No match → empty array (never an error).
+    assert_eq!(search(json!({ "name_fragment": "zzz" })), json!([]));
+
+    // AND semantics: "er" matches BOTH slugs (smugglER, bordER);
+    // combined with the status filter only the proposed one survives.
+    let out = search(json!({ "name_fragment": "er", "status": "proposed" }));
+    assert_eq!(ids_of(&out), vec!["narrative.arc.border-war"]);
+
+    // Get-by-id mode: the fragment is IGNORED (the id branch returns
+    // first — name_fragment is never parsed, §3).
+    let out = search(json!({
+        "id": "narrative.arc.smuggler-routes",
+        "name_fragment": "zzz"
+    }));
+    assert_eq!(out["id"], json!("narrative.arc.smuggler-routes"));
+}
+
+/// `thread_query` list mode: same slug-substring contract as arc_query
+/// (0015-T2 §6.4) — case-insensitive, AND-composable with `status`,
+/// ignored in get-by-id mode.
+#[test]
+fn thread_query_name_fragment_search() {
+    let tmp = TempStore::new("thread-search");
+    let rw = tmp.open_rw();
+    let ro = tmp.open_ro();
+    seed_char(&rw, "char.npc.alpha", "Alpha");
+    let objective = json!([]);
+    seed_thread(
+        &rw,
+        "thread.main.smuggler-runs",
+        "open",
+        &objective,
+        "char.npc.alpha",
+        &[],
+        2,
+        None,
+        None,
+        None,
+        None,
+        "player",
+    )
+    .expect("create smuggler thread");
+    seed_thread(
+        &rw,
+        "thread.main.border-patrol",
+        "complete",
+        &objective,
+        "char.npc.alpha",
+        &[],
+        2,
+        None,
+        None,
+        None,
+        None,
+        "player",
+    )
+    .expect("create border-patrol thread");
+
+    let search =
+        |args: serde_json::Value| narrative::query("thread_query", &ro, &args).expect("search");
+
+    // Slug substring match (single row).
+    let out = search(json!({ "name_fragment": "smuggler" }));
+    assert_eq!(ids_of(&out), vec!["thread.main.smuggler-runs"]);
+
+    // Case-insensitive slug match.
+    let out = search(json!({ "name_fragment": "PATROL" }));
+    assert_eq!(ids_of(&out), vec!["thread.main.border-patrol"]);
+
+    // No match → empty array (never an error).
+    assert_eq!(search(json!({ "name_fragment": "zzz" })), json!([]));
+
+    // AND semantics: "r" matches BOTH slugs; combined with the status
+    // filter only the open one survives.
+    let out = search(json!({ "name_fragment": "r", "status": "open" }));
+    assert_eq!(ids_of(&out), vec!["thread.main.smuggler-runs"]);
+
+    // Get-by-id mode: the fragment is IGNORED.
+    let out = search(json!({
+        "id": "thread.main.smuggler-runs",
+        "name_fragment": "zzz"
+    }));
+    assert_eq!(out["id"], json!("thread.main.smuggler-runs"));
+}

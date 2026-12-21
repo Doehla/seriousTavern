@@ -147,6 +147,16 @@ pub fn get_catalog_item(
     fetch_raw_catalog(store, id)
 }
 
+/// List every catalog entry ordered by catalog_id (§4.4; 0015-T2
+/// name-fragment search source — the catalog had no list path).
+pub fn list_catalog_items(store: &ReadOnlyStore) -> Result<Vec<CatalogItem>, ItemError> {
+    let rows = store.query(
+        &format!("SELECT {CATALOG_SELECT_COLUMNS} FROM item_catalog ORDER BY catalog_id"),
+        &[],
+    )?;
+    rows.into_iter().map(parse_catalog_row).collect()
+}
+
 /// List owned records whose `owner_id` matches `owner` EXACTLY (char OR
 /// org — the caller passes the id string; D3/T10 prep). The id string
 /// is parsed at the boundary (malformed = [`ItemError::MalformedId`]);

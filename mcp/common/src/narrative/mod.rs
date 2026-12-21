@@ -66,6 +66,7 @@ use crate::narrative::threads::{
 };
 use crate::shared::chronicle::provenance_to_text;
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
+use crate::shared::search::{bounded, fragment_matches, opt_name_fragment};
 use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 
@@ -85,13 +86,21 @@ pub fn fetch_tools() -> Vec<FetchTool> {
                           (§5.1); visibility-filtered (§1.6) — id is a \
                           §1.2 id (domain.kind.slug); omit it for list \
                           mode (optionally filter by status), or pass one \
-                          to get a single arc.",
+                          to get a single arc. \
+                          name_fragment narrows the list by \
+                          case-insensitive substring of the id slug \
+                          (bounded).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     // §1.2 id grammar (EntityId::parse at runtime —
                     // arc_query); pattern mirrors it.
                     "id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    // §8.2 name-fragment search (0015-T2): optional case-insensitive
+                    // substring filter (labels for char/org, catalog names for inventory,
+                    // id slug for narrative); list/search mode only — ignored when an id
+                    // arg is present. NOT an id param: no pattern (pattern-IFF pin).
+                    "name_fragment": { "type": "string" },
                     "status": { "type": "string", "enum": ["proposed", "active", "resolved", "abandoned"] },
                     "audience": { "type": "string", "enum": ["gm", "player"] },
                 },
@@ -110,13 +119,21 @@ pub fn fetch_tools() -> Vec<FetchTool> {
             description: "threads, derived clock `filled` values, deadline \
                           status vs the current in-game date (§5.2) — id \
                           is a §1.2 id (domain.kind.slug); omit it for \
-                          list mode, or pass one to get a single thread.",
+                          list mode, or pass one to get a single thread. \
+                          name_fragment narrows the list by \
+                          case-insensitive substring of the id slug \
+                          (bounded).",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     // §1.2 id grammar (EntityId::parse at runtime —
                     // thread_query); pattern mirrors it.
                     "id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                    // §8.2 name-fragment search (0015-T2): optional case-insensitive
+                    // substring filter (labels for char/org, catalog names for inventory,
+                    // id slug for narrative); list/search mode only — ignored when an id
+                    // arg is present. NOT an id param: no pattern (pattern-IFF pin).
+                    "name_fragment": { "type": "string" },
                     "status": { "type": "string", "enum": ["open", "complete", "failed", "abandoned"] },
                     "audience": { "type": "string", "enum": ["gm", "player"] },
                     "current_day": { "type": "integer" },
@@ -279,7 +296,9 @@ fn opt_current_day(args: &Value, tool: &'static str) -> Result<Option<i64>, McpE
 ///   `abandoned`; bad token → InvalidArgs).
 ///
 /// Optional `audience` (§1.6) filters both modes; absent/null → GM
-/// view. Unknown args keys are ignored (forward-compatible).
+/// view. In list mode `name_fragment` narrows by case-insensitive
+/// substring of the id slug (bounded; 0015-T2). Unknown args keys are
+/// ignored (forward-compatible).
 ///
 /// NOT here: `arc_status_update` — W tool whose mutation runs through
 /// the §9 pipeline (0008-D1); arc status is a column update there,
@@ -315,6 +334,13 @@ fn arc_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
     if let Some(status) = status {
         arcs.retain(|a| a.status == status);
     }
+    // 0015-T2 name-fragment search (list mode only; gated — the
+    // absent-param path runs byte-identical to today). Slug segment
+    // only, never the whole id (design §3).
+    if let Some(frag) = opt_name_fragment(args, TOOL)? {
+        arcs.retain(|a| fragment_matches(a.id.slug(), &frag));
+        arcs = bounded(arcs);
+    }
     Ok(arcs.iter().map(arc_json).collect())
 }
 
@@ -331,8 +357,9 @@ fn arc_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
 /// `current_day` is an OPTIONAL injected integer in-game day: with it,
 /// each row carries a `deadline_status` face (`on_track`/`overdue`);
 /// without it, `deadline_status` is null. No wall clock (D3/AC2).
-/// Optional `audience` (§1.6); absent/null → GM view. Unknown args
-/// keys are ignored.
+/// Optional `audience` (§1.6); absent/null → GM view. In list mode
+/// `name_fragment` narrows by case-insensitive substring of the id
+/// slug (bounded; 0015-T2). Unknown args keys are ignored.
 ///
 /// NOT here: `thread_progress` — W tool whose clock increments run
 /// through the §9 pipeline (0008-D1); `filled` here is DERIVED over
@@ -370,6 +397,13 @@ fn thread_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> 
     })?;
     if let Some(status) = status {
         threads.retain(|t| t.status == status);
+    }
+    // 0015-T2 name-fragment search (list mode only; gated — the
+    // absent-param path runs byte-identical to today). Slug segment
+    // only, never the whole id (design §3).
+    if let Some(frag) = opt_name_fragment(args, TOOL)? {
+        threads.retain(|t| fragment_matches(t.id.slug(), &frag));
+        threads = bounded(threads);
     }
     let mut out = Vec::with_capacity(threads.len());
     for thread in &threads {

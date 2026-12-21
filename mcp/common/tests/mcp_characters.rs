@@ -327,7 +327,104 @@ fn tracker_read_error_paths_are_named() {
     );
 }
 
-// --- 6. dispatch hygiene ---------------------------------------------------------------------------
+// --- 6. char_query: name-fragment search (0015-T2) ----------------------------------------------
+
+/// `name_fragment` narrows the list by case-insensitive label substring
+/// (0015-T2 §6.4): matching is case-insensitive, `%`/`_` are LITERAL
+/// (Rust-side matching, never SQL LIKE), no-match is an empty array,
+/// results keep pk (id) order regardless of insertion order, and the
+/// param is IGNORED in get-by-id mode (never parsed — even a
+/// wrong-typed value is fine there).
+#[test]
+fn char_query_name_fragment_search() {
+    let tmp = TempStore::new("search");
+    let rw = tmp.open_rw();
+    let ro = tmp.open_ro();
+    // Insertion order deliberately DIFFERS from id order: the pk-order
+    // assertion below proves ORDER BY id, not insertion order.
+    seed_char(
+        &rw,
+        "char.grace.hopper",
+        "grace hopper",
+        json!({ "basics": { "name": "grace hopper" } }),
+        json!({}),
+    );
+    seed_char(
+        &rw,
+        "char.ada.lovelace",
+        "Ada Lovelace",
+        json!({ "basics": { "name": "Ada Lovelace" } }),
+        json!({}),
+    );
+    seed_char(
+        &rw,
+        "char.guard.percent",
+        "100% Guard",
+        json!({ "basics": { "name": "100% Guard" } }),
+        json!({}),
+    );
+
+    let search = |frag: Value| {
+        characters::query("char_query", &ro, &json!({ "name_fragment": frag })).expect("search")
+    };
+    let ids = |out: &Value| -> Vec<String> {
+        out.as_array()
+            .expect("array")
+            .iter()
+            .map(|r| r["id"].as_str().expect("id").to_string())
+            .collect()
+    };
+
+    // Case-insensitive substring match.
+    let out = search(json!("lovelace"));
+    assert_eq!(ids(&out), vec!["char.ada.lovelace"]);
+    let out = search(json!("LOVELACE"));
+    assert_eq!(ids(&out), vec!["char.ada.lovelace"], "case-insensitive");
+
+    // No match → empty array (never an error).
+    assert_eq!(search(json!("zzz")), json!([]));
+
+    // Wildcards are LITERAL: "100%" matches the label verbatim,
+    // "100x" does not (Rust-side matching, not SQL LIKE).
+    let out = search(json!("100%"));
+    assert_eq!(ids(&out), vec!["char.guard.percent"]);
+    assert_eq!(search(json!("100x")), json!([]));
+
+    // pk order: "a" (case-insensitive) matches all three labels
+    // (Ada, grAce, GUard); the result follows ORDER BY id, not the
+    // insertion order above (grace, ada, guard).
+    let out = search(json!("a"));
+    assert_eq!(
+        ids(&out),
+        vec![
+            "char.ada.lovelace",
+            "char.grace.hopper",
+            "char.guard.percent"
+        ],
+        "pk order, not insertion order"
+    );
+
+    // Get-by-id mode: the fragment is IGNORED (the id branch returns
+    // first — name_fragment is never parsed, §3).
+    let out = characters::query(
+        "char_query",
+        &ro,
+        &json!({ "char_id": "char.ada.lovelace", "name_fragment": "zzz" }),
+    )
+    .expect("get");
+    assert_eq!(out["id"], json!("char.ada.lovelace"));
+    // A non-string fragment is likewise NOT an error in get-by-id mode
+    // (the param is never parsed there).
+    let out = characters::query(
+        "char_query",
+        &ro,
+        &json!({ "char_id": "char.ada.lovelace", "name_fragment": 42 }),
+    )
+    .expect("get");
+    assert_eq!(out["id"], json!("char.ada.lovelace"));
+}
+
+// --- 7. dispatch hygiene ---------------------------------------------------------------------------
 
 #[test]
 fn unknown_tool_is_a_named_error() {

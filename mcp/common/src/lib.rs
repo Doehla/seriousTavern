@@ -288,4 +288,60 @@ mod tests {
             );
         }
     }
+
+    /// 0015-T2: name-fragment search is pinned — exactly the 5 search-capable
+    /// tools carry `name_fragment` as a plain string param (no pattern: not
+    /// an id field), and each description states the search path.
+    #[test]
+    fn search_params_are_pinned() {
+        let tools = fetch_tools();
+        let expectations: &[(&str, &str)] = &[
+            (
+                "char_query",
+                "name_fragment narrows the list by case-insensitive label substring",
+            ),
+            (
+                "org_query",
+                "name_fragment narrows the list by case-insensitive label substring",
+            ),
+            (
+                "inventory_query",
+                "name_fragment searches catalog entries by case-insensitive name substring",
+            ),
+            (
+                "arc_query",
+                "name_fragment narrows the list by case-insensitive substring of the id slug",
+            ),
+            (
+                "thread_query",
+                "name_fragment narrows the list by case-insensitive substring of the id slug",
+            ),
+        ];
+        for (tool_name, phrase) in expectations {
+            let tool = tools
+                .iter()
+                .find(|t| t.name == *tool_name)
+                .unwrap_or_else(|| panic!("catalog missing tool {tool_name}"));
+            assert_eq!(
+                tool.input_schema["properties"]["name_fragment"],
+                serde_json::json!({ "type": "string" }),
+                "{tool_name}: name_fragment must be a plain string param (no pattern)"
+            );
+            assert!(
+                tool.description.contains(phrase),
+                "{tool_name}: description must state the search path ({phrase})"
+            );
+        }
+        for tool in &tools {
+            if !expectations.iter().any(|(n, _)| n == &tool.name) {
+                assert!(
+                    tool.input_schema["properties"]
+                        .get("name_fragment")
+                        .is_none(),
+                    "{}: only search-capable tools carry name_fragment",
+                    tool.name
+                );
+            }
+        }
+    }
 }

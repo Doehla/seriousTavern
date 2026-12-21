@@ -45,6 +45,7 @@ use serde_json::{Value, json};
 use crate::McpError;
 use crate::rules::{RuleKind, get_entry};
 use crate::shared::ids::{ENTITY_ID_PATTERN, EntityId};
+use crate::shared::search::{bounded, fragment_matches, opt_name_fragment};
 use crate::shared::visibility::Visibility;
 use crate::store::ReadOnlyStore;
 
@@ -62,13 +63,20 @@ pub fn fetch_tools() -> Vec<FetchTool> {
                       visibility-filtered on GM-only fields/secrets \
                       (§1.6) — char_id is a §1.2 id (domain.kind.slug); \
                       omit it to list all characters (the way to discover \
-                      ids), or pass one to get a single record.",
+                      ids), or pass one to get a single record. \
+                      name_fragment narrows the list by case-insensitive \
+                      label substring (bounded).",
         input_schema: json!({
             "type": "object",
             "properties": {
                 // §1.2 id grammar (EntityId::parse at runtime —
                 // char_query); pattern mirrors it.
                 "char_id": { "type": "string", "pattern": ENTITY_ID_PATTERN },
+                // §8.2 name-fragment search (0015-T2): optional case-insensitive
+                // substring filter (labels for char/org, catalog names for inventory,
+                // id slug for narrative); list/search mode only — ignored when an id
+                // arg is present. NOT an id param: no pattern (pattern-IFF pin).
+                "name_fragment": { "type": "string" },
                 "audience": { "type": "string", "enum": ["gm", "player"] },
             },
             // No required args: char_id absent → full ordered list (id
@@ -99,7 +107,10 @@ pub fn query(tool: &str, store: &ReadOnlyStore, args: &Value) -> Result<Value, M
 /// given, the full ordered list otherwise (mirrors the DAL get/list
 /// surface). `audience` is the §1.6 visibility seam (module doc):
 /// parsed and passed to the DAL, which filters `body.secrets` per
-/// audience. Unknown args keys are ignored (forward-compatible).
+/// audience. In list mode `name_fragment` narrows the ordered list by
+/// case-insensitive label substring (bounded; 0015-T2) — ignored when
+/// `char_id` is given. Unknown args keys are ignored
+/// (forward-compatible).
 fn char_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
     const TOOL: &str = "char_query";
     let query_err = |message: String| McpError::Query {
@@ -128,7 +139,14 @@ fn char_query(store: &ReadOnlyStore, args: &Value) -> Result<Value, McpError> {
             None => Err(query_err(format!("character {raw_id} not found"))),
         };
     }
-    let records = list_characters(store, None, audience).map_err(|e| query_err(e.to_string()))?;
+    let mut records =
+        list_characters(store, None, audience).map_err(|e| query_err(e.to_string()))?;
+    // 0015-T2 name-fragment search (list mode only; gated — the
+    // absent-param path above/below runs byte-identical to today).
+    if let Some(frag) = opt_name_fragment(args, TOOL)? {
+        records.retain(|r| fragment_matches(&r.label, &frag));
+        records = bounded(records);
+    }
     Ok(Value::Array(records.iter().map(character_json).collect()))
 }
 

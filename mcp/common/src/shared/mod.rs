@@ -10,4 +10,5 @@ pub mod chronicle;
 pub mod events;
 pub mod ids;
 pub mod manifest;
+pub mod search;
 pub mod visibility;

@@ -216,7 +216,96 @@ fn inventory_query_bad_args_are_named() {
     );
 }
 
-// --- 4. dispatch hygiene -------------------------------------------------------------------------------
+// --- 4. inventory_query: catalog name-fragment search (0015-T2) -----------------------------------------
+
+/// With NO id args, `name_fragment` searches catalog entries by
+/// case-insensitive name substring (bounded; 0015-T2 §6.4): results in
+/// catalog_id order, the no-args/no-fragment error text stays
+/// byte-identical, and any id arg (catalog_id lookup, owned-mode
+/// anchor) WINS over the fragment — which is then never parsed.
+#[test]
+fn inventory_query_catalog_search() {
+    let tmp = TempStore::new("catalog-search");
+    let rw = tmp.open_rw();
+    let ro = tmp.open_ro();
+    let seed_item = |id: &str, name: &str| {
+        seed_catalog_item_full(
+            &rw,
+            id,
+            name,
+            "Fixture item.",
+            "adventuring",
+            None,
+            &json!({}),
+            "campaign",
+        )
+        .expect("seed catalog item");
+    };
+    // Insertion order deliberately differs from catalog_id order
+    // (healing-potion < rusty-shield < rusty-sword).
+    seed_item("item.catalog.rusty-sword", "Rusty Sword");
+    seed_item("item.catalog.rusty-shield", "rusty shield");
+    seed_item("item.catalog.healing-potion", "Healing Potion");
+    seed_owned_item(
+        &rw,
+        "item.owned.sword",
+        "item.catalog.rusty-sword",
+        1,
+        "char.npc.alice",
+        None,
+    )
+    .expect("seed owned sword");
+
+    let search = |frag: &str| {
+        items::query("inventory_query", &ro, &json!({ "name_fragment": frag })).expect("search")
+    };
+    let names = |out: &serde_json::Value| -> Vec<String> {
+        out.as_array()
+            .expect("array")
+            .iter()
+            .map(|r| r["name"].as_str().expect("name").to_string())
+            .collect()
+    };
+
+    // Case-insensitive substring match, in catalog_id order.
+    assert_eq!(names(&search("rusty")), vec!["rusty shield", "Rusty Sword"]);
+    assert_eq!(names(&search("RUSTY")), vec!["rusty shield", "Rusty Sword"]);
+    // No match → empty array (never an error).
+    assert_eq!(search("zzz"), json!([]));
+
+    // No-args + no fragment: the EXISTING error text, byte-identical
+    // (the only combination that was an error before T2 keeps it).
+    let err = items::query("inventory_query", &ro, &json!({})).expect_err("must error");
+    assert!(
+        matches!(&err, McpError::InvalidArgs { tool, message }
+            if *tool == "inventory_query"
+                && message == "owned mode requires exactly one of 'owner_id' or 'scope_ref'"),
+        "expected the byte-identical owned-mode error, got {err:?}"
+    );
+
+    // catalog_id + fragment: the lookup WINS (fragment ignored).
+    let out = items::query(
+        "inventory_query",
+        &ro,
+        &json!({ "catalog_id": "item.catalog.rusty-sword", "name_fragment": "zzz" }),
+    )
+    .expect("lookup");
+    assert_eq!(out["catalog_id"], json!("item.catalog.rusty-sword"));
+
+    // owner_id + fragment: owned mode WINS (fragment ignored) — the
+    // result carries owned rows, not catalog rows.
+    let out = items::query(
+        "inventory_query",
+        &ro,
+        &json!({ "owner_id": "char.npc.alice", "name_fragment": "zzz" }),
+    )
+    .expect("owned");
+    let records = out.as_array().expect("array");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["owned_id"], json!("item.owned.sword"));
+}
+
+// --- 5. dispatch hygiene -------------------------------------------------------------------------------
 
 #[test]
 fn unknown_tool_is_a_named_error() {

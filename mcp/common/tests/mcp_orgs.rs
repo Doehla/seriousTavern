@@ -182,7 +182,74 @@ fn org_query_bad_args_are_named() {
     );
 }
 
-// --- 4. dispatch hygiene ------------------------------------------------------------------------------
+// --- 4. org_query: name-fragment search (0015-T2) ----------------------------------------------------
+
+/// `name_fragment` narrows the list by case-insensitive label substring
+/// (0015-T2 §6.4): case-insensitive matching, empty array on no match,
+/// and the param is IGNORED in get-by-id mode (never parsed).
+#[test]
+fn org_query_name_fragment_search() {
+    let tmp = TempStore::new("org-search");
+    let rw = tmp.open_rw();
+    let ro = tmp.open_ro();
+    let seed = |id: &str, kind: &str, label: &str| {
+        seed_org(
+            &rw,
+            id,
+            kind,
+            label,
+            "Fixture org.",
+            "campaign",
+            None,
+            None,
+            "player",
+            &json!({ "leadership": [], "offices": {} }),
+            &json!([]),
+            &default_cohesion_inputs(),
+            "stable",
+        )
+        .expect("seed org");
+    };
+    seed("org.guild.smiths", "guild", "Smiths");
+    seed("org.cult.ash", "cult", "Ash Covenant");
+    seed("org.guild.weavers", "guild", "Weavers");
+
+    let search = |frag: &str| {
+        orgs::query("org_query", &ro, &json!({ "name_fragment": frag })).expect("search")
+    };
+    let ids = |out: &serde_json::Value| -> Vec<String> {
+        out.as_array()
+            .expect("array")
+            .iter()
+            .map(|r| r["id"].as_str().expect("id").to_string())
+            .collect()
+    };
+
+    // Case-insensitive substring match.
+    assert_eq!(ids(&search("smith")), vec!["org.guild.smiths"]);
+    assert_eq!(
+        ids(&search("SMITH")),
+        vec!["org.guild.smiths"],
+        "case-insensitive"
+    );
+    assert_eq!(ids(&search("weaver")), vec!["org.guild.weavers"]);
+
+    // No match → empty array (never an error).
+    assert_eq!(search("zzz"), json!([]));
+
+    // Get-by-id mode: the fragment is IGNORED (the id branch returns
+    // first — name_fragment is never parsed, §3).
+    let out = orgs::query(
+        "org_query",
+        &ro,
+        &json!({ "org_id": "org.cult.ash", "name_fragment": "zzz" }),
+    )
+    .expect("get");
+    assert_eq!(out["id"], json!("org.cult.ash"));
+    assert_eq!(out["label"], json!("Ash Covenant"));
+}
+
+// --- 5. dispatch hygiene ------------------------------------------------------------------------------
 
 #[test]
 fn unknown_tool_is_a_named_error() {
