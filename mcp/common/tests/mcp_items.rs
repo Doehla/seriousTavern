@@ -270,6 +270,9 @@ fn inventory_query_catalog_search() {
     // Case-insensitive substring match, in catalog_id order.
     assert_eq!(names(&search("rusty")), vec!["rusty shield", "Rusty Sword"]);
     assert_eq!(names(&search("RUSTY")), vec!["rusty shield", "Rusty Sword"]);
+    // Design §6.4 single-match case-insensitive assertion: "potion"
+    // matches exactly ONE catalog row.
+    assert_eq!(names(&search("potion")), vec!["Healing Potion"]);
     // No match → empty array (never an error).
     assert_eq!(search("zzz"), json!([]));
 
