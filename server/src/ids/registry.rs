@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use super::errors::{IdError, MalformedReason};
-use super::identity::{EntityId, is_word_segment};
+use super::{EntityId, is_word_segment};
+use super::{IdError, MalformedReason};
 
 // --- registration ----------------------------------------------------------
 

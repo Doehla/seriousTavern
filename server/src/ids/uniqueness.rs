@@ -3,8 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use super::errors::IdError;
-use super::identity::EntityId;
+use super::EntityId;
+use super::IdError;
 
 // --- uniqueness -------------------------------------------------------------
 

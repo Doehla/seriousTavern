@@ -4,8 +4,8 @@
 
 use std::fmt;
 
-use super::errors::IdError;
-use super::identity::EntityId;
+use super::EntityId;
+use super::IdError;
 use super::uniqueness::IdIndex;
 
 // --- tombstone classification & two-pass resolve ---------------------------

@@ -9,3 +9,6 @@ edition = "2024"
 doltlite = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Shared workspace crate: §1.2 id grammar single source (task 0015-T0);
+# server-free — the 0011 self-containedness invariant is preserved.
+serious-tavern-shared = { path = "../../shared" }

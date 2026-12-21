@@ -8,6 +8,9 @@ axum = "0.8"
 doltlite = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Shared workspace crate: §1.2 id grammar + JSON-Schema pattern constants
+# single-sourced (task 0015-T0).
+serious-tavern-shared = { path = "../shared" }
 # Outbound HTTP for the LLM client (task 0004 T4, §6.7): JSON + rustls
 # (no openssl); minimal feature set. Rationale in docs/architecture.md.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
